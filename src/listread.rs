@@ -444,7 +444,23 @@ impl Walk<'_> {
                     self.held = Some(base);
                     return Some(0);
                 }
-                if lb.shared { lb.new } else { lu.new }
+                if lb.shared {
+                    lb.new
+                } else {
+                    // Nothing in common with the baseline: rows lined up only
+                    // against the discarded rebound frame were never collected.
+                    let mut new = lu.new;
+                    for j in self.got.never_collected(seen, self.a.down) {
+                        if !new.contains(&j) {
+                            new.push(j);
+                        }
+                    }
+                    new.sort_unstable();
+                    if !self.a.down {
+                        new.reverse();
+                    }
+                    new
+                }
             }
         };
         Some(self.got.add(seen, &new))
