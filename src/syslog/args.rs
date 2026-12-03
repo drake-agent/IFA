@@ -88,11 +88,12 @@ fn max_of(v: &Value) -> Res<usize> {
 
 /// Parse the daemon command's arguments. `null` values count as absent.
 pub fn parse(args: &Value) -> Res<Request> {
-    let map: Map<String, Value> = match args {
+    let mut map: Map<String, Value> = match args {
         Value::Null => Map::new(),
-        Value::Object(m) => m.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect(),
+        Value::Object(m) => m.clone(),
         _ => return Err(Fail::invalid("syslog takes an object of arguments")),
     };
+    map.retain(|_, v| !v.is_null());
     let action = match map.get("action") {
         None => return Err(Fail::invalid("syslog needs an action: start, read, stop or status")),
         Some(Value::String(s)) => s.clone(),
@@ -128,15 +129,28 @@ pub fn parse(args: &Value) -> Res<Request> {
     }
 }
 
+/// An optional list of names under `key`, rejected with `message` if any name is `bad`.
+fn checked_names(map: &Map<String, Value>, key: &str, bad: fn(&str) -> bool, message: &str) -> Res<Vec<String>> {
+    let list = map.get(key).map(|v| names(key, v)).transpose()?.unwrap_or_default();
+    if list.iter().any(|n| bad(n)) {
+        return Err(Fail::invalid(message));
+    }
+    Ok(list)
+}
+
 fn parse_start(map: &Map<String, Value>) -> Res<StartArgs> {
-    let process = map.get("process").map(|v| names("process", v)).transpose()?.unwrap_or_default();
-    if process.iter().any(|p| p.is_empty() || p.contains('/')) {
-        return Err(Fail::invalid("`process` takes executable names such as Preferences, not paths"));
-    }
-    let app = map.get("app").map(|v| names("app", v)).transpose()?.unwrap_or_default();
-    if app.iter().any(|a| a.trim().is_empty()) {
-        return Err(Fail::invalid("`app` takes a bundle id or an app's name, as `ifa launch` does"));
-    }
+    let process = checked_names(
+        map,
+        "process",
+        |p| p.is_empty() || p.contains('/'),
+        "`process` takes executable names such as Preferences, not paths",
+    )?;
+    let app = checked_names(
+        map,
+        "app",
+        |a| a.trim().is_empty(),
+        "`app` takes a bundle id or an app's name, as `ifa launch` does",
+    )?;
     let pid = match map.get("pid") {
         None => None,
         Some(v) => Some(u32::try_from(whole("pid", v)?).map_err(|_| Fail::invalid("`pid` is out of range"))?),

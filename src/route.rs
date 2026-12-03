@@ -130,22 +130,23 @@ pub fn candidates(udid: &str, listing: Option<&Listing>, saved: Option<WifiAddr>
     if prefer_wifi { wifi.into_iter().chain(usb).collect() } else { usb.into_iter().chain(wifi).collect() }
 }
 
+/// Words that mark an error as the connection's fault (device-protocol.md §15.2).
+/// `adapter closed` is already covered by `closed`.
+const TRANSPORT_WORDS: &[&str] = &[
+    "broken pipe",
+    "channel recv timeout",
+    "connection reset",
+    "not connected",
+    "timed out",
+    "closed",
+    "unreachable",
+    "eof",
+];
+
 /// Whether an error is worth one reset and retry (device-protocol.md §15.2).
 pub fn is_transport_error(text: &str) -> bool {
     let t = text.to_lowercase();
-    [
-        "adapter closed",
-        "broken pipe",
-        "channel recv timeout",
-        "connection reset",
-        "not connected",
-        "timed out",
-        "closed",
-        "unreachable",
-        "eof",
-    ]
-    .iter()
-    .any(|w| t.contains(w))
+    TRANSPORT_WORDS.iter().any(|w| t.contains(w))
 }
 
 /// Run one bounded step, recorded as an event of that name.
@@ -328,17 +329,18 @@ pub async fn open_wifi(udid: &str, addr: &WifiAddr, source: Source) -> Result<(R
     }
     let client = step("Heartbeat", STEP_LIMIT, HeartbeatClient::connect(&provider)).await?;
     let (flag, handle) = start_heartbeat(client, udid).await?;
+    let address = addr.to_string();
     events::record(
         "route",
         "ok",
         0,
-        json!({"udid": udid, "transport": "tcp", "source": source.word(), "address": addr.to_string()}),
+        json!({"udid": udid, "transport": "tcp", "source": source.word(), "address": address}),
     );
     let route = Route {
         provider: Box::new(provider),
         connection: "wifi".into(),
         source: source.word().into(),
-        address: Some(addr.to_string()),
+        address: Some(address),
         heartbeat_ended: Some(flag),
         heartbeat: Some(handle),
     };

@@ -1,8 +1,6 @@
 //! The request each daemon command sends, built from its flags, with the
 //! checks the CLI makes before anything is sent.
 
-use std::io::Read;
-
 use serde_json::{Map, Value, json};
 
 use super::args::Command;
@@ -34,12 +32,12 @@ pub fn default_diagnose_name(now: std::time::Duration, pid: u32) -> String {
 pub fn swipe_args(direction: &str, duration: Option<u64>, drag: bool) -> Res<Value> {
     let mut m = Map::new();
     if direction.contains(',') {
-        let nums: Vec<f64> = direction.split(',').filter_map(|p| p.trim().parse::<f64>().ok()).collect();
-        if nums.len() != 4 {
+        let nums: Vec<f64> = direction.split(',').flat_map(|p| p.trim().parse::<f64>()).collect();
+        let Ok([x1, y1, x2, y2]) = <[f64; 4]>::try_from(nums) else {
             return Err(Fail::invalid("swipe takes a direction or x1,y1,x2,y2"));
-        }
-        m.insert("from".into(), json!([nums[0], nums[1]]));
-        m.insert("to".into(), json!([nums[2], nums[3]]));
+        };
+        m.insert("from".into(), json!([x1, y1]));
+        m.insert("to".into(), json!([x2, y2]));
     } else {
         m.insert("direction".into(), json!(direction));
     }
@@ -80,12 +78,7 @@ pub fn arg_pairs(values: &[String]) -> Res<Map<String, Value>> {
 
 /// A file's text, or stdin for `-`.
 pub fn read_source(file: &str) -> Res<String> {
-    let r = if file == "-" {
-        let mut s = String::new();
-        std::io::stdin().read_to_string(&mut s).map(|_| s)
-    } else {
-        std::fs::read_to_string(file)
-    };
+    let r = if file == "-" { std::io::read_to_string(std::io::stdin()) } else { std::fs::read_to_string(file) };
     r.map_err(|e| Fail::invalid(format!("{file}: {e}")))
 }
 

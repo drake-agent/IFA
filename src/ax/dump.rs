@@ -50,7 +50,7 @@ const NOT_RESPONSE: &str = "payload is not a translator response";
 pub(crate) fn get<'a>(d: &'a Decoded, name: &str) -> Option<&'a Decoded> {
     match d {
         Decoded::Object { .. } => d.field(name),
-        Decoded::Dict(pairs) => pairs.iter().find(|(k, _)| k.as_str() == Some(name)).map(|(_, v)| v),
+        Decoded::Dict(pairs) => pairs.iter().find_map(|(k, v)| (k.as_str() == Some(name)).then_some(v)),
         _ => None,
     }
 }

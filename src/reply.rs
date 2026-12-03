@@ -15,20 +15,15 @@ pub enum Outcome {
 }
 
 impl Outcome {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Outcome::Done => "done",
-            Outcome::NotSent => "not_sent",
-            Outcome::Unknown => "unknown",
-        }
+    pub fn parse(s: &str) -> Option<Self> {
+        [Self::Done, Self::NotSent, Self::Unknown].iter().copied().find(|o| o.as_str() == s)
     }
 
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "done" => Some(Outcome::Done),
-            "not_sent" => Some(Outcome::NotSent),
-            "unknown" => Some(Outcome::Unknown),
-            _ => None,
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::NotSent => "not_sent",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -67,17 +62,16 @@ impl Fail {
     pub fn invalid(message: impl Into<String>) -> Self {
         Self::not_sent(crate::codes::INVALID_ARGUMENT, message)
     }
-    pub fn hint(mut self, hint: impl Into<String>) -> Self {
-        self.hint = Some(hint.into());
-        self
+    pub fn hint(self, hint: impl Into<String>) -> Self {
+        Fail { hint: Some(hint.into()), ..self }
     }
-    pub fn with(mut self, key: &str, value: impl Into<Value>) -> Self {
-        self.extra.insert(key.to_string(), value.into());
-        self
+    pub fn outcome(self, outcome: Outcome) -> Self {
+        Fail { outcome, ..self }
     }
-    pub fn outcome(mut self, outcome: Outcome) -> Self {
-        self.outcome = outcome;
-        self
+    pub fn with(self, key: &str, value: impl Into<Value>) -> Self {
+        let mut extra = self.extra;
+        extra.insert(key.to_string(), value.into());
+        Fail { extra, ..self }
     }
 
     /// The envelope as JSON, with `elapsed_ms`.
@@ -128,7 +122,9 @@ impl Fail {
 
 impl std::fmt::Display for Fail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)
+        f.write_str(&self.code)?;
+        f.write_str(": ")?;
+        f.write_str(&self.message)
     }
 }
 

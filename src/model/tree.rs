@@ -16,7 +16,7 @@ pub struct Rect {
 
 impl Rect {
     pub fn contains(&self, (x, y): (f64, f64)) -> bool {
-        x >= self.x && y >= self.y && x <= self.x + self.w && y <= self.y + self.h
+        (self.x..=self.x + self.w).contains(&x) && (self.y..=self.y + self.h).contains(&y)
     }
     pub fn area(&self) -> f64 {
         self.w * self.h
@@ -224,8 +224,7 @@ impl Screen {
         let labels: Vec<&str> = self
             .elements
             .iter()
-            .filter(|e| e.role != "application")
-            .filter_map(|e| e.label.as_deref())
+            .filter_map(|e| e.label.as_deref().filter(|_| e.role != "application"))
             .take(n)
             .collect();
         json!({"apps": apps, "element_count": self.elements.len(), "labels": labels})

@@ -84,7 +84,7 @@ pub async fn fetch_into(dir: &Path) -> Result<(), String> {
         }
         let part = dir.join(format!("{name}.part"));
         let status = tokio::process::Command::new("curl")
-            .args(["-fsSL", "--retry", "2", "-o"])
+            .args(["--fail", "--silent", "--show-error", "--location", "--retry", "2", "--output"])
             .arg(&part)
             .arg(url(name))
             .stdin(std::process::Stdio::null())

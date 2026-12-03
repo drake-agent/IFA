@@ -40,19 +40,19 @@ impl Report {
     }
 
     fn finish(mut self) -> Report {
-        let word = |v: Option<bool>| match v {
-            Some(true) => "true",
-            Some(false) => "false",
-            None => "unknown",
-        };
         if self.flags.is_empty() {
             self.flags = KEYS.iter().map(|k| (k.to_string(), None)).collect();
         }
-        let mut parts: Vec<String> = self.flags.iter().map(|(k, v)| format!("{k}={}", word(*v))).collect();
-        if !self.changed.is_empty() {
-            parts.push(format!("enabled and read back: {}", self.changed.join(", ")));
-        }
-        parts.extend(self.errors.iter().cloned());
+        let flags = self.flags.iter().map(|(k, v)| {
+            let word = match v {
+                Some(true) => "true",
+                Some(false) => "false",
+                None => "unknown",
+            };
+            format!("{k}={word}")
+        });
+        let changed = (!self.changed.is_empty()).then(|| format!("enabled and read back: {}", self.changed.join(", ")));
+        let parts: Vec<String> = flags.chain(changed).chain(self.errors.iter().cloned()).collect();
         self.detail = format!("{DOMAIN}: {}", parts.join("; "));
         self
     }
