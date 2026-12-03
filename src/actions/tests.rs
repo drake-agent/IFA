@@ -16,6 +16,7 @@ use crate::reply::{Fields, Res};
 
 mod commands;
 mod guard;
+mod rules;
 mod typing;
 
 fn ctx_with(fake: &Fake, config: Config) -> Ctx {
