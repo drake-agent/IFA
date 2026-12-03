@@ -216,6 +216,15 @@ fn accessibility_t7_raw_keys() {
     let equals = by_label(&detailed, "=");
     let raw = equals[0].raw.as_ref().expect("raw attributes requested");
     assert_eq!(raw.get("77").and_then(serde_json::Value::as_i64), Some(32));
+
+    let initial = dump_of("calculator-initial.bin");
+    let plain = build(&initial, BuildOptions::default());
+    assert!(plain.elements.iter().all(|e| e.raw.is_none()));
+    let detailed = build(&initial, BuildOptions { raw: true, ..BuildOptions::default() });
+    let raw = by_label(&detailed, "=")[0].raw.as_ref().expect("raw attributes requested");
+    assert_eq!(raw["77"], 32);
+    assert_eq!(raw["21"]["NS.rectval"], "{{288,664},{78,70}}");
+    assert_eq!(raw.get("25"), None);
 }
 
 #[test]
