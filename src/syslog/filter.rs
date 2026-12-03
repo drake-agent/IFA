@@ -114,128 +114,163 @@ mod tests {
         }
     }
 
-    const PAPAGO: &str = "/var/containers/Bundle/Application/AAAA-1111/Papago.app";
+    const ROOT: &str = "/var/containers/Bundle/Application/F00D-7";
+    const LEAF: &str = "Lantern Reader ✦.app";
+    const ENCODED_LEAF: &str = "Lantern%20Reader%20%E2%9C%A6.app";
+    const DAEMON: &str = "/usr/libexec/lampd";
 
-    fn papago() -> ResolvedApp {
-        ResolvedApp { bundle_id: "com.naver.papago".into(), path: PAPAGO.into() }
+    fn bundle() -> String {
+        format!("{ROOT}/{LEAF}")
+    }
+
+    fn executable() -> String {
+        format!("{}/LanternReader", bundle())
+    }
+
+    fn encoded_url() -> String {
+        format!("file:///private{ROOT}/{ENCODED_LEAF}/")
+    }
+
+    fn reader() -> ResolvedApp {
+        ResolvedApp { bundle_id: "org.example.lantern".into(), path: bundle() }
     }
 
     #[test]
     fn syslog_t3_process_and_level() {
-        assert!(Filter::default().matches(&log("/System/Library/CoreServices/SpringBoard.app/SpringBoard", "debug")));
-        let f = Filter {
-            processes: vec!["Preferences".into(), "Papago".into()],
+        assert!(Filter::default().matches(&log(DAEMON, "debug")));
+        let mut filter = Filter {
+            processes: vec!["lampd".into(), "LanternReader".into()],
             level: Some(Level::Notice),
             ..Default::default()
         };
-        assert!(f.matches(&log("/Applications/Preferences.app/Preferences", "notice")));
-        assert!(f.matches(&log("/x/Papago.app/Papago", "fault")));
-        assert!(!f.matches(&log("/Applications/Preferences.app/Preferences", "info")));
-        assert!(!f.matches(&log("/x/SpringBoard", "error")));
-        assert!(!f.matches(&log("/x/PreferencesExtension", "error")));
+        for (path, level, expected) in [
+            (DAEMON, "notice", true),
+            ("/demo/LanternReader", "fault", true),
+            (DAEMON, "info", false),
+            ("/demo/clockd", "error", false),
+            ("/usr/libexec/lampdHelper", "error", false),
+            (DAEMON, "mystery", true),
+        ] {
+            assert_eq!(filter.matches(&log(path, level)), expected, "{path}: {level}");
+        }
+        let mut other_pid = log(DAEMON, "notice");
+        other_pid.pid = 4242;
+        assert!(filter.matches(&other_pid));
+        filter.level = Level::parse("error");
+        assert!(!filter.matches(&log(DAEMON, "mystery")));
     }
 
     #[test]
     fn syslog_t4_app_paths() {
-        assert_eq!(normalize_path("file:///private/var/containers/Bundle/Application/AAAA-1111/Papago.app/"), PAPAGO);
-        let f = Filter { apps: vec![papago()], ..Default::default() };
-        for yes in [
-            "/var/containers/Bundle/Application/AAAA-1111/Papago.app/Papago",
-            "/private/var/containers/Bundle/Application/AAAA-1111/Papago.app/Papago",
-            "/var/containers/Bundle/Application/AAAA-1111/Papago.app/PlugIns/Share.appex/Share",
+        let root = bundle();
+        let exe = executable();
+        assert_eq!(normalize_path(&encoded_url()), root);
+        let filter = Filter { apps: vec![reader()], ..Default::default() };
+        for path in [
+            exe.clone(),
+            format!("/private{exe}"),
+            format!("{}LanternReader", encoded_url()),
+            format!("{root}/PlugIns/Clip.appex/Clip"),
         ] {
-            assert!(f.matches(&log(yes, "info")), "{yes}");
+            assert!(filter.matches(&log(&path, "info")), "{path}");
         }
-        for no in [
-            "/var/containers/Bundle/Application/BBBB-2222/Papago.app/Papago",
-            "/var/containers/Bundle/Application/AAAA-1111/Papago.appex/Papago",
-            PAPAGO,
-            "/var/containers/Bundle/Application/AAAA-1111/Papago.app/",
-            "/usr/libexec/backboardd",
-            "",
+        for path in [
+            format!("{ROOT}-other/{LEAF}/LanternReader"),
+            format!("{root}ex/LanternReader"),
+            format!("{root}-preview/LanternReader"),
+            root.clone(),
+            format!("{root}/"),
+            DAEMON.to_string(),
+            String::new(),
         ] {
-            assert!(!f.matches(&log(no, "info")), "{no}");
+            assert!(!filter.matches(&log(&path, "info")), "{path}");
         }
         for spelling in [
-            "/private/var/containers/Bundle/Application/AAAA-1111/Papago.app",
-            "file:///var/containers/Bundle/Application/AAAA-1111/Papago.app",
-            "/var/containers/Bundle/Application/AAAA%2D1111/Papago.app//",
+            format!("/private{root}"),
+            format!("file://{root}"),
+            format!("{}/{ENCODED_LEAF}//", ROOT.replace('-', "%2D")),
         ] {
-            assert_eq!(normalize_path(spelling), PAPAGO, "{spelling}");
+            assert_eq!(normalize_path(&spelling), root, "{spelling}");
         }
-        let mut other_pid = log("/var/containers/Bundle/Application/AAAA-1111/Papago.app/Papago", "info");
-        other_pid.pid = 31337;
-        assert!(f.matches(&other_pid));
-        let memo = normalize_path("file:///Applications/%EB%A9%94%EB%AA%A8.app/");
-        assert_eq!(memo, "/Applications/메모.app");
-        let f = Filter {
-            apps: vec![ResolvedApp { bundle_id: "com.apple.mobilenotes".into(), path: memo }],
-            ..Default::default()
-        };
-        assert!(f.matches(&log("/Applications/메모.app/메모", "info")));
-        // edge cases of normalization
+        let mut other_pid = log(&exe, "info");
+        other_pid.pid = 27182;
+        assert!(filter.matches(&other_pid));
         assert_eq!(normalize_path("/"), "/");
-        assert_eq!(normalize_path("/a%zz%4"), "/a%zz%4");
-        assert_eq!(normalize_path("/a%+a"), "/a%+a");
-        assert_eq!(normalize_path("/a%FF/b"), "/a\u{FFFD}/b");
-        let process = normalize_path("file:///private/usr/%zz%+a%4/libexec/axauditd/");
-        assert!(process.ends_with("/axauditd"));
-        assert_eq!(normalize_path("/privateer/x"), "/privateer/x");
+        for unchanged in ["/m%qq%7", "/m%+b", "/privateer/shelf"] {
+            assert_eq!(normalize_path(unchanged), unchanged);
+        }
+        assert_eq!(normalize_path("/m%FF/n"), "/m\u{FFFD}/n");
+        let process = normalize_path("file:///private/usr/%qq%+b%7/libexec/lampd/");
+        assert!(process.ends_with("/lampd"));
     }
 
     #[test]
     fn syslog_t5_process_or_app() {
-        let f = Filter { processes: vec!["SpringBoard".into()], apps: vec![papago()], level: Some(Level::Notice) };
-        let exe = "/var/containers/Bundle/Application/AAAA-1111/Papago.app/Papago";
-        assert!(f.matches(&log("/System/Library/CoreServices/SpringBoard.app/SpringBoard", "notice")));
-        assert!(f.matches(&log(exe, "error")));
-        assert!(!f.matches(&log(exe, "info")));
-        assert!(!f.matches(&log("/System/Library/CoreServices/SpringBoard.app/SpringBoard", "debug")));
-        assert!(!f.matches(&log("/usr/libexec/backboardd", "fault")));
-        let by_name = Filter { processes: vec!["Papago".into()], ..Default::default() };
-        assert!(by_name.matches(&log("/elsewhere/Papago", "info")));
-        let by_app = Filter { apps: vec![papago()], ..Default::default() };
-        assert!(!by_app.matches(&log("/elsewhere/Papago", "info")));
+        let filter = Filter { processes: vec!["lampd".into()], apps: vec![reader()], level: Some(Level::Notice) };
+        let exe = executable();
+        for (path, level, expected) in [
+            (DAEMON, "notice", true),
+            (exe.as_str(), "error", true),
+            (exe.as_str(), "info", false),
+            (DAEMON, "debug", false),
+            ("/usr/libexec/clockd", "fault", false),
+        ] {
+            assert_eq!(filter.matches(&log(path, level)), expected, "{path}: {level}");
+        }
+        let elsewhere = log("/elsewhere/LanternReader", "info");
+        let by_name = Filter { processes: vec!["LanternReader".into()], ..Default::default() };
+        assert!(by_name.matches(&elsewhere));
+        let by_app = Filter { apps: vec![reader()], ..Default::default() };
+        assert!(!by_app.matches(&elsewhere));
     }
 
     #[test]
     fn syslog_t6_app_lookup() {
+        let url = encoded_url();
+        let atlas_path = format!("{ROOT}/Star Atlas.app");
+        let first_path = format!("{ROOT}/Kite One.app");
+        let second_path = format!("{ROOT}/Kite Two.app");
         let apps = vec![
-            app(
-                "com.naver.papago",
-                "Papago",
-                Some("file:///private/var/containers/Bundle/Application/AAAA-1111/Papago.app/"),
-            ),
-            app("com.apple.Preferences", "설정", Some("/Applications/Preferences.app")),
-            app("com.example.nopath", "NoPath", Some("")),
-            app("com.example.none", "None", None),
-            app("com.a.twin", "Twin", Some("/A.app")),
-            app("com.b.twin", "twin", Some("/B.app")),
+            app("org.example.lantern", "Lantern Reader", Some(&url)),
+            app("org.example.atlas", "Étoile Atlas", Some(&atlas_path)),
+            app("org.example.blank", "Blank Demo", Some("")),
+            app("org.example.absent", "Absent Demo", None),
+            app("org.example.relative", "Relative Demo", Some("relative/Demo.app")),
+            app("org.example.root", "Root Demo", Some("/")),
+            app("org.example.zulu-kite", "Kite", Some(&first_path)),
+            app("org.example.alpha-kite", "kite", Some(&second_path)),
         ];
-        assert_eq!(bundle_path(find_app("com.naver.papago", &apps).unwrap()).unwrap(), PAPAGO);
-        assert_eq!(
-            bundle_path(find_app("com.apple.Preferences", &apps).unwrap()).unwrap(),
-            "/Applications/Preferences.app"
-        );
-        assert_eq!(bundle_path(find_app("com.example.nopath", &apps).unwrap()), None);
-        assert_eq!(bundle_path(find_app("com.example.none", &apps).unwrap()), None);
-        let both = resolve(&["Papago".into(), "com.naver.papago".into(), "설정".into()], &apps).unwrap();
-        assert_eq!(both.len(), 2);
-        assert_eq!(both[0], papago());
-        for missing in ["Unknown", "com.missing.app", "com.example.nopath"] {
-            let f = resolve(&[missing.into()], &apps).unwrap_err();
-            assert_eq!(f.code, "app_not_found", "{missing}");
-            assert_eq!(f.outcome, crate::reply::Outcome::NotSent);
+        let path_of = |id: &str| bundle_path(find_app(id, &apps).unwrap());
+        assert_eq!(path_of("org.example.lantern"), Some(bundle()));
+        assert_eq!(path_of("org.example.atlas"), Some(atlas_path.clone()));
+        for id in ["org.example.blank", "org.example.absent", "org.example.relative", "org.example.root"] {
+            assert_eq!(path_of(id), None, "{id}");
+        }
+        let names = ["Lantern Reader".into(), "org.example.lantern".into(), "Étoile Atlas".into()];
+        let selected = resolve(&names, &apps).unwrap();
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0], reader());
+        assert_eq!(selected[1], ResolvedApp { bundle_id: "org.example.atlas".into(), path: atlas_path });
+        for missing in ["Unknown Demo", "org.example.missing", "org.example.blank"] {
+            let error = resolve(&[missing.into()], &apps).unwrap_err();
+            assert_eq!(error.code, "app_not_found", "{missing}");
+            assert_eq!(error.outcome, crate::reply::Outcome::NotSent);
+        }
+        for id in ["org.example.missing", "org.example.blank"] {
+            assert_eq!(
+                resolve(&[id.into()], &apps).unwrap_err().message,
+                format!("no installed app has the bundle id {id}, or the phone gave no path for it")
+            );
         }
         assert_eq!(
-            resolve(&["com.missing.app".into()], &apps).unwrap_err().message,
-            "no installed app has the bundle id com.missing.app, or the phone gave no path for it"
+            resolve(&["Unknown Demo".into()], &apps).unwrap_err().message,
+            "no installed app is named \"Unknown Demo\""
         );
-        assert_eq!(resolve(&["Unknown".into()], &apps).unwrap_err().message, "no installed app is named \"Unknown\"");
-        let amb = resolve(&["TWIN".into()], &apps).unwrap_err();
-        assert_eq!(amb.code, "ambiguous_app");
-        assert_eq!(amb.message, "2 apps are named \"TWIN\"");
-        assert_eq!(amb.extra["candidates"], json!(["com.a.twin", "com.b.twin"]));
+        let ambiguous = resolve(&["KITE".into()], &apps).unwrap_err();
+        assert_eq!(ambiguous.code, "ambiguous_app");
+        assert_eq!(ambiguous.outcome, crate::reply::Outcome::NotSent);
+        assert_eq!(ambiguous.message, "2 apps are named \"KITE\"");
+        assert_eq!(ambiguous.extra["candidates"], json!(["org.example.zulu-kite", "org.example.alpha-kite"]));
     }
 
     #[test]

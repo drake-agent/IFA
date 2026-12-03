@@ -65,13 +65,12 @@ fn fail_json(r: Res<Fields>) -> Value {
 #[tokio::test]
 async fn scripting_t01_outputs_logs_counts() {
     let mut fake = Fake::default();
-    let code =
-        "output('seen', read().cmd);\nlog('hello', {n: 1});\nreturn { who: args.name, twice: Number(args.n) * 2 };";
-    let r = go(&mut fake, code, json!({"name": "설정", "n": "21"})).await.unwrap();
-    assert_eq!(r["outputs"], json!({"seen": "read", "who": "설정", "twice": 42}));
-    assert_eq!(r["logs"], json!(["hello {\"n\":1}"]));
-    assert_eq!(r["calls"], 1);
-    assert_eq!(r["inputs_sent"], 0);
+    let code = "const page = read();\noutput('readable', page.ok);\nlog('seen', { city: args.city });\nreturn { city: args.city };";
+    let r = go(&mut fake, code, json!({"city": "여행"})).await.unwrap();
+    assert_eq!(r["outputs"], json!({"readable": true, "city": "여행"}));
+    assert_eq!(r["logs"], json!([r#"seen {"city":"여행"}"#]));
+    assert_eq!((&r["calls"], &r["inputs_sent"]), (&json!(1), &json!(0)));
+    assert_eq!(fake.names(), ["read"]);
 }
 
 #[tokio::test]
@@ -83,42 +82,56 @@ async fn scripting_t02_plain_return_goes_under_result() {
 
 #[tokio::test]
 async fn scripting_t03_call_arguments_and_input_count() {
-    let mut fake = Fake::default();
+    let mut fake =
+        Fake::default().answer("launch", json!({"ok": true, "outcome": "done", "foreground": true, "pid": 73}));
+    fake.front = Some((vec![73], vec!["사진".into()]));
     let code = r#"
-        tap("일반");
-        tap({label:"정보",role:"button"},{long_ms:300});
-        scroll("down",{until:"개발자",max:5});
-        swipe("up");
-        swipe({from:[1,2],to:[3,4]},{drag:true});
-        type("안녕",{submit:true});
-        waitFor("일반",{timeout_ms:100});
-        pinch("out");
-        pinch({scale:1.5,rotate:-30,at:"지도"},{duration_ms:300});
-        key("return");
-        button("home");
-        launch("com.apple.Preferences");
-        find("일반");
+        launch(args.app);
+        waitFor({label:args.album,role:"button"},{timeout_ms:Number(args.wait)});
+        tap({label:args.album,role:"button"});
+        scroll("up",{until:args.photo,max:Number(args.pages)});
+        tap(args.photo);
+        pinch("in");
+        pinch({scale:2.5,rotate:90,at:{label:args.photo,role:"image"}},{duration_ms:450});
+        swipe("left");
+        swipe({from:[320,510],to:[45,505]},{duration_ms:275});
+        find({label:"검색",role:"textfield"});
+        tap({label:"검색",role:"textfield"},{long_ms:650});
+        type(args.query,{submit:true});
+        key("escape");
+        button("lock");
     "#;
-    // Launch must land: answer with foreground.
-    fake.answers.insert("launch".into(), json!({"ok": true, "outcome": "done", "foreground": true, "pid": 5}));
-    fake.front = Some((vec![5], vec!["설정".into()]));
-    let r = go(&mut fake, code, json!({})).await.unwrap();
-    let s = &fake.sent;
-    assert_eq!(s[0], ("tap".into(), json!({"target": "일반"})));
-    assert_eq!(s[1], ("tap".into(), json!({"long_ms": 300, "target": {"label": "정보", "role": "button"}})));
-    assert_eq!(s[2], ("scroll".into(), json!({"until": "개발자", "max": 5, "direction": "down"})));
-    assert_eq!(s[3], ("swipe".into(), json!({"direction": "up"})));
-    assert_eq!(s[4], ("swipe".into(), json!({"drag": true, "from": [1, 2], "to": [3, 4]})));
-    assert_eq!(s[5], ("type".into(), json!({"submit": true, "text": "안녕"})));
-    assert_eq!(s[6], ("wait_for".into(), json!({"timeout_ms": 100, "selector": "일반"})));
-    assert_eq!(s[7], ("pinch".into(), json!({"direction": "out"})));
-    assert_eq!(s[8], ("pinch".into(), json!({"duration_ms": 300, "scale": 1.5, "rotate": -30, "at": "지도"})));
-    assert_eq!(s[9], ("key".into(), json!({"key": "return"})));
-    assert_eq!(s[10], ("button".into(), json!({"button": "home"})));
-    assert_eq!(s[11], ("launch".into(), json!({"app": "com.apple.Preferences"})));
-    assert_eq!(s[12], ("find".into(), json!({"selector": "일반"})));
-    assert_eq!(r["inputs_sent"], 11);
-    assert_eq!(r["calls"], 13);
+    let args = json!({
+        "app": "com.apple.mobileslideshow",
+        "album": "여행",
+        "photo": "바다",
+        "query": "제주 노을",
+        "wait": "850",
+        "pages": "3"
+    });
+    let r = go(&mut fake, code, args).await.unwrap();
+    let expected: Vec<(String, Value)> = vec![
+        ("launch".into(), json!({"app": "com.apple.mobileslideshow"})),
+        ("wait_for".into(), json!({"selector": {"label": "여행", "role": "button"}, "timeout_ms": 850})),
+        ("tap".into(), json!({"target": {"label": "여행", "role": "button"}})),
+        ("scroll".into(), json!({"direction": "up", "until": "바다", "max": 3})),
+        ("tap".into(), json!({"target": "바다"})),
+        ("pinch".into(), json!({"direction": "in"})),
+        (
+            "pinch".into(),
+            json!({"scale": 2.5, "rotate": 90, "at": {"label": "바다", "role": "image"}, "duration_ms": 450}),
+        ),
+        ("swipe".into(), json!({"direction": "left"})),
+        ("swipe".into(), json!({"from": [320, 510], "to": [45, 505], "duration_ms": 275})),
+        ("find".into(), json!({"selector": {"label": "검색", "role": "textfield"}})),
+        ("tap".into(), json!({"target": {"label": "검색", "role": "textfield"}, "long_ms": 650})),
+        ("type".into(), json!({"text": "제주 노을", "submit": true})),
+        ("key".into(), json!({"key": "escape"})),
+        ("button".into(), json!({"button": "lock"})),
+    ];
+    assert_eq!(fake.sent, expected);
+    assert_eq!(r["calls"], 14);
+    assert_eq!(r["inputs_sent"], 12);
 }
 
 #[tokio::test]
@@ -149,16 +162,17 @@ fn not_found() -> Value {
 #[tokio::test]
 async fn scripting_t05_uncaught_call_failure() {
     let mut fake = Fake::default().answer("tap", not_found());
-    let v = fail_json(go(&mut fake, "read();\ntap('없는 것');\nread();", json!({})).await);
+    let code = "const page = read();\nif (page.ok) {\n  tap(args.target);\n}\nread();";
+    let v = fail_json(go(&mut fake, code, json!({"target": "Offline folder"})).await);
     assert_eq!(v["error"]["code"], "script_failed");
     assert_eq!(v["error"]["message"], "`tap` failed: no element matches");
-    assert_eq!(v["outcome"], "not_sent");
-    assert_eq!(v["reason"]["code"], "not_found");
-    assert_eq!(v["failed_call"], json!({"cmd": "tap", "line": 2, "outcome": "not_sent"}));
-    assert_eq!(v["screen_summary"]["labels"], json!(["a", "b"]));
     assert_eq!(v["error"]["hint"], "scroll");
-    assert_eq!(fake.sent.len(), 2);
-    assert_eq!(v["calls"], 2);
+    assert_eq!((&v["outcome"], &v["reason"]["code"]), (&json!("not_sent"), &json!("not_found")));
+    assert_eq!(v["failed_call"], json!({"cmd": "tap", "line": 3, "outcome": "not_sent"}));
+    assert_eq!((&v["calls"], &v["inputs_sent"]), (&json!(2), &json!(0)));
+    assert_eq!(v["screen_summary"]["labels"], json!(["a", "b"]));
+    assert_eq!(fake.names(), ["read", "tap"]);
+    assert!(fake.sent[1].1.to_string().contains("Offline folder"));
 }
 
 #[tokio::test]
@@ -174,22 +188,43 @@ async fn scripting_t06_caught_failure_goes_on() {
 
 #[tokio::test]
 async fn scripting_t07_failure_after_input_is_unknown() {
-    let mut fake = Fake::default().answer("tap", not_found());
-    let v = fail_json(go(&mut fake, "pinch('out');\ntap('no such label');", json!({})).await);
-    assert_eq!(v["outcome"], "unknown");
-    assert_eq!(v["inputs_sent"], 1);
+    let code = r#"const initial = read();
+if (initial.ok && args.zoom) {
+  pinch(args.zoom);
+}
+const current = read();
+if (current.ok) {
+  tap(args.marker);
+}"#;
+
+    let mut untouched = Fake::default().answer("tap", not_found());
+    let before = fail_json(go(&mut untouched, code, json!({"zoom": null, "marker": "Museum entrance"})).await);
+    assert_eq!(before["error"]["code"], "script_failed");
+    assert_eq!(before["outcome"], "not_sent");
+    assert_eq!(before["inputs_sent"], 0);
+    assert_eq!(untouched.names(), ["read", "read", "tap"]);
+
+    let mut zoomed = Fake::default().answer("tap", not_found());
+    let after = fail_json(go(&mut zoomed, code, json!({"zoom": "out", "marker": "Museum entrance"})).await);
+    assert_eq!(after["error"]["code"], "script_failed");
+    assert_eq!(after["outcome"], "unknown");
+    assert_eq!(after["inputs_sent"], 1);
+    assert_eq!(after["failed_call"]["cmd"], "tap");
+    assert_eq!(after["failed_call"]["line"], 7);
+    assert_eq!(after["failed_call"]["outcome"], "not_sent");
+    assert_eq!(zoomed.names(), ["read", "pinch", "read", "tap"]);
 }
 
 #[tokio::test]
 async fn scripting_t08_own_throw_with_line() {
     let mut fake = Fake::default();
-    let v = fail_json(go(&mut fake, "tap('a');\n\nthrow new Error('기대한 화면이 아닙니다');", json!({})).await);
+    let code = "tap(args.title);\nthrow new Error(`title not confirmed: ${args.title}`);\ntap('Continue');";
+    let v = fail_json(go(&mut fake, code, json!({"title": "Downloads"})).await);
     assert_eq!(v["error"]["code"], "script_error");
-    assert_eq!(v["error"]["message"], "기대한 화면이 아닙니다");
-    assert_eq!(v["line"], 3);
-    assert_eq!(v["outcome"], "unknown");
-    assert_eq!(v["inputs_sent"], 1);
-    assert!(v["error"]["hint"].is_string());
+    assert_eq!(v["error"]["message"], "title not confirmed: Downloads");
+    assert!(v["error"]["hint"].as_str().is_some_and(|hint| !hint.is_empty()));
+    assert_eq!((&v["line"], &v["outcome"], &v["inputs_sent"]), (&json!(2), &json!("unknown"), &json!(1)));
+    assert_eq!(fake.names(), ["tap"]);
 }
 
 #[tokio::test]
@@ -474,18 +509,41 @@ async fn scripting_t17_hint_option() {
 #[tokio::test]
 async fn scripting_t18_request_shape_and_names() {
     let mut fake = Fake::default();
-    let e = run_with(json!({}), Duration::from_secs(5), 64, &mut fake).await.unwrap_err();
+    let e = run_with(json!({"args": {"files": []}}), Duration::from_secs(5), 64, &mut fake).await.unwrap_err();
     assert_eq!(e.code, "invalid_argument");
     assert_eq!(e.message, "script needs `code`");
-    let req = json!({"code": "return { n: Number(args.n) + 1 }", "args": {"n": "41"}, "script": "answer", "source": "builtin:answer"});
+    assert!(fake.sent.is_empty());
+
+    let code = r#"const listing = read();
+const documents = args.files.filter(name => name.endsWith('.pdf'));
+if (!listing.ok || documents.length === 0) {
+  throw new Error('no document to open');
+}
+tap(documents[0]);
+const opened = read();
+log('opened', documents[0]);
+output('matches', documents);
+return { confirmed: opened.ok };"#;
+    let req = json!({"code": code, "args": {"files": ["photo.heic", "itinerary.pdf"]}, "script": "open-document", "source": "fixture:travel"});
     let r = run_with(req, Duration::from_secs(5), 64, &mut fake).await.unwrap();
-    assert_eq!(r["outputs"], json!({"n": 42}));
-    assert_eq!(r["script"], "answer");
-    assert_eq!(r["source"], "builtin:answer");
-    // Copied into a failure too.
-    let req = json!({"code": "throw new Error('x')", "script": "answer", "source": "builtin:answer"});
-    let v = fail_json(run_with(req, Duration::from_secs(5), 64, &mut fake).await);
-    assert_eq!(v["script"], "answer");
+    assert_eq!(r["outputs"], json!({"matches": ["itinerary.pdf"], "confirmed": true}));
+    assert_eq!(r["logs"], json!(["opened itinerary.pdf"]));
+    assert_eq!(r["calls"], 3);
+    assert_eq!(r["inputs_sent"], 1);
+    assert_eq!(r["script"], "open-document");
+    assert_eq!(r["source"], "fixture:travel");
+    assert_eq!(fake.names(), ["read", "tap", "read"]);
+
+    let mut empty = Fake::default();
+    let req =
+        json!({"code": code, "args": {"files": ["voice.m4a"]}, "script": "open-document", "source": "fixture:travel"});
+    let v = fail_json(run_with(req, Duration::from_secs(5), 64, &mut empty).await);
+    assert_eq!(v["error"]["code"], "script_error");
+    assert_eq!(v["error"]["message"], "no document to open");
+    assert_eq!(v["inputs_sent"], 0);
+    assert_eq!(v["script"], "open-document");
+    assert_eq!(v["source"], "fixture:travel");
+    assert_eq!(empty.names(), ["read"]);
 }
 
 #[tokio::test]

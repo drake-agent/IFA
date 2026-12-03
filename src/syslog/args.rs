@@ -155,14 +155,14 @@ fn parse_start(map: &Map<String, Value>) -> Res<StartArgs> {
         None => None,
         Some(v) => Some(u32::try_from(whole("pid", v)?).map_err(|_| Fail::invalid("`pid` is out of range"))?),
     };
-    let level = match map.get("level") {
-        None => None,
-        Some(v) => Some(
+    let level = map
+        .get("level")
+        .map(|v| {
             v.as_str()
                 .and_then(Level::parse)
-                .ok_or_else(|| Fail::invalid("`level` takes debug, info, notice, error or fault"))?,
-        ),
-    };
+                .ok_or_else(|| Fail::invalid("`level` takes debug, info, notice, error or fault"))
+        })
+        .transpose()?;
     let output = match map.get("output") {
         None => None,
         Some(Value::String(s)) if std::path::Path::new(s).is_absolute() => Some(s.clone()),
@@ -228,6 +228,32 @@ mod tests {
     }
 
     #[test]
+    fn start_level_filter_contract() {
+        assert_eq!(start(json!({"action": "start"})).level, None);
+        for (level, expected) in [
+            (json!(null), None),
+            (json!(" \tDeBuG\n"), Some(Level::Debug)),
+            (json!("INFO  "), Some(Level::Info)),
+            (json!("  DeFaUlT\r\n"), Some(Level::Notice)),
+            (json!("\nFault"), Some(Level::Fault)),
+        ] {
+            assert_eq!(start(json!({"action": "start", "level": level})).level, expected, "{level}");
+        }
+        for level in [
+            json!(3),
+            json!(false),
+            json!(["error"]),
+            json!({"name": "info"}),
+            json!(""),
+            json!("warning"),
+            json!("no tice"),
+        ] {
+            let message = bad(json!({"action": "start", "level": level})).message;
+            assert_eq!(message, "`level` takes debug, info, notice, error or fault", "{level}");
+        }
+    }
+
+    #[test]
     fn syslog_t30_start_defaults() {
         let s = start(json!({"action": "start", "process": "Preferences", "level": "default", "pid": null}));
         assert_eq!(s.process, ["Preferences"]);
@@ -247,18 +273,34 @@ mod tests {
 
     #[test]
     fn syslog_t31_app_values() {
-        assert_eq!(start(json!({"action": "start", "app": "com.naver.papago"})).app, ["com.naver.papago"]);
+        let fixture = json!({
+            "single": "org.example.lantern",
+            "several": ["지도 노트", "org.example.ferry", "Café Journal"]
+        });
+        let single = start(json!({"action": "start", "app": fixture["single"].clone()}));
+        assert_eq!(single.app, ["org.example.lantern"]);
+        let several = start(json!({"action": "start", "app": fixture["several"].clone()}));
+        assert_eq!(several.app, ["지도 노트", "org.example.ferry", "Café Journal"]);
+
+        let invalid_name = "`app` takes a bundle id or an app's name, as `ifa launch` does";
+        for value in [json!("   "), json!(["지도 노트", ""])] {
+            assert_eq!(bad(json!({"action": "start", "app": value})).message, invalid_name);
+        }
+        for value in [json!(false), json!({"name": "Café Journal"})] {
+            assert_eq!(bad(json!({"action": "start", "app": value})).message, "`app` takes a name or a list of names");
+        }
+        for value in [json!(["org.example.ferry", false]), json!(["Café Journal", {"id": 4}]), json!([["지도 노트"]])]
+        {
+            assert_eq!(bad(json!({"action": "start", "app": value})).message, "`app` takes names");
+        }
         assert_eq!(
-            start(json!({"action": "start", "app": ["com.naver.papago", "설정"]})).app,
-            ["com.naver.papago", "설정"]
+            bad(json!({"action": "read", "app": fixture["several"].clone()})).message,
+            "`syslog read` takes no `app`"
         );
-        let msg = "`app` takes a bundle id or an app's name, as `ifa launch` does";
-        assert_eq!(bad(json!({"action": "start", "app": ""})).message, msg);
-        assert_eq!(bad(json!({"action": "start", "app": ["a", " "]})).message, msg);
-        assert_eq!(bad(json!({"action": "start", "app": 7})).message, "`app` takes a name or a list of names");
-        assert_eq!(bad(json!({"action": "start", "app": [1]})).message, "`app` takes names");
-        assert_eq!(bad(json!({"action": "read", "app": "x"})).message, "`syslog read` takes no `app`");
-        assert_eq!(bad(json!({"action": "stop", "app": "x"})).message, "`syslog stop` takes no `app`");
+        assert_eq!(
+            bad(json!({"action": "stop", "app": fixture["single"].clone()})).message,
+            "`syslog stop` takes no `app`"
+        );
     }
 
     #[test]
