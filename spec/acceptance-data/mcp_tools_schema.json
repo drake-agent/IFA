@@ -1,0 +1,495 @@
+[
+  {
+    "name": "ifa_connect",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "ip": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ip"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "ifa_read",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "app": {
+          "type": "boolean"
+        },
+        "all": {
+          "type": "boolean"
+        },
+        "full": {
+          "type": "boolean"
+        },
+        "max_age_ms": {
+          "type": "integer"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "ifa_find",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "selector": {
+          "type": [
+            "string",
+            "object"
+          ]
+        },
+        "all": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "selector"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "ifa_tap",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": [
+            "string",
+            "object"
+          ]
+        },
+        "long_ms": {
+          "type": "integer"
+        },
+        "double": {
+          "type": "boolean"
+        },
+        "no_wait": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "ifa_swipe",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "direction": {
+          "type": "string",
+          "enum": [
+            "up",
+            "down",
+            "left",
+            "right"
+          ]
+        },
+        "from": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "to": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "duration_ms": {
+          "type": "integer"
+        },
+        "drag": {
+          "type": "boolean"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "ifa_pinch",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "direction": {
+          "type": "string",
+          "enum": [
+            "in",
+            "out"
+          ]
+        },
+        "scale": {
+          "type": "number",
+          "minimum": 0.25,
+          "maximum": 4
+        },
+        "rotate": {
+          "type": "number",
+          "minimum": -180,
+          "maximum": 180
+        },
+        "at": {
+          "type": [
+            "string",
+            "object"
+          ]
+        },
+        "duration_ms": {
+          "type": "integer"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "ifa_scroll",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "direction": {
+          "type": "string",
+          "enum": [
+            "up",
+            "down"
+          ]
+        },
+        "until": {
+          "type": [
+            "string",
+            "object"
+          ]
+        },
+        "max": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "direction"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "ifa_type",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "clear": {
+          "type": "boolean"
+        },
+        "submit": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "ifa_key",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "key"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "ifa_button",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "button": {
+          "type": "string",
+          "enum": [
+            "home",
+            "lock",
+            "volume_up",
+            "volume_down"
+          ]
+        }
+      },
+      "required": [
+        "button"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "ifa_launch",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "app": {
+          "type": "string"
+        },
+        "restart": {
+          "type": "boolean"
+        },
+        "arguments": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "environment": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "app"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "ifa_apps",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "ifa_dnd",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "on",
+            "off",
+            "status"
+          ]
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "ifa_syslog",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "start",
+            "read",
+            "stop",
+            "status"
+          ]
+        },
+        "app": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "process": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "pid": {
+          "type": "integer"
+        },
+        "level": {
+          "type": "string",
+          "enum": [
+            "debug",
+            "info",
+            "notice",
+            "error",
+            "fault"
+          ]
+        },
+        "buffer_entries": {
+          "type": "integer"
+        },
+        "buffer_mb": {
+          "type": "integer"
+        },
+        "output": {
+          "type": "string"
+        },
+        "max_mb": {
+          "type": "integer"
+        },
+        "after": {
+          "type": "integer"
+        },
+        "grep": {
+          "type": "string"
+        },
+        "max": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "ifa_screenshot",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "ifa_record",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "start",
+            "stop",
+            "status"
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "display": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "ifa_batch",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "steps": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      },
+      "required": [
+        "steps"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "ifa_script",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "args": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "code"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "ifa_run",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "args": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "ifa_scripts",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "ifa_doctor",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "no_touch_test": {
+          "type": "boolean"
+        },
+        "fix_wifi": {
+          "type": "boolean"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  }
+]

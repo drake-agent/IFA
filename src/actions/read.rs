@@ -1,0 +1,67 @@
+//! `read` and `find` (accessibility.md §7, mcp.md `ifa_find`).
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use super::{FIND_ARGS, READ_ARGS, flag, get, screen_fields, strict, uint};
+use crate::ctx::Ctx;
+use crate::i18n::t;
+use crate::model::link::Fresh;
+use crate::model::tree::BuildOptions;
+use crate::reply::Fields;
+use crate::reply::{Fail, Res};
+use crate::selector::Selector;
+
+pub async fn read(ctx: &mut Ctx, args: Value) -> Res<Fields> {
+    let m = strict("read", &args, READ_ARGS)?;
+    let app = flag(&m, "app")?;
+    let opts = BuildOptions { all: flag(&m, "all")?, raw: flag(&m, "raw")? };
+    let full = flag(&m, "full")? || opts.raw;
+    let fresh = match uint(&m, "max_age_ms")? {
+        Some(ms) => Fresh::MaxAge(Duration::from_millis(ms)),
+        None => Fresh::Force,
+    };
+    let mut r = ctx.session.reading(fresh, full, opts).await?;
+    if app && let Some(front) = r.screen.apps.first().cloned() {
+        r.screen.elements.retain(|e| e.pid == front.pid);
+        r.screen.apps = vec![front];
+    }
+    let mut f = screen_fields(&r);
+    let pass = if full || r.screen.elements.iter().any(|e| e.identifier.is_some()) { "full" } else { "initial" };
+    f.insert("pass".into(), json!(pass));
+    if let Some(why) = &r.screen.display_unknown {
+        f.insert(
+            "warning".into(),
+            json!({
+                "code": crate::codes::DISPLAY_UNKNOWN,
+                "message": format!("the display in use could not be told ({why}); the screen size may be that of the other display"),
+                "hint": t(
+                    "폰을 접거나 펴는 중이면 잠시 뒤 `ifa read`로 다시 읽으세요. 제스처는 보내기 전에 화면을 다시 확인하며, 이 읽기의 좌표는 화면을 다시 읽을 때까지 보내지 않습니다.",
+                    "If the phone is folding or unfolding, wait a moment and read again with `ifa read`. Gestures check the display again before they are sent, and points from this reading are not sent until the screen is read again.",
+                ),
+            }),
+        );
+    }
+    Ok(f)
+}
+
+pub async fn find(ctx: &mut Ctx, args: Value) -> Res<Fields> {
+    let m = strict("find", &args, FIND_ARGS)?;
+    let sel = match get(&m, "selector") {
+        Some(v) => Selector::from_value(v)?,
+        None => return Err(Fail::invalid("find needs `selector`")),
+    };
+    let opts = BuildOptions { all: flag(&m, "all")?, raw: false };
+    let full = sel.needs_ids();
+    let r = ctx.session.reading(Fresh::Force, full, opts).await?;
+    let found = sel.find(&r.screen);
+    let mut f = Fields::new();
+    f.insert("selector".into(), json!(sel.describe()));
+    f.insert("count".into(), json!(found.len()));
+    f.insert("elements".into(), json!(found));
+    if full && !r.screen.elements.iter().any(|e| e.identifier.is_some()) {
+        f.insert("note".into(), json!("this reading came without identifiers, so id= could not match; try again"));
+    }
+    Ok(f)
+}

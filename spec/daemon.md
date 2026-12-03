@@ -1,0 +1,252 @@
+# Resident daemon and IPC
+
+Every phone command goes through one long-lived process per phone, the **daemon** (`ifa daemon`, hidden subcommand).
+Between calls it holds open the tunnel, the input session and the accessibility subscription, so a call after the
+first one does not pay for connecting. The CLI (`cli.md`) and the MCP server (`mcp.md`) are both clients of it.
+
+## 1. One daemon per phone
+
+- A daemon serves exactly one UDID. Several daemons for different phones may run at once on one computer.
+- A second daemon for the same UDID refuses to start: it first tries to connect to the phone's endpoint, and if that
+  succeeds it exits 1 with `ifa daemon: a daemon for <udid> is already running` on stderr.
+  Two daemons started in the same instant on macOS can both pass that check; the later bind replaces the
+  socket file. The client's spawn path makes this rare (section 3). Windows refuses the second by the pipe's
+  first-instance rule.
+- Start order: set up logging (`IFA_LOG`), ensure the state dir (0700), refuse if a daemon already answers, load the
+  config (`config-env.md` §1; a bad config ends the daemon with exit 1 before it binds), bind the endpoint, write the
+  pid file, log `daemon for <udid> listening, build <stamp>`. Effective idle limit = `max(idle_exit_secs, 30)` s.
+- The daemon does **not** contact the phone at start. It connects on the first command that needs the phone, so a
+  daemon for a UDID that is not connected starts fine and answers commands that need no phone (for example a batch
+  refused at validation, a script that sends nothing).
+
+## 2. Transport and endpoint
+
+| OS | Endpoint | Notes |
+|---|---|---|
+| macOS (Unix) | Unix stream socket at `<state dir>/<udid>.sock` | Any stale file at the path is removed before binding. Mode 0600. The state dir is 0700. |
+| Windows | Named pipe `\\.\pipe\ifa-<udid>` | Created as first instance only; remote clients rejected. A client that gets "pipe busy" retries every 20 ms, up to 100 times, then fails with `the daemon's pipe stayed busy`. |
+
+Unix socket paths are limited to about 104 bytes on macOS; a long `IFA_STATE_DIR` makes binding fail (tests use short
+dirs under `/tmp`).
+
+Also at start the daemon writes its pid as decimal text to `<state dir>/<udid>.pid` (used to kill a stuck daemon).
+
+## 3. How the CLI finds or starts the daemon
+
+For each request:
+
+1. Connect to the endpoint. On success go to step 4.
+2. Otherwise start one: ensure the state dir exists (0700); open `<state dir>/<udid>.log` for append (created 0600);
+   spawn the same executable (`current exe`) with arguments `daemon --udid <udid>`, stdin from null, stdout and stderr
+   both appended to that log, detached from the terminal (macOS: a new session; Windows: detached, new process group,
+   no console window, and the CLI's own std handles must not be inherited so a caller reading the CLI through a pipe
+   is not held open by the daemon). The child inherits the CLI's environment and working directory.
+   A spawn failure → `daemon_unreachable`, message `cannot start the daemon: <OS error>`.
+3. Poll the endpoint every 40 ms for up to 8 s. If it never answers → `daemon_unreachable`, message
+   `the daemon did not come up; see <log path>` (exact form).
+4. Send the request (section 4). A write failure → `daemon_unreachable`, message `write: <OS error>`.
+5. Read one reply line, waiting at most **the command's budget + 100 s** (section 6).
+
+All `daemon_unreachable` results are `not_sent` (exit 1).
+
+### 3.1 Build check and replacement
+
+Each request carries the client's **build stamp**: `<crate version>-<size of the executable in bytes>-<its mtime in
+Unix seconds>`, or `<crate version>-unknown` when the executable cannot be inspected. A daemon compares it with its own
+stamp; on a mismatch it does nothing and replies `daemon_outdated` (`not_sent`, message
+`the daemon runs an older build`). The client then stops that daemon (section 7), starts a new one and sends the same
+request again. At most 3 attempts in all; then `daemon_unreachable`, message
+`the daemon keeps reporting an older build`. `ping` and `shutdown` skip the build check.
+
+So after `ifa` is rebuilt or reinstalled, the next call transparently replaces the old daemon. Anything held in the old
+daemon (syslog capture buffer, a recording) ends with it, with the reason
+`the daemon was stopped (ifa stop, or replaced by a newer build)`.
+
+## 4. Wire contract
+
+One connection carries **one request line and one reply line**, then both sides close. Lines are UTF-8 JSON objects
+terminated by `\n` (the JSON itself contains no raw newline).
+
+Request:
+
+```
+{"build": "<stamp>", "cmd": "<command name>", "args": <JSON value>}
+```
+
+`args` may be missing (treated as `null`). Arguments of each command: section 5.
+
+Reply: a result envelope as in `cli.md` §4.1, except `ping`.
+
+| Received | Reply |
+|---|---|
+| empty or whitespace-only line, or EOF | connection closed, no reply |
+| a line that is not a valid request | `invalid_argument`, message `bad request: <parser error>` |
+| `ping` | `{"ok": true, "build": <daemon stamp>, "pid": <int>, "udid": <str>}` (no envelope); answered at once even while another command runs |
+| `shutdown` | waits for the command in flight, replies `{"ok": true}`, then exits 0 (section 7) |
+| any other name with a different build | `daemon_outdated` (3.1) |
+| `status` | session state: `udid`, `connection`, `tunnel` (bool), `accessibility` (bool: subscription open), `input_session` (bool), `connects` (int), `ax_restarts` (int), `capture` (syslog state), `recording` (recording state or null), `pid`, `build` |
+| `debug_drop_tunnel` | only when the daemon's env has `IFA_DEBUG=1`: closes the tunnel under the open connections (as a pulled cable would) and replies `{closed: bool}`; otherwise it is an unknown command |
+| `debug_media_status` | only with `IFA_DEBUG=1`: asks the phone about its media streams on a new connection and replies `{status: <text>}`; otherwise unknown |
+| a command of the registry (section 5) | its result |
+| anything else | `invalid_argument`, message ``unknown command `<name>` `` |
+
+A request that waited for its turn and the reply both refresh the daemon's "last request" clock (section 8).
+
+## 5. Commands and their request arguments
+
+Absent CLI options are sent as JSON `null`. The CLI builds these; MCP builds the same shapes (`mcp.md`).
+
+| `cmd` | `args` |
+|---|---|
+| `read` | `{app, all, full, raw: bool, max_age_ms: int|null}` |
+| `find` | `{selector: str, all: bool}` |
+| `tap` | `{target: str, long_ms: int|null, double: bool, no_wait: bool}` |
+| `swipe` | `{direction: str}` or `{from: [x, y], to: [x, y]}` (numbers), plus `duration_ms` when given, and `drag: bool` |
+| `pinch` | `{direction, scale, rotate, at, duration_ms}` (each may be null) |
+| `scroll` | `{direction: str, until: str|null, max: int|null}` |
+| `type` | `{text: str, clear: bool, submit: bool}` |
+| `key` | `{key: str}` |
+| `button` | `{button: str}` |
+| `launch` | `{app: str, restart: bool, arguments: [str], environment: {str: str}}` |
+| `apps` | `null` |
+| `screenshot` | `{path: <absolute path>}` |
+| `record` | `{action: str, path: <absolute path>|null, display: int|null}` |
+| `dnd` | `{action: str}` |
+| `syslog` | `{action, process: [str]|null, app: [str]|null, pid, level, output: <absolute path>|null, max_mb, buffer_entries, buffer_mb, after, grep, max}` (empty lists are sent as null) |
+| `doctor` | `{no_touch_test: bool, fix_wifi: bool}` (`setup` sends `{fix_wifi}` only) |
+| `batch` | `{steps: [ … ]}` (`scripting.md`) |
+| `script` | `{code: str, args: {str: str}}`, plus `script` (name) and `source` (path or `builtin:<name>`) for `ifa run` (`scripting.md`) |
+
+The daemon refuses an output path that is not a string (`` `<field>` takes a path ``) or not absolute
+(`` `<field>` must be an absolute path ``) with `invalid_argument` (both exact).
+
+## 6. Time budgets
+
+Each command has a budget: the longest the daemon lets one request run. The authoritative list is
+`acceptance-data/daemon_budget.txt`: one line per name,
+`<name> <seconds>s`, including names outside the registry to pin the default.
+
+| Budget | Commands |
+|---|---|
+| 600 s | `batch` |
+| 900 s | `script` (the longest script time, 840 s, plus 60 s, so a script stops itself first; see `[script] timeout_secs`) |
+| 120 s | `doctor` |
+| 90 s (default) | every other name: `ping`, `shutdown`, `read`, `find`, `tap`, `swipe`, `pinch`, `scroll`, `type`, `key`, `button`, `launch`, `apps`, `screenshot`, `dnd`, `syslog`, `record`, `status`, `debug_drop_tunnel`, `debug_media_status`, and any unknown name |
+
+When a command passes its budget, the daemon abandons it and **resets the session**: tunnel, accessibility and input
+connections are dropped (a syslog capture and a recording end, with a reason that starts
+`the connection to the phone was reset: `), and the next command reconnects. Reply: `outcome: "unknown"`,
+`error.code: "timeout"`, message ``` `<cmd>` did not finish within <N> s ``` (exact form), hint (localized): some input
+may have gone out, check the screen with `ifa read`.
+
+Client patience is budget + 100 s. If the daemon has not replied by then, the client kills it (section 7.1) and
+returns `outcome: "unknown"`, `error.code: "daemon_timeout"`, message
+`the daemon did not answer within <N> s and was stopped` (N = budget + 100), hint (localized): the input may have
+gone out, do not resend, check the screen with `ifa read`. Exit 2.
+
+## 7. Stopping (`ifa stop`, replacement)
+
+1. Connect; none → "no daemon was running" (`stopped: false`).
+2. Send `{"build": …, "cmd": "shutdown", "args": null}`. The daemon takes the session lock (so the command in
+   flight finishes first), ends any syslog capture and recording with the reason above (a recording's file is
+   completed), replies `{"ok": true}`, closes the session, removes the socket file and the pid file, and exits 0.
+3. The client waits up to 90 s (the `shutdown` budget) for the reply. If none, it kills the daemon (7.1) and counts
+   it as stopped.
+4. After a reply it waits up to 5 s, polling every 40 ms, until the endpoint no longer accepts connections.
+
+### 7.1 Killing a stuck daemon
+
+Read the pid file; only if the pid is > 1 **and** that process is this same program run as this phone's daemon, kill
+it (SIGKILL on macOS, `taskkill /F` on Windows). "Same program": the process's executable file name equals this
+executable's file name (case-insensitive). "This phone's daemon": its arguments after the program are exactly the
+`daemon` word once plus `--udid <udid>` or `--udid=<udid>`, optionally with `--human`/`--json`, in any order, and
+nothing else. (macOS reads `ps -o comm=` and `ps -o args=`; Windows reads the command line through CIM.) A reused pid
+or another program is never killed. Then remove the socket file and the pid file either way.
+
+Examples: ` daemon --udid 0000-AB` ✓; ` --udid 0000-AB daemon` ✓; ` --human daemon --udid=0000-AB` ✓;
+` daemon --udid 0000-CD` ✗; ` read --udid 0000-AB` ✗; ` --udid 0000-AB type daemon` ✗;
+` daemon daemon --udid 0000-AB` ✗; ` daemon` ✗.
+
+## 8. Idle behavior and housekeeping
+
+Every 5 s the daemon runs housekeeping, **only if no command holds the session** (it never waits for one):
+
+- finish closing connections abandoned by a reset;
+- check a running recording (it may end on its own, `media.md`);
+- close the input session when unused for more than `[daemon] input_idle_secs` (default 120 s);
+- stop media streams left on the phone by an earlier killed daemon (`media.md`);
+- **idle exit**: when the time since the last request is more than `max(idle_exit_secs, 30)` seconds (default 1800),
+  and no recording holds the daemon, it ends a capture/recording with the reason
+  `the daemon exited after its idle time`, closes the session, removes socket and pid file, logs `idle, exiting` and
+  exits 0. A running recording holds the daemon (it ends itself at `record_max_secs`). A recording that ended on its
+  own and was not yet reported holds the daemon for one more idle period. A syslog capture does not hold it.
+
+After every command: if `input_idle_secs = 0`, the input session is closed right away (the phone shows screen sharing
+only while input is sent, at 3 to 4 s more per input); abandoned connections are cleaned up.
+
+Before every command: if the tunnel was found closed (heartbeat lost, cable pulled), the session is reset (an event
+`connection`/`closed` is recorded) and the command reconnects (`device-protocol.md`). The command itself is never
+re-sent by the daemon.
+
+## 9. Concurrency
+
+- Connections are accepted concurrently, but **commands run one at a time** per daemon, in arrival order (a fair
+  lock). There is no command that may run beside another: a `read` sent while a `script` runs waits until the script
+  ends (and its wait counts against its own client patience, not its daemon budget, which starts when it gets the
+  lock).
+- `ping` never waits for the lock.
+- `shutdown` waits for the command in flight.
+- Long-lived work that runs *between* commands (a recording, a syslog capture) lives in the daemon and does not block
+  other commands; see `media.md`, `syslog.md`.
+- A script runs inside one `script` request; its calls are executed by the daemon in that request, not as new
+  requests, so they do not queue behind other clients mid-script.
+
+## 10. Connection loss between CLI and daemon
+
+- **Reply lost after the request was sent** (the daemon died, or closed the connection with no reply line, or sent a
+  line that is not JSON): the client returns `outcome: "unknown"`, `error.code: "daemon_connection_lost"`, message
+  `the daemon closed the connection before answering` (exact), hint (localized): the input may have gone out, do not
+  resend, check the screen with `ifa read`. Exit 2. **The request is never sent again**, whatever the command (this
+  holds for `type`, `tap` and `script`, on sockets and named pipes).
+- **Cannot connect or write before sending**: `daemon_unreachable`, `not_sent` (section 3).
+- **Client goes away mid-command** (Ctrl+C, closed pipe): the daemon finishes the command anyway; writing the reply
+  fails and is logged as `connection error: <detail>`. The input is not undone.
+- The only automatic resend is after `daemon_outdated`, which the daemon guarantees came before any work.
+
+## 11. Logs and files
+
+| Path (under the state dir, `config-env.md` §3) | Written by | Content |
+|---|---|---|
+| `<udid>.sock` | daemon | the endpoint (macOS) |
+| `<udid>.pid` | daemon | its pid, decimal |
+| `<udid>.log` | daemon stdout/stderr (append) | lines `[<YYYY-MM-DDTHH:MM:SSZ>] <message>`: `daemon for <udid> listening, build <stamp>` at start; `<cmd> -> <outcome> <code>` for each failed command; `shutdown requested`; `idle, exiting`; `connection error: …`. Also library warnings (filter `IFA_LOG`, default `warn`, no colors) and, with `IFA_TRACE=1`, timing lines `[trace <ms since first trace, right-aligned 8>] <text>`. |
+| `events/<pid>.jsonl` | CLI and daemon | event records (`config-env.md` §4) |
+
+Request payloads, screen contents and pairing records are never written to the log or events.
+
+## Acceptance tests
+
+1. With no daemon running, `ifa read` starts `ifa daemon --udid <udid>` detached; a second `ifa read` reuses it (one
+   pid in `<udid>.pid`, same `pid` from `ifa debug ping`).
+2. `ifa daemon --udid X` while a daemon for X runs → stderr `ifa daemon: a daemon for X is already running`, exit 1.
+3. A request line `{"cmd":"read"}` (no build) → `invalid_argument` starting `bad request: `.
+4. A request with a wrong `build` for `read` → `daemon_outdated`, `not_sent`; the same for `ping` → `ping` reply.
+5. After replacing the `ifa` binary, `ifa read` stops the old daemon and the reply comes from a new pid.
+6. `{"build":<ok>,"cmd":"no_such_command"}` → `invalid_argument`, ``unknown command `no_such_command` ``.
+7. `debug_drop_tunnel` without `IFA_DEBUG=1` in the daemon's env → unknown command.
+8. The budget of each name equals `acceptance-data/daemon_budget.txt` line by line (24 lines, `no_such_command 90s`).
+9. A fake daemon that reads one request and closes: the CLI prints `daemon_connection_lost`, `unknown`, exit 2, and no
+   second connection arrives within 100 ms.
+10. A fake daemon that never replies to `read`: after 190 s the CLI prints `daemon_timeout` with
+    `the daemon did not answer within 190 s and was stopped`, exit 2; a pid file pointing at an unrelated process is
+    not killed.
+11. `ifa stop` with a daemon running → `stopped: true`; socket and pid files are gone within 5 s.
+12. `ping` sent while a long `script` runs is answered at once; `read` sent at the same time is answered after the
+    script ends.
+13. `[daemon] idle_exit_secs = 10` → the daemon exits after about 30 s idle (the floor), not 10.
+14. A daemon with a running recording does not exit at its idle time.
+15. On macOS the socket file is mode 0600, the state dir 0700, the log file 0600.
+16. REAL-PHONE: `ifa debug debug_drop_tunnel` (daemon started with `IFA_DEBUG=1`) then `ifa read` → the read succeeds
+    on a new tunnel; `ifa debug status` shows `connects` one higher.
+17. REAL-PHONE: a command that exceeds its budget (for example a hung read) → `timeout`, `unknown`; the next command
+    reconnects and works.

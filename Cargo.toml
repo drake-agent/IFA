@@ -1,0 +1,41 @@
+[package]
+name = "ifa"
+version = "0.1.10"
+edition = "2024"
+description = "Read and operate a real iPhone from an agent: CLI, resident daemon and MCP server"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "ifa"
+path = "src/main.rs"
+
+[dependencies]
+idevice = { version = "=0.1.68", features = ["usbmuxd", "tcp", "core_device_proxy", "rsd", "xpc", "core_device", "display_stream", "dvt", "amfi", "mobile_image_mounter", "cryptexd", "tss", "heartbeat", "syslog_relay", "tunnel_tcp_stack_pcap"] }
+rquickjs = { version = "0.9", features = ["full-async", "allocator"] }
+shiguredo_mp4 = "=2026.5.0"
+tokio = { version = "1", features = ["full"] }
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+plist = "1"
+toml = "0.8"
+regex = "1"
+unicode-normalization = "0.1"
+uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+libc = "0.2"
+rand = "0.8"
+async-trait = "0.1"
+futures = "0.3"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["full", "test-util"] }
+
+# jktcp with a longer retransmit give-up (vendor/jktcp/src/adapter.rs, MAX_RETRIES
+# and MAX_RTO_SHIFT): an open connection survives about 60 s without an ACK.
+[patch.crates-io]
+jktcp = { path = "vendor/jktcp" }

@@ -1,0 +1,13 @@
+launch
+wait_for
+tap
+type
+swipe
+pinch
+scroll_until
+read_field
+read_list
+assert
+button
+key
+sleep

@@ -1,0 +1,419 @@
+//! The device session: one phone link plus what the commands above it need
+//! to remember between calls (the last screen size, the app list, when the
+//! screen last changed, the money guard's "system panel seen" mark).
+//!
+//! Readings come out of here with the screen-size retries and, on a phone
+//! with several displays, the display in use (accessibility.md §4.4).
+//!
+//! The link is private. Input leaves only through the methods under
+//! "input" below (and `press` in `gate`), each of which runs the input
+//! gate's `check` first; everything else here reads or manages the phone
+//! and sends no input (`tests/input_gate.rs`).
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use super::apps_cache::AppCache;
+use super::gate::Intent;
+use crate::codes;
+use crate::config::Config;
+use crate::model::display::{ActiveDisplay, Canvas, Space};
+use crate::model::gesture::{Gesture, KeyCombo};
+use crate::model::link::{AppEntry, Clip, Fresh, LaunchRequest, Link, Reading, Reset, SyslogFeed, VideoFeed};
+use crate::model::tree::{BuildOptions, Screen};
+use crate::reply::{Fail, Res};
+
+/// Readings taken when one comes back without an application frame.
+const SIZE_TRIES: usize = 3;
+
+/// The size and display of the last reading that had a size.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Known {
+    pub width: f64,
+    pub height: f64,
+    pub display: Option<ActiveDisplay>,
+}
+
+pub struct Session {
+    link: Box<dyn Link>,
+    pub config: Arc<Config>,
+    /// When a reading last showed a system panel in front (no app name).
+    pub guard_system_seen: Option<Instant>,
+    /// The last screen size seen, for input sent while the screen cannot be read.
+    pub known: Option<Known>,
+    /// When input last went out (readings from before it are stale).
+    pub changed_at: Option<Instant>,
+    /// Only for links that keep no list of their own (`Link::caches_apps`).
+    apps: AppCache,
+}
+
+/// What a paste left on the clipboard: what it held before and the text put
+/// there (`None` when only clearing). Only `Session::paste` makes one, so
+/// the clipboard is put back only after a paste the gate let through.
+pub struct Pasted {
+    saved: Clip,
+    typed: Option<String>,
+}
+
+impl Session {
+    /// A session over a link. Nothing is sent to the phone here.
+    pub fn new(link: Box<dyn Link>, config: Arc<Config>) -> Session {
+        Session { link, config, guard_system_seen: None, known: None, changed_at: None, apps: AppCache::default() }
+    }
+
+    // ---- readings ----
+
+    /// A reading with the screen-size retries and the display (accessibility.md §4.4).
+    pub async fn reading(&mut self, fresh: Fresh, full: bool, opts: BuildOptions) -> Res<Reading> {
+        let mut fresh = fresh;
+        let mut last = None;
+        for _ in 0..SIZE_TRIES {
+            let mut r = self.link.read(fresh, full, opts).await?;
+            let sized = r.screen.width > 0.0 && r.screen.height > 0.0;
+            self.place(&mut r.screen).await;
+            self.note(&r);
+            if sized {
+                self.known =
+                    Some(Known { width: r.screen.width, height: r.screen.height, display: r.screen.display.clone() });
+                return Ok(r);
+            }
+            last = Some(r);
+            fresh = Fresh::Force;
+        }
+        let mut r = last.expect("at least one reading");
+        if let Some(k) = &self.known
+            && (r.screen.width <= 0.0 || r.screen.height <= 0.0)
+        {
+            r.screen.width = k.width;
+            r.screen.height = k.height;
+        }
+        Ok(r)
+    }
+
+    /// The newest reading the link holds, if no input went out after it.
+    pub fn recent(&self) -> Option<Reading> {
+        let r = self.link.latest()?;
+        match self.changed_at {
+            Some(t) if r.at <= t => None,
+            _ => Some(r),
+        }
+    }
+
+    /// The newest reading the link holds, even one from before the last input.
+    pub fn latest(&self) -> Option<Reading> {
+        self.link.latest()
+    }
+
+    /// One attribute of one element (accessibility.md §3); `None` = no such
+    /// attribute or element gone.
+    pub async fn attribute(&mut self, key: (i64, u64), attribute: u32, limit: Duration) -> Res<Option<Value>> {
+        self.link.attribute(key, attribute, limit).await
+    }
+
+    /// Whether the phone sent unasked dumps within this long before now.
+    pub fn unasked_within(&self, within: Duration) -> bool {
+        self.link.unasked_within(within)
+    }
+
+    /// lockdown `PasswordProtected`; `None` = not known.
+    pub async fn password_protected(&mut self) -> Option<bool> {
+        self.link.password_protected().await
+    }
+
+    /// On a phone with several displays, which one the reading is on.
+    async fn place(&mut self, screen: &mut Screen) {
+        if !self.several_displays() {
+            return;
+        }
+        match self.link.active_display().await {
+            Ok(d) => {
+                let (w, h) = d.screen_size();
+                screen.width = w;
+                screen.height = h;
+                screen.display = Some(d);
+                screen.display_unknown = None;
+            }
+            Err(f) => {
+                let why = f.message.strip_prefix("the display in use is not known: ").unwrap_or(&f.message).to_string();
+                screen.display = None;
+                screen.display_unknown = Some(why);
+            }
+        }
+    }
+
+    /// Remember a system panel in front (Control Center, a system sheet).
+    fn note(&mut self, r: &Reading) {
+        let system = r.screen.apps.first().is_some_and(|a| a.name.is_none());
+        let after_input = self.changed_at.is_none_or(|t| r.at > t);
+        if system && after_input {
+            self.guard_system_seen = Some(r.at);
+        }
+    }
+
+    /// Something went out to the phone: earlier readings no longer count,
+    /// and a system panel seen before no longer allows a blind touch.
+    pub fn invalidate_readings(&mut self) {
+        self.link.mark_changed();
+        self.changed_at = Some(Instant::now());
+        self.guard_system_seen = None;
+    }
+
+    /// Whether the phone has more than one touchscreen (iPhone Duo).
+    pub fn several_displays(&self) -> bool {
+        self.link.touchscreens() > 1
+    }
+
+    /// Touchscreens the phone has (0 = not known yet).
+    pub fn touchscreens(&self) -> usize {
+        self.link.touchscreens()
+    }
+
+    /// The display in use (asked only on a phone with several displays).
+    pub async fn active_display(&mut self) -> Res<ActiveDisplay> {
+        self.link.active_display().await
+    }
+
+    /// The canvas of the last screen that had a size (screen space).
+    pub fn last_canvas(&self) -> Option<Canvas> {
+        let k = self.known.as_ref()?;
+        Some(Canvas { display: k.display.clone(), size: (k.width, k.height), space: Space::Screen })
+    }
+
+    /// Installed apps, cached until a refresh is asked for. A link that keeps
+    /// its own list is asked directly, so only one list is ever kept.
+    pub async fn list_apps(&mut self, refresh: bool) -> Res<Vec<AppEntry>> {
+        if self.link.caches_apps() {
+            return self.link.list_apps(refresh).await;
+        }
+        if let Some(a) = self.apps.hit(refresh) {
+            return Ok(a);
+        }
+        let list = self.link.list_apps(refresh).await?;
+        Ok(self.apps.keep(list))
+    }
+
+    /// Whether the session itself keeps an app list (tests).
+    #[cfg(test)]
+    pub(crate) fn kept_apps(&self) -> bool {
+        self.apps.hit(false).is_some()
+    }
+
+    // ---- the input session (opens and closes it; sends nothing) ----
+
+    /// Open the input session if needed; how long that took.
+    pub async fn ensure_input(&mut self) -> Res<Duration> {
+        self.link.ensure_input().await
+    }
+
+    pub async fn close_input(&mut self) {
+        self.link.close_input().await
+    }
+
+    /// Take the temporary keyboard away; on failure close the input session.
+    pub async fn close_keyboard(&mut self) {
+        if self.link.keyboard_detach().await.is_err() {
+            self.link.close_input().await;
+        }
+    }
+
+    // ---- input: each checks with the gate first ----
+
+    /// Send a gesture as it is. Only `press` in the gate calls this, after
+    /// its check.
+    pub(super) async fn send_gesture(&mut self, gesture: Gesture) -> Res<()> {
+        let sent = self.link.send_gesture(&gesture).await;
+        self.invalidate_readings();
+        sent
+    }
+
+    /// Keys on a temporary keyboard, judged on `screen` (`submit` when
+    /// Return, Enter or Space is among them). A failure once the keys may
+    /// have gone out is `unknown` `input_failed` with `sent_hint`.
+    pub async fn send_keys(
+        &mut self,
+        screen: &Screen,
+        keys: &[KeyCombo],
+        submit: bool,
+        sent_hint: fn() -> String,
+    ) -> Res<()> {
+        self.check(Intent::Typing { screen, submit }).await?;
+        self.link.ensure_input().await?;
+        if let Err(f) = self.link.keyboard_attach().await {
+            return Err(Fail::not_sent(codes::KEYBOARD_FAILED, f.message));
+        }
+        let pressed = self.link.keyboard_press(keys).await;
+        let detached = self.link.keyboard_detach().await;
+        self.invalidate_readings();
+        if let Err(f) = pressed {
+            self.link.close_input().await;
+            return Err(Fail::unknown(codes::INPUT_FAILED, f.message).hint(sent_hint()));
+        }
+        if detached.is_err() {
+            self.link.close_input().await;
+        }
+        Ok(())
+    }
+
+    /// Paste `text` through the clipboard with `keys` on a temporary
+    /// keyboard that stays attached (`close_keyboard` ends it), judged on
+    /// `screen` (`submit` when Return follows). `target` is what the text
+    /// goes to, or why there is none; it counts only after the gate. A
+    /// failure once the keys may have gone out puts the clipboard back and
+    /// is `unknown` `input_failed` with `sent_hint` and `clipboard_restored`.
+    pub async fn paste<T>(
+        &mut self,
+        screen: &Screen,
+        submit: bool,
+        target: Res<T>,
+        text: &str,
+        keys: &[KeyCombo],
+        sent_hint: fn() -> String,
+    ) -> Res<(T, Pasted)> {
+        self.check(Intent::Typing { screen, submit }).await?;
+        let target = target?;
+        let clear_only = text.is_empty();
+        self.link.ensure_input().await?;
+        let saved = if clear_only { Clip::Empty } else { self.link.clipboard_peek().await };
+        if let Err(f) = self.link.keyboard_attach().await {
+            return Err(Fail::not_sent(codes::KEYBOARD_FAILED, f.message));
+        }
+        if !clear_only && let Err(f) = self.link.clipboard_set(&Clip::Text(text.to_string())).await {
+            let _ = self.link.keyboard_detach().await;
+            return Err(Fail::not_sent(codes::CLIPBOARD_FAILED, f.message));
+        }
+        let pasted = Pasted { saved, typed: (!clear_only).then(|| text.to_string()) };
+        if let Err(f) = self.link.keyboard_press(keys).await {
+            let _ = self.link.keyboard_detach().await;
+            self.link.close_input().await;
+            self.invalidate_readings();
+            let (restored, _) = self.restore_clipboard(pasted).await;
+            return Err(Fail::unknown(codes::INPUT_FAILED, f.message)
+                .hint(sent_hint())
+                .with("clipboard_restored", restored));
+        }
+        self.invalidate_readings();
+        Ok((target, pasted))
+    }
+
+    /// Put the clipboard a paste replaced back (scripting.md §5.1):
+    /// `(restored, app_content_lost)`. Something copied in an app cannot be
+    /// read, so it is not put back; the typed text is cleared instead.
+    pub async fn restore_clipboard(&mut self, pasted: Pasted) -> (bool, bool) {
+        let Some(typed) = pasted.typed else { return (true, false) };
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let link = &mut self.link;
+        if link.clipboard_peek().await != Clip::Text(typed) {
+            // The user copied something meanwhile: leave it.
+            return (false, false);
+        }
+        match pasted.saved {
+            Clip::Text(s) => {
+                let ok = link.clipboard_set(&Clip::Text(s.clone())).await.is_ok()
+                    && link.clipboard_peek().await == Clip::Text(s);
+                (ok, false)
+            }
+            saved @ Clip::Image { .. } => {
+                let ok = link.clipboard_set(&saved).await.is_ok()
+                    && matches!(link.clipboard_peek().await, Clip::Image { .. });
+                (ok, false)
+            }
+            Clip::Empty => (link.clipboard_set(&Clip::Text(String::new())).await.is_ok(), false),
+            Clip::AppContent | Clip::Unknown => {
+                let _ = link.clipboard_set(&Clip::Text(String::new())).await;
+                (false, true)
+            }
+        }
+    }
+
+    /// Return on the keyboard a paste left attached, judged on `screen`.
+    /// `Err`: refused, nothing sent. `Ok(Err)`: Return may have gone out
+    /// (`unknown` `input_failed` with `sent_hint`).
+    pub async fn press_return(&mut self, screen: &Screen, sent_hint: fn() -> String) -> Res<Res<()>> {
+        self.check(Intent::Submit { screen }).await?;
+        match self.link.keyboard_press(&[KeyCombo::plain(0x28)]).await {
+            Ok(()) => Ok(Ok(())),
+            Err(e) => {
+                self.link.close_input().await;
+                Ok(Err(Fail::unknown(codes::INPUT_FAILED, e.message).hint(sent_hint())))
+            }
+        }
+    }
+
+    /// Bring an app to the front; its pid. A failure is the link's own.
+    pub async fn launch_app(&mut self, req: &LaunchRequest) -> Res<i64> {
+        self.check(Intent::Launch).await?;
+        self.link.launch(req).await
+    }
+
+    // ---- media and logs ----
+
+    pub async fn screenshot(&mut self, display_unique_id: Option<&str>) -> Res<Vec<u8>> {
+        self.link.screenshot(display_unique_id).await
+    }
+
+    pub async fn video_start(&mut self, display: i64, session_id: &str) -> Res<VideoFeed> {
+        self.link.video_start(display, session_id).await
+    }
+
+    /// The display service's `getmediastreamserverstatus` answer.
+    pub async fn media_status(&mut self) -> Res<plist::Value> {
+        self.link.media_status().await
+    }
+
+    /// Stop streams by name, or all (`None`).
+    pub async fn media_stop(&mut self, ids: Option<&[u64]>) -> Res<()> {
+        self.link.media_stop(ids).await
+    }
+
+    pub async fn syslog_start(&mut self, pid: Option<u32>) -> Res<SyslogFeed> {
+        self.link.syslog_start(pid).await
+    }
+
+    // ---- the connection ----
+
+    /// `udid`, `connection`, `tunnel`, `accessibility`, `input_session`, `connects`, `ax_restarts`.
+    pub fn status(&self) -> Value {
+        self.link.status()
+    }
+
+    /// Drop tunnel, accessibility and input (a budget overrun, a lost tunnel).
+    pub async fn reset(&mut self, reason: &str) {
+        self.link.reset(reason).await
+    }
+
+    /// A reset since the last call.
+    pub fn take_reset(&mut self) -> Option<Reset> {
+        self.link.take_reset()
+    }
+
+    /// The number of the current (or last) tunnel.
+    pub fn tunnel(&self) -> u64 {
+        self.link.tunnel()
+    }
+
+    /// Housekeeping every 5 s when no command runs.
+    pub async fn tick(&mut self) {
+        self.link.tick().await
+    }
+
+    /// After every command (input idle 0, abandoned connections).
+    pub async fn after_command(&mut self) {
+        self.link.after_command().await
+    }
+
+    /// `IFA_DEBUG=1` only.
+    pub async fn debug_drop_tunnel(&mut self) -> bool {
+        self.link.debug_drop_tunnel().await
+    }
+
+    pub async fn debug_media_status(&mut self) -> Res<String> {
+        self.link.debug_media_status().await
+    }
+
+    /// Orderly close before the daemon exits.
+    pub async fn shutdown(&mut self) {
+        self.link.shutdown().await
+    }
+}
