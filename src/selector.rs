@@ -295,26 +295,15 @@ impl Selector {
 
     /// How messages name this selector.
     pub fn describe(&self) -> String {
-        let mut parts = Vec::new();
-        if let Some(l) = &self.label {
-            parts.push(l.describe("label"));
-        }
-        if let Some(v) = &self.value {
-            parts.push(v.describe("value"));
-        }
-        if let Some(r) = &self.role {
-            parts.push(format!("role={r}"));
-        }
-        if let Some(i) = &self.id {
-            parts.push(i.describe("id"));
-        }
-        if let Some(w) = &self.within {
-            parts.push(format!("within=\"{}\"", w.describe().replace('"', "\\\"")));
-        }
-        if let Some(i) = self.index {
-            parts.push(format!("index={i}"));
-        }
-        parts.join(" ")
+        let terms = [
+            self.label.as_ref().map(|l| l.describe("label")),
+            self.value.as_ref().map(|v| v.describe("value")),
+            self.role.as_ref().map(|r| format!("role={r}")),
+            self.id.as_ref().map(|i| i.describe("id")),
+            self.within.as_ref().map(|w| format!("within=\"{}\"", w.describe().replace('"', "\\\""))),
+            self.index.map(|i| format!("index={i}")),
+        ];
+        terms.into_iter().flatten().collect::<Vec<_>>().join(" ")
     }
 
     /// Whether it needs identifiers (a full reading).
@@ -324,12 +313,12 @@ impl Selector {
 
     /// Whether one element fits every term but `within` and `index`.
     fn fits(&self, el: &Element) -> bool {
-        if el.role == "application" && self.role.as_deref() != Some("application") {
-            return false;
-        }
-        if let Some(r) = &self.role
-            && &el.role != r
-        {
+        // Without a role term, application elements never match.
+        let role_fits = match &self.role {
+            Some(r) => el.role == *r,
+            None => el.role != "application",
+        };
+        if !role_fits {
             return false;
         }
         if let Some(l) = &self.label {

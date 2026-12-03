@@ -100,12 +100,17 @@ pub(super) fn substitute_text(text: &str, today: crate::clock::Date) -> String {
 
 /// Every string inside a step, rewritten.
 pub(super) fn substitute(v: &Value, today: crate::clock::Date) -> Value {
-    match v {
-        Value::String(s) => Value::String(substitute_text(s, today)),
-        Value::Array(a) => Value::Array(a.iter().map(|x| substitute(x, today)).collect()),
-        Value::Object(m) => Value::Object(m.iter().map(|(k, x)| (k.clone(), substitute(x, today))).collect()),
-        other => other.clone(),
+    let mut out = v.clone();
+    let mut stack = vec![&mut out];
+    while let Some(node) = stack.pop() {
+        match node {
+            Value::String(s) => *s = substitute_text(s, today),
+            Value::Array(a) => stack.extend(a.iter_mut()),
+            Value::Object(m) => stack.extend(m.values_mut()),
+            _ => {}
+        }
     }
+    out
 }
 
 /// What a step leaves: its record fields, and an output to set.

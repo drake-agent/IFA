@@ -1,27 +1,10 @@
-//! Small helpers the phone's parts share: time limits and transport-error
-//! words. Tuning knobs are in `crate::env`, log lines in `crate::log`.
+//! Small helpers the phone's parts share: time limits and the transport-error
+//! check. Tuning knobs are in `crate::env`, log lines in `crate::log`.
 
 use std::future::Future;
 use std::time::Duration;
 
-/// Words that mark an error as the connection's fault (device-protocol.md §15.2).
-const TRANSPORT_WORDS: &[&str] = &[
-    "adapter closed",
-    "broken pipe",
-    "channel recv timeout",
-    "connection reset",
-    "not connected",
-    "timed out",
-    "closed",
-    "unreachable",
-    "eof",
-];
-
-/// Whether an error is worth a reset and one more try.
-pub fn is_transport_error(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    TRANSPORT_WORDS.iter().any(|w| lower.contains(w))
-}
+pub use crate::route::is_transport_error;
 
 /// Run `fut` under a time limit; the error is its text, or
 /// `timed out after <ms> ms`.

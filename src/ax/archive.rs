@@ -42,7 +42,7 @@ impl Decoded {
     /// A field of a generic object.
     pub fn field(&self, name: &str) -> Option<&Decoded> {
         match self {
-            Decoded::Object { fields, .. } => fields.iter().find(|(k, _)| k == name).map(|(_, v)| v),
+            Decoded::Object { fields, .. } => fields.iter().find_map(|(k, v)| (k == name).then_some(v)),
             _ => None,
         }
     }
@@ -72,7 +72,9 @@ impl Decoded {
         matches!(self, Decoded::Null)
     }
 
-    /// Plain text of a string or an attributed string.
+    /// The text of a `Str`, or of an object whose class name contains
+    /// `AttributedString`, read (recursively) from its `NSString` field.
+    /// `None` for every other value, or when that field is missing.
     pub fn text(&self) -> Option<&str> {
         match self {
             Decoded::Str(s) => Some(s),
@@ -99,12 +101,9 @@ impl Decoded {
                 Value::Object(m)
             }
             Decoded::Object { class, fields } => {
-                let mut m = Map::new();
-                m.insert("$class".into(), json!(class));
-                for (k, v) in fields {
-                    m.insert(k.clone(), v.to_json());
-                }
-                Value::Object(m)
+                let entries = std::iter::once(("$class".to_string(), json!(class)))
+                    .chain(fields.iter().map(|(k, v)| (k.clone(), v.to_json())));
+                Value::Object(entries.collect())
             }
         }
     }
@@ -249,36 +248,25 @@ impl Decoder<'_> {
             .to_string()
     }
 
-    fn list_of(&mut self, v: Option<&P>, depth: usize) -> Result<Vec<Decoded>, String> {
-        match v.map(|v| self.value(v, depth + 1)).transpose()? {
+    /// The list the value under `key` decodes to; empty when the key is
+    /// missing or holds anything but a list.
+    fn list_of(&mut self, dict: &plist::Dictionary, key: &str, depth: usize) -> Result<Vec<Decoded>, String> {
+        match dict.get(key).map(|v| self.value(v, depth + 1)).transpose()? {
             Some(Decoded::List(items)) => Ok(items),
             _ => Ok(Vec::new()),
         }
     }
 
     fn instance(&mut self, dict: &plist::Dictionary, depth: usize) -> Result<Decoded, String> {
+        const COLLECTION_CLASSES: [&str; 6] =
+            ["NSArray", "NSMutableArray", "NSSet", "NSMutableSet", "NSOrderedSet", "NSMutableOrderedSet"];
         let class = self.class_name(dict);
+        if COLLECTION_CLASSES.contains(&class.as_str()) {
+            return Ok(Decoded::List(self.list_of(dict, "NS.objects", depth)?));
+        }
         match class.as_str() {
-            "NSArray" | "NSMutableArray" | "NSSet" | "NSMutableSet" | "NSOrderedSet" | "NSMutableOrderedSet" => {
-                Ok(Decoded::List(self.list_of(dict.get("NS.objects"), depth)?))
-            }
-            "NSDictionary" | "NSMutableDictionary" => {
-                let keys = self.list_of(dict.get("NS.keys"), depth)?;
-                let values = self.list_of(dict.get("NS.objects"), depth)?;
-                Ok(Decoded::Dict(keys.into_iter().zip(values).collect()))
-            }
-            "NSString" | "NSMutableString" => {
-                if let Some(s) = dict.get("NS.string") {
-                    return match self.value(s, depth + 1)? {
-                        Decoded::Str(s) => Ok(Decoded::Str(s)),
-                        _ => Ok(Decoded::Str(String::new())),
-                    };
-                }
-                match dict.get("NS.bytes") {
-                    Some(P::Data(b)) => Ok(Decoded::Str(String::from_utf8_lossy(b).into_owned())),
-                    _ => Ok(Decoded::Str(String::new())),
-                }
-            }
+            "NSDictionary" | "NSMutableDictionary" => self.dictionary_instance(dict, depth),
+            "NSString" | "NSMutableString" => self.string_instance(dict, depth),
             "NSData" | "NSMutableData" => match dict.get("NS.data").map(|d| self.value(d, depth + 1)).transpose()? {
                 Some(Decoded::Data(d)) => Ok(Decoded::Data(d)),
                 _ => Ok(Decoded::Data(Vec::new())),
@@ -293,6 +281,27 @@ impl Decoder<'_> {
                 }
                 Ok(Decoded::Object { class, fields })
             }
+        }
+    }
+
+    /// Keys decode before values, so the key list is walked first.
+    fn dictionary_instance(&mut self, dict: &plist::Dictionary, depth: usize) -> Result<Decoded, String> {
+        let keys = self.list_of(dict, "NS.keys", depth)?;
+        let values = self.list_of(dict, "NS.objects", depth)?;
+        Ok(Decoded::Dict(keys.into_iter().zip(values).collect()))
+    }
+
+    /// `NS.string` when present, else the lossy UTF-8 of `NS.bytes`, else empty.
+    fn string_instance(&mut self, dict: &plist::Dictionary, depth: usize) -> Result<Decoded, String> {
+        if let Some(s) = dict.get("NS.string") {
+            return match self.value(s, depth + 1)? {
+                Decoded::Str(s) => Ok(Decoded::Str(s)),
+                _ => Ok(Decoded::Str(String::new())),
+            };
+        }
+        match dict.get("NS.bytes") {
+            Some(P::Data(b)) => Ok(Decoded::Str(String::from_utf8_lossy(b).into_owned())),
+            _ => Ok(Decoded::Str(String::new())),
         }
     }
 }
@@ -429,22 +438,33 @@ mod tests {
     }
 
     #[test]
-    fn accessibility_t10_twelve_linked_objects_hit_the_budget() {
-        let mut objects = vec![P::String("$null".into())];
-        let n = 12u64;
-        // UIDs 1..=12 are the objects, 13 is the class.
-        for i in 1..=n {
-            let mut d = plist::Dictionary::new();
-            for j in (1..=n).filter(|j| *j != i) {
-                d.insert(format!("f{j}"), uid(j));
-            }
-            d.insert("$class".into(), uid(n + 1));
-            objects.push(P::Dictionary(d));
-        }
-        objects.push(class(&["Knot", "NSObject"]));
-        let bytes = archive(objects);
+    fn accessibility_t10_mutual_siblings_hit_the_budget() {
+        const BUDGET: usize = 50_000;
+        // A tab bar whose buttons each list every other button as a sibling.
+        // UIDs 1..=n are the buttons, n + 1 is their class. The number of
+        // distinct paths from the root grows factorially with n.
+        let tab_bar = |n: u64| {
+            let mut objects = vec![P::String("$null".into())];
+            objects.extend((1..=n).map(|i| {
+                let mut button: plist::Dictionary =
+                    (1..=n).filter(|j| *j != i).map(|j| (format!("sibling{j}"), uid(j))).collect();
+                button.insert("$class".into(), uid(n + 1));
+                P::Dictionary(button)
+            }));
+            objects.push(class(&["TabButton", "NSObject"]));
+            archive(objects)
+        };
+
+        // A small group fits the same budget, and each button is cut off
+        // where the path comes back to the root.
+        let small = decode_with_budget(&tab_bar(4), BUDGET).unwrap();
+        assert_eq!(small.class(), Some("TabButton"));
+        let neighbour = small.field("sibling2").expect("sibling2 is expanded");
+        assert_eq!(neighbour.field("sibling1"), Some(&Decoded::Null));
+
+        let bytes = tab_bar(10);
         let started = std::time::Instant::now();
-        let err = decode_with_budget(&bytes, 50_000).unwrap_err();
+        let err = decode_with_budget(&bytes, BUDGET).unwrap_err();
         assert!(err.contains("too many objects"), "{err}");
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }

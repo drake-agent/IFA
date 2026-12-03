@@ -90,15 +90,13 @@ fn round1(v: f64) -> f64 {
 
 /// `{{x, y}, {w, h}}` → a rect, each number rounded to one decimal.
 pub fn parse_rect(s: &str) -> Option<Rect> {
-    let nums: Vec<f64> = s
-        .split(|c: char| c == '{' || c == '}' || c == ',' || c.is_whitespace())
-        .filter(|p| !p.is_empty())
-        .map(|p| p.parse::<f64>().ok())
-        .collect::<Option<Vec<_>>>()?;
-    if nums.len() != 4 || nums.iter().any(|n| !n.is_finite()) {
+    let mut nums = s.split(|ch: char| matches!(ch, '{' | '}' | ',') || ch.is_whitespace()).filter(|p| !p.is_empty());
+    let mut next = || nums.next().and_then(|p| p.parse::<f64>().ok()).filter(|n| n.is_finite()).map(round1);
+    let (x, y, w, h) = (next()?, next()?, next()?, next()?);
+    if nums.next().is_some() {
         return None;
     }
-    Some(Rect { x: round1(nums[0]), y: round1(nums[1]), w: round1(nums[2]), h: round1(nums[3]) })
+    Some(Rect { x, y, w, h })
 }
 
 /// The frame attribute: an `NSValue` with `NS.rectval`, or a bare rect string.
