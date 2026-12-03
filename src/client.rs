@@ -173,9 +173,15 @@ pub async fn request_at(ep: &Endpoint, cmd: &str, args: Value, opts: &Opts) -> R
         } else {
             connect(ep).await.map_err(|e| unreachable(format!("cannot reach the daemon: {e}")))?
         };
-        conn.write_all(line.as_bytes()).await.map_err(|e| unreachable(format!("write: {e}")))?;
-        let _ = conn.flush().await;
-        let reply = match tokio::time::timeout(opts.patience, read_reply(conn)).await {
+        // The wait covers the write too: a daemon that stops reading must not
+        // hold a request (one phone of a `--phones` run) past its limit.
+        let line = line.as_bytes();
+        let exchange = async move {
+            conn.write_all(line).await.map_err(|e| unreachable(format!("write: {e}")))?;
+            let _ = conn.flush().await;
+            Ok::<_, Fail>(read_reply(conn).await)
+        };
+        let reply = match tokio::time::timeout(opts.patience, exchange).await {
             Err(_) => {
                 kill_stuck(ep);
                 return Err(Fail::unknown(
@@ -187,8 +193,9 @@ pub async fn request_at(ep: &Endpoint, cmd: &str, args: Value, opts: &Opts) -> R
                     "The input may have gone out. Do not send it again; check the screen with `ifa read`.",
                 )));
             }
-            Ok(None) => return Err(connection_lost()),
-            Ok(Some(v)) => v,
+            Ok(Err(f)) => return Err(f),
+            Ok(Ok(None)) => return Err(connection_lost()),
+            Ok(Ok(Some(v))) => v,
         };
         let outdated = reply.get("ok") != Some(&Value::Bool(true))
             && reply.pointer("/error/code").and_then(Value::as_str) == Some(crate::codes::DAEMON_OUTDATED);
@@ -459,6 +466,28 @@ mod tests {
         assert!(other.try_wait().unwrap().is_none(), "an unrelated process was killed");
         assert!(!ep.pid.exists());
         let _ = other.kill();
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_daemon_that_stops_reading_is_timed_out_during_the_write() {
+        let dir = short_dir();
+        let ep = Endpoint::in_dir(dir.path(), "FAKE");
+        let listener = tokio::net::UnixListener::bind(&ep.sock).unwrap();
+        let server = tokio::spawn(async move {
+            // Accept and never read: the request fills the socket buffer.
+            let (s, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(s);
+        });
+        let opts = Opts { stamp: "s".into(), patience: Duration::from_secs(1), spawn: false };
+        let big = json!({"code": "x".repeat(4 << 20), "args": {}});
+        let t = Instant::now();
+        let e = request_at(&ep, "script", big, &opts).await.unwrap_err();
+        assert_eq!(e.code, "daemon_timeout");
+        assert_eq!(e.outcome, crate::reply::Outcome::Unknown);
+        assert!(t.elapsed() < Duration::from_secs(5), "took {:?}", t.elapsed());
         server.abort();
     }
 
