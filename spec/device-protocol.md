@@ -770,7 +770,7 @@ Fakes: a TCP usbmuxd fixture on `127.0.0.1:<port>` via `USBMUXD_SOCKET_ADDRESS`,
    `sa_len` byte 28 → `fe80::1234%12`; scope 0 with InterfaceIndex 7 → `%7`; scope 0 and no index → error; any
    input shorter than 28 bytes of an IPv6 family → error.
 4. Address parsing accepts numeric IPv4 and global IPv6 addresses, plus link-local IPv6 with a positive
-   numeric scope. Verify round trips using `198.51.100.8`, `2001:db8::20` and `fe80::8%7`. Reject
+   numeric scope. Verify round trips using a private IPv4 address, `2001:db8::20` and `fe80::8%7`. Reject
    unspecified addresses, multicast, host names, IPv4 with a scope, and link-local IPv6 with an absent,
    zero or nonnumeric scope.
 5. Candidates for PHONE with rows [OTHER net 192.0.2.2, PHONE net fe80::1%7, PHONE net 192.0.2.1, PHONE USB, PHONE net
