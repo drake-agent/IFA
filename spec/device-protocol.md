@@ -651,6 +651,7 @@ doctor have a 15 s limit each.
 | 6 | `screen_unlocked`, `settings_in_front` | yes | §16.2 |
 | 7 | `accessibility_tree` | yes | Force a fresh read. More than one element passes and the detail gives the count. On failure ask the user to check that the screen is awake. Skip if Settings is in the background. |
 | 8 | `touch_input` | yes | Scroll Settings down and back. If the first drag leaves the screen unchanged, try the opposite direction. Report which drag moved the screen, an unchanged screen after both attempts, or the input error. On failure, enable UI Automation under Settings → Developer, retry, and restart the phone if needed. Skip for `--no-touch-test` or an unavailable tree. |
+| 8a | `app_rules` | no | Only when config.toml has `[[rules]]`: `info` with one `rules[<i>] app=… deny=[…] allow=[…] mode=…` part per rule in `detail` (parts joined by `; `), or `warn` with a `rules[<i>] can never match: <why>` part for a rule with no `deny`, `allow` or `mode` or with an empty word (`guard.md` §4.6). Doctor's own Settings scroll (check 8) passes the rules too. |
 | 9 | `auto_lock` | no | Always `info`. Explain that locking interrupts input and reads. For long sessions the user can choose Never under Settings → Display & Brightness → Auto-Lock. |
 | 10 | `do_not_disturb` | no | `info` only when `ifa dnd on` left DND on (`dnd` in `scripting.md`/`cli.md`) |
 

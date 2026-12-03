@@ -43,6 +43,7 @@ pub mod ax;
 pub mod geometry;
 pub mod guard;
 pub mod keys;
+pub mod rules;
 pub mod selector;
 
 // device

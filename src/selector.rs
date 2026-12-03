@@ -194,9 +194,18 @@ impl Selector {
         if trimmed.is_empty() {
             return Err(Fail::invalid("empty selector"));
         }
-        let Some(terms) = terms(trimmed) else {
-            return Ok(Selector { label: Some(Text::Exact(trimmed.to_string())), ..Default::default() });
-        };
+        Selector::parse_terms(trimmed)
+            .unwrap_or_else(|| Ok(Selector { label: Some(Text::Exact(trimmed.to_string())), ..Default::default() }))
+    }
+
+    /// The text form when all of `s` is `key op value` terms; `None` when it
+    /// is not, where [`Selector::parse`] reads it as a plain label.
+    pub fn parse_terms(s: &str) -> Option<Res<Selector>> {
+        let terms = terms(s.trim())?;
+        Some(Selector::from_terms(terms))
+    }
+
+    fn from_terms(terms: Vec<(String, Op, String)>) -> Res<Selector> {
         let mut sel = Selector::default();
         for (key, op, value) in terms {
             match key.as_str() {

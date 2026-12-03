@@ -10,7 +10,7 @@ Loading rules:
 - Missing file → every default below. The tool never creates or writes this file.
 - Every key and table is optional; a missing key takes its default.
 - Unknown keys and unknown tables are ignored (a `[safety]` table with any content is accepted and has no
-  effect).
+  effect), except inside a `[[rules]]` entry, where an unknown key is an error.
 - A file that cannot be read, is not valid TOML, or has a wrong type (for example a string or a negative number where
   an integer is expected) is an error whose text is `<config path>: <reason>`. Where it surfaces:
   - phone selection, when neither `--udid` nor `IFA_UDID` is given: `config_invalid` (`not_sent`, exit 1);
@@ -35,6 +35,17 @@ Loading rules:
 | `[script] timeout_secs` | integer ≥ 0 | 300 | A script is stopped after this many seconds; values above 840 act as 840 (`scripting.md`). |
 | `[script] memory_mb` | integer ≥ 0 | 64 | A script is stopped when it holds more than this many MB. |
 | `[guard] …` | table | guard on | The money guard. Its keys, defaults and rules are in `guard.md`; it is on unless the file says `enabled = false`. |
+| `[[rules]]` | array of tables | none | Per-app limits the input gate holds to, judged also with the guard off (`guard.md` §4). Keys below. |
+
+`[[rules]]` entry keys (any other key, a wrong type, an unknown `mode`, a blank `app` or a selector that does not
+parse is a config error, so ifa does not run without the rule):
+
+| Key | Type | Default | Effect |
+|---|---|---|---|
+| `app` | string, required | — | A bundle id (case does not matter), or `*` for every app. |
+| `deny` | array of strings | `[]` | Words or selectors (`scripting.md` §3.1, without `id`) a control must not match to be pressed or typed into. |
+| `allow` | array of strings | `[]` | When not empty, only a control matching one may be pressed or typed into. |
+| `mode` | string | none | `"read-only"`: no touch, key or text while the app is in front; reading, screenshots and launching stay allowed. |
 
 Example (all defaults spelled out):
 
@@ -55,6 +66,14 @@ record_max_secs = 1800
 [script]
 timeout_secs = 300
 memory_mb = 64
+
+# No rules by default. For example:
+# [[rules]]
+# app = "com.example.notes"
+# deny = ["Delete", 'label~="trash" role=button']
+# [[rules]]
+# app = "com.example.chat"
+# mode = "read-only"
 ```
 
 For `record_max_secs`, `timeout_secs` and `memory_mb`, `0` means "the limit is zero" (ends at once / refuses), not
@@ -197,3 +216,5 @@ never hold pairing records or request payloads (only command names, UDIDs, outco
 14. `IFA_TODAY=2026-01-31` → batch date substitution uses 2026-01-31.
 15. REAL-PHONE: `IFA_PREFER=wifi` with USB and Wi-Fi both available → `ifa debug status` shows a Wi-Fi connection.
 16. REAL-PHONE: `IFA_PCAP=<dir>` → a `tunnel-*.pcap` file that Wireshark opens.
+17. `[[rules]]` with an unknown key, `mode = "quiet"`, `deny = "x"`, a blank `app`, or `deny = ["label/[/"]` →
+    `Config::parse` fails; a file without `[[rules]]` behaves as before.

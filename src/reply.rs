@@ -161,6 +161,11 @@ pub fn exit_code(v: &Value) -> i32 {
     }
 }
 
+/// Whether the input gate refused this: the money guard or an app rule.
+pub fn is_refusal(fail: &Fail) -> bool {
+    fail.code == crate::codes::GUARDED_ACTION || fail.code == crate::codes::APP_RULE_REFUSED
+}
+
 /// Build a JSON object from pairs: `obj([("a", json!(1))])`.
 pub fn obj<const N: usize>(pairs: [(&str, Value); N]) -> Map<String, Value> {
     pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect()

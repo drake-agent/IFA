@@ -198,3 +198,26 @@ fn checks_and_the_result() {
     assert_eq!(first, &json!({"check": "pairing", "status": "ok", "required": true, "auto_fixed": false}));
     assert_eq!(r["checks"][4]["status"], "info");
 }
+
+// guard.md §4.6: doctor lists the rules and warns on one that never matches.
+#[test]
+fn the_app_rules_check() {
+    let none = crate::config::Config::parse("").unwrap();
+    assert_eq!(rules_check(&none.rules, false), None, "no rules, no check");
+    let ok = crate::config::Config::parse("[[rules]]\napp = \"org.example.jotter\"\ndeny = [\"Delete\"]\n").unwrap();
+    let c = rules_check(&ok.rules, false).unwrap();
+    assert_eq!((c.check, c.status, c.required), ("app_rules", Status::Info, false));
+    assert_eq!(c.detail.as_deref(), Some("rules[0] app=org.example.jotter deny=[\"Delete\"]"));
+    assert!(c.user_action.is_none());
+    let bad = crate::config::Config::parse(
+        "[[rules]]\napp = \"org.example.jotter\"\ndeny = [\"Delete\"]\n[[rules]]\napp = \"*\"\n[[rules]]\napp = \"a.b\"\nallow = [\"\"]\n",
+    )
+    .unwrap();
+    let c = rules_check(&bad.rules, false).unwrap();
+    assert_eq!(c.status, Status::Warn);
+    let d = c.detail.unwrap();
+    assert!(d.contains("rules[1] can never match: it has no `deny`, `allow` or `mode`"), "{d}");
+    assert!(d.contains("rules[2] can never match: an empty word in `allow` never matches"), "{d}");
+    assert!(d.starts_with("rules[0] app=org.example.jotter"), "{d}");
+    assert!(c.user_action.unwrap().contains("[[rules]]"));
+}

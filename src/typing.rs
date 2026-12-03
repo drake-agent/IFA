@@ -219,8 +219,8 @@ pub async fn run(ctx: &mut Ctx, args: Value) -> Res<Fields> {
     };
     f.insert("screen_changed".into(), screen_changed);
     match failure {
-        // The guard's refusal keeps its own shape (guard.md §1.8).
-        Some(fail) if fail.code == crate::codes::GUARDED_ACTION => Err(fail),
+        // The guard's and the app rules' refusals keep their own shape (guard.md §1.8).
+        Some(fail) if crate::reply::is_refusal(&fail) => Err(fail),
         Some(fail) => Err(fail_with(fail, &f)),
         None => Ok(f),
     }

@@ -1,6 +1,6 @@
-# Money guard, private files, never-overwrite outputs
+# Money guard, private files, never-overwrite outputs, app rules
 
-Three rules `ifa` keeps:
+Four rules `ifa` keeps:
 
 1. **The money guard.** ifa refuses to press a control that moves money, and inside a finance app refuses anything
    that confirms, submits or enters a number. Reading a banking app is fine for an agent; pressing pay stays with a human.
@@ -8,6 +8,8 @@ Three rules `ifa` keeps:
    phone, is readable by the user only.
 3. **Never-overwrite outputs.** A screen recording never replaces an existing file; a diagnostics report never
    replaces one either.
+4. **App rules.** The person may write per-app limits (`[[rules]]` in config.toml): controls an agent must not press
+   in an app, the only ones it may press, or no touch at all. The gate refuses input that breaks them (§4).
 
 > `src/guard.rs` holds every word list, the finance-app list, the point and drag rules and the refusal text. This spec
 > says what it does, where it is called from and what it needs from the rest of the program. Where this text and
@@ -300,6 +302,97 @@ For clarity, these **do** overwrite (atomically or by truncation) and must keep 
 
 ---
 
+## 4. App rules
+
+> `src/rules.rs` holds the checks and the refusal; `src/device/gate.rs` calls them. Where this text and the code
+> disagree, the code wins.
+
+### 4.1 The rules
+
+`[[rules]]` in config.toml (`config-env.md` §1) is a list; each entry holds while its `app` is in front:
+
+- `app` — a bundle id, compared with the app in front without regard to case, or `*` for every app (the only
+  wildcard). Required and not blank.
+- `deny` — entries a pressed or typed-into control must not match.
+- `allow` — when not empty, the control a touch presses (and the field typed into) must match one of these.
+- `mode = "read-only"` — no touch, key or text at all while the app is in front.
+
+An entry is a **selector** when all of it is selector syntax (`scripting.md` §3.1: `label~="trash" role=button`;
+`id` is not allowed, the check reads no identifiers), else a **word**. A word matches an element when one of its
+names (label, value, hint), whitespace-squashed and lowercased, contains the word likewise squashed (no view-noun
+exemption). An empty word matches nothing. A selector matches the elements it finds on the reading.
+
+Every rule whose `app` matches holds at once; any one refusing refuses. Inside one rule `deny` is checked before
+`allow`, so a control in both is refused. An empty `deny` or `allow` list is the same as none.
+
+### 4.2 Where they are judged
+
+In the gate, **after** the money guard (§1.8), for every touch gesture, typed text and key (`ifa key`, `ifa type`,
+Return or submit), also when `[guard] enabled = false`. A rule only refuses more: a control the money guard refuses
+stays refused (`guarded_action`) whatever a rule allows. A hardware button and `ifa launch` are never judged by a rule.
+
+With no `[[rules]]` the gate reads nothing more than before. With rules, a gesture is judged on the same reading the
+money guard uses (the gate reads it itself when the guard is off). There is no second reading before the input goes
+out. Text and Return are judged on the reading the command took for them.
+
+The app in front is the reading's bundle id; without one (the usual case) its shown name is looked up among the
+installed apps, as for finance apps (§1.2). Only a `*` rule needs no lookup.
+
+### 4.3 What each input must pass
+
+| Input | Checks (any rule holding for the app in front) |
+|---|---|
+| Any touch, text or key | Refused when a rule is `read-only` |
+| Tap, long press | At the point and the 8 points around it (§1.5): every element pressed (the smallest under the point and each control around it) against `deny`; the control pressed (the first control, else the smallest element; none when nothing is there) against `allow` |
+| Double tap | Refused (its second touch cannot be checked) |
+| Drag | Judged as a tap where it starts when it is shorter than 10 pt or ends inside a control it started on; elements under its start against `deny`; a slider (`adjustable`) under its start against `allow`. A scroll elsewhere passes |
+| Pinch | Each finger's first point as a tap |
+| Text, keys | The one focused field against `deny` and `allow` (only when the rules have a `deny` or `allow`) |
+| Return, Enter, Space, submit | As text, then each on-screen keyboard Go/Return/Send key against `deny` |
+
+### 4.4 Refused when they cannot be judged
+
+The input is refused, nothing sent, when a rule names an app and the app in front cannot be told (no name, or the
+installed apps cannot be listed); when the screen cannot be read (no blind touch, unlike §1.8 step 4); when a point is
+not a number or the touch is aimed on another display; and when text or a key is to be judged and no single field has
+the keyboard.
+
+### 4.5 The refusal
+
+```
+{ "ok": false,
+  "outcome": "not_sent",
+  "error": { "code": "app_rule_refused",
+             "message": "ifa does not press this: <reason> (rules[<i>], app <rule app>)",
+             "hint": "<hint>" },
+  "app": "<bundle id of the app in front, else its shown name; null when unknown>",
+  "rule": { "index": <i, from 0>, "app": "<rule app>", "deny": "<entry that hit>" | "allow": [<entries>] | "mode": "read-only" },
+  "label": "<the element's first name>",          // when an element is to blame
+  "element": { "id", "role", "label"?, ... },     // when an element is to blame
+  "elapsed_ms": <n> }
+```
+
+`rule` has no `deny`, `allow` or `mode` when the rule could not judge the input (§4.4). Exit code 1. In a batch the
+failed step's `reason.code` is `app_rule_refused` and no later step runs; a script's call fails with that code; a
+list of taps cut short and `ifa type --submit` refused after the paste behave as in §1.8.
+
+Hint — en: `An app rule ([[rules]] in config.toml) refuses this input. Find another way or hand over to the user. Only
+the user can change the rules, in config.toml.` ko: `config.toml의 [[rules]] 앱 규칙이 막는 입력입니다. 다른 방법을
+찾거나 사용자에게 넘기세요. 규칙은 사용자만 config.toml에서 바꿀 수 있습니다.`
+
+### 4.6 Loading and doctor
+
+Rules come only from config.toml, read when the daemon starts, like `[guard]`. No CLI flag, env var, MCP argument,
+script value or batch step adds, changes or skips one. An entry with an unknown key, a wrong type, an unknown `mode`,
+a blank `app` or a selector that does not parse makes loading fail with the usual config error, so ifa does not run
+without the rule.
+
+`ifa doctor` adds an `app_rules` check (not required) when there are rules: `info` with one line per rule in
+`detail`, or `warn` with a `rules[<i>] can never match: <why>` line for a rule with no `deny`, `allow` or `mode`, or
+with an empty word.
+
+---
+
 ## Acceptance tests
 
 Guard unit behaviour: every test in `src/guard/tests.rs` passes. Then:
@@ -369,3 +462,9 @@ Guard unit behaviour: every test in `src/guard/tests.rs` passes. Then:
     unchanged. A new report file is 0600.
 35. REAL-PHONE: on a real banking app (e.g. Toss), `ifa read` and vertical scroll work; tapping `송금`, a keypad digit,
     or `확인` is refused and nothing changes on the phone.
+36. REAL-PHONE: with `deny = ["Delete", "삭제"]` on Notes, Delete on a note the check made is `app_rule_refused`.
+37. App rules on the fake phone (`src/actions/tests/rules.rs`, `src/rules/tests.rs`): a denied `Delete` refused in
+    the ruled app and sent in another; deny by selector; an allow list; a read-only app (tap, typing, Return and a
+    drag refused, a read, a button and a launch go out); a `*` rule; the money guard winning over `allow`; a batch
+    stopped at the denied step and a script call refused; rules holding with the guard off; the app found by
+    installed name, and refused when it cannot be told; a drag from a denied control; an unreadable screen.

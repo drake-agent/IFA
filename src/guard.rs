@@ -205,7 +205,7 @@ const SUBMIT_KEYS: &[&str] = &[
     "다음",
 ];
 
-fn squash(s: &str) -> String {
+pub(crate) fn squash(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect()
 }
 
@@ -290,7 +290,7 @@ pub fn front_app(screen: &Screen) -> (Option<&str>, Option<&str>) {
 }
 
 /// Whether `el`'s frame on the panel holds the panel point (x, y).
-fn holds(screen: &Screen, el: &Element, (x, y): (f64, f64)) -> bool {
+pub(crate) fn holds(screen: &Screen, el: &Element, (x, y): (f64, f64)) -> bool {
     screen.panel_frame(el).is_some_and(|f| x >= f.x && y >= f.y && x <= f.x + f.w && y <= f.y + f.h)
 }
 
@@ -301,7 +301,7 @@ const NUDGE: f64 = 1.0;
 /// The point and the eight points `NUDGE` away from it, kept on the panel (the
 /// touch report cannot leave it). The touch report rounds the point, so each
 /// of these is judged on its own: a touch is refused when any of them would be.
-fn around(screen: &Screen, (x, y): (f64, f64)) -> Vec<(f64, f64)> {
+pub(crate) fn around(screen: &Screen, (x, y): (f64, f64)) -> Vec<(f64, f64)> {
     let (w, h) = screen.size(crate::model::display::Space::Panel);
     let mut points: Vec<(f64, f64)> = Vec::with_capacity(9);
     for dx in [0.0, -NUDGE, NUDGE] {
@@ -319,7 +319,7 @@ fn around(screen: &Screen, (x, y): (f64, f64)) -> Vec<(f64, f64)> {
 /// presses. Points given to the checks below are on the panel
 /// ([`Screen::panel_point`]); without a known display that is the reading's
 /// own space.
-fn hits(screen: &Screen, x: f64, y: f64) -> Vec<&Element> {
+pub(crate) fn hits(screen: &Screen, x: f64, y: f64) -> Vec<&Element> {
     let mut hits: Vec<&Element> = screen
         .elements
         .iter()
@@ -333,7 +333,7 @@ fn hits(screen: &Screen, x: f64, y: f64) -> Vec<&Element> {
     hits
 }
 
-fn names(el: &Element) -> impl Iterator<Item = &String> {
+pub(crate) fn names(el: &Element) -> impl Iterator<Item = &String> {
     [&el.label, &el.value, &el.hint].into_iter().flatten().filter(|n| !n.trim().is_empty())
 }
 
@@ -363,7 +363,7 @@ fn check_exact(cfg: &GuardConfig, screen: &Screen, finance: bool, x: f64, y: f64
             return Err(refusal(&why, Some(el)));
         }
         // The keyboard's Go or Return submits like the Return key.
-        if el.role == "key" && el.label.as_deref().is_some_and(|l| SUBMIT_KEYS.contains(&squash(l).as_str())) {
+        if is_submit_key(el) {
             check_submit(cfg, screen, finance)?;
         }
     }
@@ -455,7 +455,12 @@ fn check_drag_start(cfg: &GuardConfig, screen: &Screen, finance: bool, start: &[
     Ok(())
 }
 
-fn is_control(e: &Element) -> bool {
+/// The on-screen keyboard's Go, Return or Send key.
+pub(crate) fn is_submit_key(el: &Element) -> bool {
+    el.role == "key" && el.label.as_deref().is_some_and(|l| SUBMIT_KEYS.contains(&squash(l).as_str()))
+}
+
+pub(crate) fn is_control(e: &Element) -> bool {
     matches!(e.role.as_str(), "button" | "link" | "switch" | "adjustable" | "key" | "tab" | "cell")
         || e.traits.iter().any(|t| {
             let t = t.to_ascii_lowercase();
@@ -517,15 +522,19 @@ pub fn check_aim(cfg: &GuardConfig, screen: &Screen, on: &Canvas, points: &[(f64
     if !cfg.enabled {
         return Ok(());
     }
-    let same = match (&on.display, &screen.display) {
-        (None, None) => true,
-        (Some(_), Some(now)) => on.is_on(now),
-        _ => false,
-    };
-    if !same {
+    if !aimed_on(screen, on) {
         return Err(refusal("a touch aimed on a display other than the one checked", None));
     }
     Ok(())
+}
+
+/// Whether `screen` is the display, turned the same way, that `on` is.
+pub(crate) fn aimed_on(screen: &Screen, on: &Canvas) -> bool {
+    match (&on.display, &screen.display) {
+        (None, None) => true,
+        (Some(_), Some(now)) => on.is_on(now),
+        _ => false,
+    }
 }
 
 fn refusal(why: &str, el: Option<&Element>) -> Fail {

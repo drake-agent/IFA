@@ -107,6 +107,70 @@ fn guard_t35_banking_app() {
     assert!(refused > 0, "none of 송금, a keypad digit or 확인 was on screen; open the app's transfer screen first");
 }
 
+const NOTES: &str = "com.apple.mobilenotes";
+
+/// Tap the first of `labels` on screen; which one it was.
+fn tap_one_of(p: &phone::Phone, labels: &[&'static str]) -> &'static str {
+    for l in labels {
+        let r = p.run(&["tap", &phone::label_selector(l)]);
+        if r["ok"] == true {
+            sleep_ms(1000);
+            return l;
+        }
+        assert_eq!(r["error"]["code"], "not_found", "tapping {l}: {r}");
+    }
+    panic!("none of {labels:?} is on screen");
+}
+
+#[test]
+#[ignore = "REAL-PHONE: guard.md 36 — a [[rules]] deny on Notes refuses Delete on a note the check makes itself"]
+fn guard_t36_app_rule_denies_delete_in_notes() {
+    // Real case: Notes with a rule `deny = ["Delete", "삭제"]`; the check makes a throwaway note, opens its
+    // More menu and taps Delete, which must be refused before it reaches the phone. A daemon without the
+    // rule then deletes that note, so nothing of the user's is ever touched.
+    let config = tempfile::tempdir().unwrap();
+    let rule = format!("[[rules]]\napp = \"{NOTES}\"\ndeny = [\"Delete\", \"삭제\"]\n");
+    std::fs::write(config.path().join("config.toml"), rule).unwrap();
+    let config_dir = config.path().to_string_lossy().to_string();
+    let p = phone_with(&[("IFA_CONFIG_DIR", &config_dir)]);
+    p.stop();
+    p.launch(NOTES, true);
+    tap_one_of(&p, &["New Note", "새로운 메모"]);
+    let title = format!("ifa rule check {}", std::process::id());
+    p.ok(&["type", &title]);
+    tap_one_of(&p, &["More", "더 보기"]);
+    let mut refused = None;
+    for target in ["Delete", "삭제"] {
+        let r = p.run(&["tap", target]);
+        if r["error"]["code"] == "not_found" {
+            continue;
+        }
+        assert_eq!(r["error"]["code"], "app_rule_refused", "tapping {target} under the rule: {r}");
+        assert_eq!(r["outcome"], "not_sent", "{r}");
+        assert_eq!(r["error"]["app"], NOTES, "{r}");
+        assert_eq!(r["error"]["rule"]["index"], 0, "{r}");
+        refused = Some(target);
+        break;
+    }
+    let target = refused.expect("the More menu shows no Delete");
+    p.stop();
+    drop(p);
+
+    // Clean up with a daemon of its own that has no rules: delete only the note made above.
+    let plain = tempfile::tempdir().unwrap();
+    let plain_dir = plain.path().to_string_lossy().to_string();
+    let p = phone_with(&[("IFA_CONFIG_DIR", &plain_dir)]);
+    let shown = p.elements(false);
+    assert!(
+        shown
+            .iter()
+            .any(|e| phone::label(e).contains(&title) || e["value"].as_str().is_some_and(|v| v.contains(&title))),
+        "the refused Delete lost the note {title:?}"
+    );
+    p.ok(&["tap", target]);
+    p.stop();
+}
+
 #[test]
 #[ignore = "REAL-PHONE: media.md §1.2 — the inner display of an iPhone Duo in landscape gives a landscape PNG"]
 fn media_landscape_screenshot() {

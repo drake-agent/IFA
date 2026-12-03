@@ -42,3 +42,4 @@ Duo's inner display in landscape; `device_protocol_t28_sleep_rebuilds_without_re
 | Syslog capture round trip; `<private>` masked; a reset relay restarts without 20–30 s of silence | `syslog_capture_round_trip` | syslog.md |
 | `ifa dnd on/status/off` through Control Center | `dnd_on_status_off` | mcp.md ifa_dnd |
 | On a banking app: read and vertical scroll work; `송금`, a keypad digit, `확인` are refused | `guard_t35_banking_app` | guard.md 35 |
+| A `[[rules]]` deny on Notes refuses Delete (`app_rule_refused`, nothing sent) on a note the check makes and then deletes itself | `guard_t36_app_rule_denies_delete_in_notes` | guard.md 36 |

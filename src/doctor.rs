@@ -208,6 +208,32 @@ fn dnd_check(ko: bool) -> Check {
     ))
 }
 
+/// The `[[rules]]` config.toml holds, one per line, and a warning for each
+/// rule that can never refuse anything (guard.md §4). `None` without rules.
+fn rules_check(rules: &[crate::config::AppRule], ko: bool) -> Option<Check> {
+    if rules.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = rules.iter().enumerate().map(|(i, r)| crate::rules::describe(i, r)).collect();
+    let never: Vec<String> = rules
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| crate::rules::never_matches(r).map(|why| format!("rules[{i}] can never match: {why}")))
+        .collect();
+    let detail = lines.into_iter().chain(never.iter().cloned()).collect::<Vec<_>>().join("; ");
+    let check =
+        Check::new("app_rules", false, if never.is_empty() { Status::Info } else { Status::Warn }).detail(detail);
+    Some(if never.is_empty() {
+        check
+    } else {
+        check.action(pick(
+            ko,
+            "config.toml의 [[rules]] 중 아무것도 막지 못하는 규칙이 있습니다. deny, allow 또는 mode를 적거나 빈 단어를 지우세요.",
+            "A [[rules]] entry in config.toml can never refuse anything. Give it deny, allow or mode, or remove the empty word.",
+        ))
+    })
+}
+
 /// The result fields from the ordered checks.
 fn result(udid: &str, connection: Option<&str>, checks: &[Check]) -> Fields {
     let failing: Vec<&str> = checks.iter().filter(|c| c.required && c.status != Status::Ok).map(|c| c.check).collect();
@@ -365,6 +391,7 @@ pub async fn run(ctx: &mut Ctx, args: Value) -> Res<Fields> {
         };
         checks.push(touch);
     }
+    checks.extend(rules_check(&ctx.config.rules, ko));
     checks.push(auto_lock_check(ko));
     if crate::paths::state_file(&udid, ".dnd.json").exists() {
         checks.push(dnd_check(ko));

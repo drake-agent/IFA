@@ -16,6 +16,7 @@ codes! {
     AMBIGUOUS_APP = "ambiguous_app",
     AMBIGUOUS_SELECTOR = "ambiguous_selector",
     APP_NOT_FOUND = "app_not_found",
+    APP_RULE_REFUSED = "app_rule_refused",
     APPS_FAILED = "apps_failed",
     ASSERT_FAILED = "assert_failed",
     AX_TIMEOUT = "ax_timeout",
@@ -100,6 +101,6 @@ mod tests {
         for (name, text) in NAMES.iter().zip(ALL) {
             assert_eq!(name.to_lowercase(), *text, "a constant is named after its code");
         }
-        assert_eq!(ALL.len(), 72);
+        assert_eq!(ALL.len(), 73);
     }
 }

@@ -143,9 +143,7 @@ pub(crate) async fn scroll_drag(ctx: &mut Ctx, screen: &Screen, from: (f64, f64)
     let mut refused = None;
     for (from, to) in crate::geometry::scroll_shifts(from, to, screen.height) {
         match ctx.session.press(Gesture::Drag { on: on.clone(), from, to, duration_ms: ms, flick: false }).await {
-            Err(f) if f.code == crate::codes::GUARDED_ACTION && f.outcome == crate::reply::Outcome::NotSent => {
-                refused = Some(f)
-            }
+            Err(f) if crate::reply::is_refusal(&f) && f.outcome == crate::reply::Outcome::NotSent => refused = Some(f),
             done => return done,
         }
     }

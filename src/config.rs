@@ -1,5 +1,5 @@
-//! `config.toml`: every key optional, unknown keys ignored, read per CLI call
-//! and once at daemon start.
+//! `config.toml`: every key optional, unknown keys ignored (except inside a
+//! `[[rules]]` entry), read per CLI call and once at daemon start.
 
 use std::path::{Path, PathBuf};
 
@@ -13,6 +13,8 @@ pub struct Config {
     pub daemon: DaemonConfig,
     pub script: ScriptConfig,
     pub guard: GuardConfig,
+    /// `[[rules]]`: per-app limits the input gate holds to (`rules`).
+    pub rules: Vec<AppRule>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -70,6 +72,47 @@ impl Default for GuardConfig {
     }
 }
 
+/// One `[[rules]]` entry: what an agent may not do while `app` is in front.
+/// A rule only refuses more; it never lets through what the money guard
+/// refuses. Any key not listed here makes loading fail.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppRule {
+    /// A bundle id, or `*` for every app.
+    pub app: String,
+    /// Controls that must not be pressed or typed into.
+    #[serde(default)]
+    pub deny: Vec<RuleEntry>,
+    /// When not empty, only controls matching one of these may be pressed.
+    #[serde(default)]
+    pub allow: Vec<RuleEntry>,
+    #[serde(default)]
+    pub mode: Option<RuleMode>,
+}
+
+impl AppRule {
+    /// `*`: the rule holds in every app.
+    pub fn every_app(&self) -> bool {
+        self.app.trim() == "*"
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum RuleMode {
+    /// No touch, key or text while the app is in front.
+    #[serde(rename = "read-only")]
+    ReadOnly,
+}
+
+/// A `deny` or `allow` entry: a selector when the whole text is in selector
+/// syntax (`label~="Trash" role=button`), else a word. Its `Deserialize` is
+/// in `rules`, which knows selectors: one that does not parse fails loading.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RuleEntry {
+    pub text: String,
+    pub selector: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct ScriptConfig {
@@ -86,7 +129,11 @@ impl Default for ScriptConfig {
 impl Config {
     /// Parse config text; the error is the reason only (no path).
     pub fn parse(text: &str) -> Result<Config, String> {
-        toml::from_str(text).map_err(|e| e.message().to_string())
+        let config: Config = toml::from_str(text).map_err(|e| e.message().to_string())?;
+        if let Some(i) = config.rules.iter().position(|r| r.app.trim().is_empty()) {
+            return Err(format!("rules[{i}]: `app` is empty; write a bundle id or `*`"));
+        }
+        Ok(config)
     }
 
     /// Load from a file. Missing → defaults. Error text: `<path>: <reason>`.
@@ -151,6 +198,34 @@ mod tests {
         assert!(!c.guard.enabled && !c.daemon.restart_accessibility);
         assert!(Config::parse("udid = 7").is_err());
         assert!(Config::parse("daemon = { idle_exit_secs = -1 }").is_err());
+    }
+
+    #[test]
+    fn app_rules_parse_or_fail_loading() {
+        assert!(Config::parse("").unwrap().rules.is_empty());
+        let c = Config::parse(
+            "[[rules]]\napp = \"org.example.jotter\"\ndeny = [\"Delete\", \"label~=trash\"]\n[[rules]]\napp = \"*\"\nmode = \"read-only\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.rules.len(), 2);
+        assert_eq!(c.rules[0].deny[0], RuleEntry { text: "Delete".into(), selector: false });
+        assert!(c.rules[0].deny[1].selector && c.rules[0].allow.is_empty());
+        assert!(c.rules[1].every_app() && c.rules[1].mode == Some(RuleMode::ReadOnly));
+        for bad in [
+            "[[rules]]\napp = \"a.b\"\nforbid = [\"x\"]",
+            "[[rules]]\napp = \"a.b\"\nmode = \"quiet\"",
+            "[[rules]]\napp = \"a.b\"\ndeny = \"Delete\"",
+            "[[rules]]\napp = \"a.b\"\ndeny = [1]",
+            "[[rules]]\napp = \"a.b\"\ndeny = [\"label/[/\"]",
+            "[[rules]]\napp = \"a.b\"\nallow = [\"id=x\"]",
+            "[[rules]]\ndeny = [\"x\"]",
+            "[[rules]]\napp = \" \"",
+            "rules = { app = \"a.b\" }",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
+        let e = Config::parse("[[rules]]\napp = \"a.b\"\ndeny = [\"label/[/\"]").unwrap_err();
+        assert!(e.contains("rule selector `label/[/`"), "{e}");
     }
 
     #[test]
