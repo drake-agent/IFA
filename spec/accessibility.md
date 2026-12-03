@@ -379,8 +379,9 @@ main thing users read.
 ## 9. Debug aids
 
 - `IFA_TRACE=1`: every request, dump, answer and notification with a millisecond clock to the daemon log.
-- `IFA_DUMP_DIR=<dir>`: keep the last 8 raw payloads as `payload-<n mod 8>.raw.bin` and each payload that failed to
-  parse as `failed-<n>.raw.bin`. They hold whatever is on screen: test screens only, delete afterwards.
+- `IFA_DUMP_DIR=<dir>`: keep the last 8 raw payloads as `<udid>-payload-<n mod 8>.raw.bin` and each payload that
+  failed to parse as `<udid>-failed-<n>.raw.bin`, so phones sharing one folder keep their files apart. A phone id that is
+  not a plain file-name part writes no files (a log line says so). They hold whatever is on screen: test screens only, delete afterwards.
 
 ## Acceptance tests
 

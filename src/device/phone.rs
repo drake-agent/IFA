@@ -249,7 +249,7 @@ impl Phone {
             self.ensure_tunnel().await?;
             match within(AX_OPEN, axwire::DtxWire::connect(self.tunnel())).await {
                 Ok(wire) => {
-                    self.ax = Some(AxConn::new(Box::new(wire)));
+                    self.ax = Some(AxConn::new(Box::new(wire), &self.udid));
                     return Ok(());
                 }
                 Err(e) => {

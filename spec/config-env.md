@@ -81,8 +81,8 @@ it, so a variable changed later reaches the daemon only after `ifa stop`.
 | `IFA_LOG` | a `tracing` env-filter string (e.g. `warn`, `debug`, `<crate>::tcp=debug`) | `warn` | Library warnings to stderr (the daemon's stderr is its log), no ANSI colors. |
 | `IFA_TRACE` | `1` | off | Timing lines for accessibility requests/dumps and input sessions to stderr (daemon log), format `[trace <ms>] <text>`. |
 | `IFA_DEBUG` | `1` | off | Enables the daemon commands `debug_drop_tunnel` and `debug_media_status` (`daemon.md` §4). Read in the daemon. |
-| `IFA_PCAP` | a folder | off | Writes every packet of each tunnel to `<folder>/tunnel-<unix ms>.pcap` (holds screen contents). A failure to open it is a warning only. |
-| `IFA_DUMP_DIR` | a folder (must exist) | off | Keeps raw accessibility payloads before parsing: `payload-<n mod 8>.raw.bin` (a ring of 8), and `failed-<n>.raw.bin` for one the parser rejected (holds screen contents). Write errors are ignored. |
+| `IFA_PCAP` | a folder | off | Writes every packet of each tunnel to `<folder>/<udid>-tunnel-<unix ms>.pcap` (holds screen contents). Created new, never over an existing file. A failure to open it is a warning only. |
+| `IFA_DUMP_DIR` | a folder (must exist) | off | Keeps raw accessibility payloads before parsing: `<udid>-payload-<n mod 8>.raw.bin` (a ring of 8 per phone), and `<udid>-failed-<n>.raw.bin` for one the parser rejected (holds screen contents). Write errors are ignored. |
 | `IFA_REUSE_MS` | integer ms | 1500 | How old a cached screen reading may be to be reused by a closely following command (`accessibility.md`). Unparsable = default. |
 | `IFA_INPUT_WARMUP_MS` | integer ms | 300 | Warm-up wait at the start of an input session (`device-protocol.md`). Unparsable = default. |
 | `IFA_INPUT_PRIME` | `0` | on | `0` turns off the priming "finger up" report sent first on a new input connection. Any other value or unset = on. |
@@ -151,7 +151,7 @@ Windows the profile folders are private already.
 | caller's working dir | Default output files of `screenshot`, `record start`, `diagnose` (`cli.md` §3.1). |
 | `.<file>.<random>.ifa-part` next to a recording's target | Working file while recording, private to the user (`media.md`). |
 | `<syslog -o file>` and `<file>.1` | Syslog JSON Lines output and its rotation (`syslog.md`). |
-| `$IFA_PCAP/tunnel-<ms>.pcap`, `$IFA_DUMP_DIR/*.raw.bin` | Section 2.2. |
+| `$IFA_PCAP/<udid>-tunnel-<ms>.pcap`, `$IFA_DUMP_DIR/<udid>-*.raw.bin` | Section 2.2. |
 | usbmuxd socket (platform default or `USBMUXD_SOCKET_ADDRESS`) | Device list and pairing records come from usbmuxd; the tool keeps no pairing records of its own. |
 
 Recordings and diagnose reports never overwrite an existing file (`media.md`, `guard.md`, `cli.md` §7.3).
@@ -196,4 +196,4 @@ never hold pairing records or request payloads (only command names, UDIDs, outco
 13. `IFA_LANG=ko` → hints Korean; `IFA_LANG=en-US` on a Korean Mac → English.
 14. `IFA_TODAY=2026-01-31` → batch date substitution uses 2026-01-31.
 15. REAL-PHONE: `IFA_PREFER=wifi` with USB and Wi-Fi both available → `ifa debug status` shows a Wi-Fi connection.
-16. REAL-PHONE: `IFA_PCAP=<dir>` → a `tunnel-*.pcap` file that Wireshark opens.
+16. REAL-PHONE: `IFA_PCAP=<dir>` → a `<udid>-tunnel-*.pcap` file that Wireshark opens.

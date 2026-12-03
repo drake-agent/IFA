@@ -267,7 +267,7 @@ fn missing(t: &crate::device::phone::tunnel::Tunnel) -> Vec<String> {
 /// The image check: look, install when services are missing, look again.
 async fn disk_image(ctx: &mut Ctx, route: crate::route::Route) -> Ddi {
     use crate::device::phone::tunnel::Tunnel;
-    let mut t = match Tunnel::over(route).await {
+    let mut t = match Tunnel::over(route, &ctx.udid).await {
         Ok(t) => t,
         Err(e) => return Ddi::TunnelFailed(e),
     };

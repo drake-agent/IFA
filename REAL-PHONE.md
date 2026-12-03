@@ -29,7 +29,7 @@ Duo's inner display in landscape; `device_protocol_t28_sleep_rebuilds_without_re
 | Dropping the tunnel (`IFA_DEBUG=1`), then `ifa read` reconnects; `connects` goes up by one | `daemon_t16_dropped_tunnel_reconnects` | daemon.md 16 |
 | A command over its budget gives `timeout`/`unknown`; the next one reconnects (the daemon is frozen 95 s mid-read) | `daemon_t17_budget_overrun_resets` | daemon.md 17 |
 | `IFA_PREFER=wifi` with USB and Wi-Fi → `ifa debug status` shows Wi-Fi | `config_env_t15_prefer_wifi` | config-env.md 15 |
-| `IFA_PCAP` writes a `tunnel-*.pcap` that Wireshark opens | `config_env_t16_pcap` | config-env.md 16 |
+| `IFA_PCAP` writes a `<udid>-tunnel-*.pcap` that Wireshark opens | `config_env_t16_pcap` | config-env.md 16 |
 | Wireless lockdown flags read over USB | `device_protocol_t14_real_phone_flags` | device-protocol.md 14 |
 | DDI fetch: five hashes match; a second run downloads nothing (network) | `device_protocol_t25_*` | device-protocol.md 25 |
 | A tunnel connection survives a 60 s stall (the daemon is frozen 60 s; the lossy-link fake `device_protocol_t26_survives_60s_stall` runs without a phone) | `device_protocol_t26_real_phone_stall` | device-protocol.md 26 |

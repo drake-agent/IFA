@@ -44,7 +44,7 @@ fn open() -> (AxConn, Log, mpsc::UnboundedSender<Vec<u8>>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let log = Log::default();
     let wire = FakeWire { log: log.clone(), rx };
-    let tuning = ConnTuning { blocking_parse: false, dump_dir: None, trace: false };
+    let tuning = ConnTuning { blocking_parse: false, dump_dir: None, udid: None, trace: false };
     (AxConn::with_tuning(Box::new(wire), tuning), log, tx)
 }
 
@@ -258,7 +258,8 @@ async fn dump_dir_keeps_raw_payloads() {
     let dir = tempfile::tempdir().unwrap();
     let (tx, rx) = mpsc::unbounded_channel();
     let wire = FakeWire { log: Log::default(), rx };
-    let tuning = ConnTuning { blocking_parse: true, dump_dir: Some(dir.path().to_path_buf()), trace: false };
+    let tuning =
+        ConnTuning { blocking_parse: true, dump_dir: Some(dir.path().to_path_buf()), udid: None, trace: false };
     let conn = AxConn::with_tuning(Box::new(wire), tuning);
     tx.send(b"junk".to_vec()).unwrap();
     tx.send(empty_dump()).unwrap();
@@ -271,4 +272,66 @@ async fn dump_dir_keeps_raw_payloads() {
     assert!(dir.path().join("payload-0.raw.bin").exists());
     assert!(dir.path().join("payload-1.raw.bin").exists());
     assert_eq!(std::fs::read(dir.path().join("failed-0.raw.bin")).unwrap(), b"junk");
+}
+
+/// Wait until `path` holds `want`; what it holds then.
+async fn file_holding(path: &std::path::Path, want: &[u8]) -> Option<Vec<u8>> {
+    for _ in 0..200 {
+        if std::fs::read(path).ok().as_deref() == Some(want) {
+            break;
+        }
+        tokio::time::sleep(ms(5)).await;
+    }
+    std::fs::read(path).ok()
+}
+
+#[tokio::test]
+async fn dump_dir_keeps_each_phones_payloads_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut phones = Vec::new();
+    for (udid, bytes) in [("00000000-AAAAAAAAAAAAAAAA", empty_dump()), ("00000000-BBBBBBBBBBBBBBBB", b"junk".to_vec())]
+    {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let wire = FakeWire { log: Log::default(), rx };
+        let tuning = ConnTuning {
+            blocking_parse: true,
+            dump_dir: Some(dir.path().to_path_buf()),
+            udid: Some(udid.into()),
+            trace: false,
+        };
+        let conn = AxConn::with_tuning(Box::new(wire), tuning);
+        tx.send(bytes.clone()).unwrap();
+        phones.push((udid, bytes, conn, tx));
+    }
+    assert_ne!(phones[0].1, phones[1].1);
+    for (udid, bytes, _, _) in &phones {
+        let got = file_holding(&dir.path().join(format!("{udid}-payload-0.raw.bin")), bytes).await;
+        assert_eq!(got.as_deref(), Some(bytes.as_slice()), "{udid}");
+    }
+    assert!(!dir.path().join("payload-0.raw.bin").exists());
+    let failed = dir.path().join("00000000-BBBBBBBBBBBBBBBB-failed-0.raw.bin");
+    assert_eq!(file_holding(&failed, b"junk").await.as_deref(), Some(&b"junk"[..]));
+}
+
+#[tokio::test]
+async fn dump_dir_skips_a_phone_id_that_is_not_a_file_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let wire = FakeWire { log: Log::default(), rx };
+    let tuning = ConnTuning {
+        blocking_parse: true,
+        dump_dir: Some(dir.path().to_path_buf()),
+        udid: Some("../escape".into()),
+        trace: false,
+    };
+    let conn = AxConn::with_tuning(Box::new(wire), tuning);
+    tx.send(empty_dump()).unwrap();
+    for _ in 0..200 {
+        if conn.seq() == 1 {
+            break;
+        }
+        tokio::time::sleep(ms(5)).await;
+    }
+    assert_eq!(conn.seq(), 1);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }

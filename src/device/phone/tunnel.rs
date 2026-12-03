@@ -27,6 +27,30 @@ pub enum ServiceError {
     Connect(String),
 }
 
+/// Start the `IFA_PCAP` capture of one tunnel as `<dir>/<udid>-tunnel-<ms>.pcap`.
+/// It never touches an existing file: a name already taken, a phone id that
+/// is not a plain file-name part, or any other failure is a warning and the
+/// tunnel runs without a capture. Returns the file it writes to.
+pub async fn start_capture(
+    adapter: &mut idevice::tcp::adapter::Adapter,
+    dir: &std::path::Path,
+    udid: &str,
+    ms: u64,
+) -> Option<std::path::PathBuf> {
+    if !crate::paths::valid_udid(udid) {
+        tracing::warn!("no packet capture: the phone id is not a plain file name");
+        return None;
+    }
+    let path = dir.join(format!("{udid}-tunnel-{ms}.pcap"));
+    match adapter.pcap(&path).await {
+        Ok(()) => Some(path),
+        Err(e) => {
+            tracing::warn!("cannot write the packet capture {}: {e}", path.display());
+            None
+        }
+    }
+}
+
 /// An open tunnel and everything that lives with it.
 pub struct Tunnel {
     pub handle: AdapterHandle,
@@ -66,16 +90,16 @@ impl Tunnel {
     pub fn open(udid: &str) -> Boxed<'_, Result<Tunnel, String>> {
         Box::pin(async move {
             let route = step("Route", async { crate::route::open(udid).await }).await?;
-            Tunnel::over(route).await
+            Tunnel::over(route, udid).await
         })
     }
 
-    /// Bring a tunnel up over an opened route.
-    pub fn over(route: Route) -> Boxed<'static, Result<Tunnel, String>> {
-        Box::pin(Tunnel::bring_up(route))
+    /// Bring a tunnel up over an opened route to the phone `udid`.
+    pub fn over(route: Route, udid: &str) -> Boxed<'static, Result<Tunnel, String>> {
+        Box::pin(Tunnel::bring_up(route, udid.to_string()))
     }
 
-    async fn bring_up(route: Route) -> Result<Tunnel, String> {
+    async fn bring_up(route: Route, udid: String) -> Result<Tunnel, String> {
         let started = Instant::now();
         let proxy = step("CoreDeviceProxy", async { CoreDeviceProxy::connect(&*route.provider).await }).await?;
         let info = proxy.tunnel_info().clone();
@@ -83,10 +107,7 @@ impl Tunnel {
         info.server_address.parse::<std::net::IpAddr>().map_err(|e| format!("tunnel server address: {e}"))?;
         let mut adapter = proxy.create_software_tunnel().map_err(|e| format!("TCP stack: {e}"))?;
         if let Some(dir) = crate::env::pcap_dir() {
-            let path = dir.join(format!("tunnel-{}.pcap", crate::clock::unix_ms()));
-            if let Err(e) = adapter.pcap(&path).await {
-                tracing::warn!("cannot write the packet capture {}: {e}", path.display());
-            }
+            start_capture(&mut adapter, &dir, &udid, crate::clock::unix_ms()).await;
         }
         let mut handle = adapter.to_async_handle();
         let rsd_port = info.server_rsd_port;
@@ -194,5 +215,45 @@ pub mod testing {
             uuid: String::new(),
         };
         (Tunnel::from_parts(adapter.to_async_handle(), handshake, "wifi", heartbeat), theirs)
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    fn adapter() -> (idevice::tcp::adapter::Adapter, tokio::io::DuplexStream) {
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let a =
+            idevice::tcp::adapter::Adapter::new(Box::new(ours), "fd00::1".parse().unwrap(), "fd00::2".parse().unwrap());
+        (a, theirs)
+    }
+
+    #[tokio::test]
+    async fn capture_name_carries_the_phone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, _peer) = adapter();
+        let path = start_capture(&mut a, dir.path(), "00000000-AAAAAAAAAAAAAAAA", 1700000000000).await.unwrap();
+        assert_eq!(path, dir.path().join("00000000-AAAAAAAAAAAAAAAA-tunnel-1700000000000.pcap"));
+        // The libpcap global header is written at once.
+        assert_eq!(std::fs::read(&path).unwrap()[..4], 0xa1b2c3d4_u32.to_le_bytes());
+    }
+
+    #[tokio::test]
+    async fn capture_never_overwrites_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let taken = dir.path().join("00000000-AAAAAAAAAAAAAAAA-tunnel-1700000000000.pcap");
+        std::fs::write(&taken, b"another run's capture").unwrap();
+        let (mut a, _peer) = adapter();
+        assert_eq!(start_capture(&mut a, dir.path(), "00000000-AAAAAAAAAAAAAAAA", 1700000000000).await, None);
+        assert_eq!(std::fs::read(&taken).unwrap(), b"another run's capture");
+    }
+
+    #[tokio::test]
+    async fn capture_skips_a_phone_id_that_is_not_a_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, _peer) = adapter();
+        assert_eq!(start_capture(&mut a, dir.path(), "../escape", 1).await, None);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }
