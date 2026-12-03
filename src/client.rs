@@ -137,11 +137,10 @@ pub async fn forward(udid: &str, cmd: &str, args: Value, since: Instant) -> Valu
 }
 
 /// `connect`: probe and save the address, then stop the phone's daemon so
-/// the next command connects afresh (a daemon that cannot save its script
-/// recording stays, and its refusal is the answer).
+/// the next command connects afresh.
 pub async fn connect_wifi(udid: &str, ip: &str) -> Res<crate::reply::Fields> {
     let mut fields = crate::connect::run(udid, ip).await?;
-    let stopped = stop(udid).await?;
+    let stopped = stop(udid).await;
     fields.insert("daemon_stopped".into(), json!(stopped));
     Ok(fields)
 }
@@ -186,8 +185,7 @@ pub async fn request_at(ep: &Endpoint, cmd: &str, args: Value, opts: &Opts) -> R
             return Ok(reply);
         }
         if attempt < BUILD_ATTEMPTS {
-            // An older daemon that cannot save its script recording stays.
-            stop_at(ep).await?;
+            stop_at(ep).await;
         }
     }
     Err(unreachable("the daemon keeps reporting an older build"))
@@ -263,45 +261,26 @@ fn spawn_daemon(ep: &Endpoint) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Ask the phone's daemon to exit. `true` when one was running; the
-/// daemon's refusal when it stays (a script recording it could not save).
-pub async fn stop(udid: &str) -> Res<bool> {
+/// Ask the phone's daemon to exit. `true` when one was running.
+pub async fn stop(udid: &str) -> bool {
     stop_at(&Endpoint::for_udid(udid)).await
 }
 
-pub async fn stop_at(ep: &Endpoint) -> Res<bool> {
+pub async fn stop_at(ep: &Endpoint) -> bool {
     stop_with(ep, crate::registry::budget("shutdown")).await
 }
 
-pub async fn stop_with(ep: &Endpoint, wait: Duration) -> Res<bool> {
-    let Ok(mut conn) = connect(ep).await else { return Ok(false) };
+pub async fn stop_with(ep: &Endpoint, wait: Duration) -> bool {
+    let Ok(mut conn) = connect(ep).await else { return false };
     let line = request_line(&crate::build::stamp(), "shutdown", &Value::Null);
     let sent = conn.write_all(line.as_bytes()).await.is_ok();
-    let reply = if sent {
-        match tokio::time::timeout(wait, read_reply(conn)).await {
-            Ok(r) => r,
-            // Still busy (a command in flight holds it): it may hold a script
-            // recording only it can save, so it is left running, never killed.
-            Err(_) => {
-                return Err(Fail::not_sent(
-                    crate::codes::DAEMON_TIMEOUT,
-                    format!("the daemon did not answer the stop within {} s and was left running", wait.as_secs()),
-                )
-                .hint(t(
-                    "실행 중인 명령이 끝난 뒤 다시 멈추세요.",
-                    "Stop it again once the command in flight has finished.",
-                )));
-            }
-        }
-    } else {
-        None
-    };
-    let Some(reply) = reply else {
+    let reply = if sent { tokio::time::timeout(wait, read_reply(conn)).await.ok().flatten() } else { None };
+    // No answer, or a refusal (an unreleased build that kept its script
+    // recording in memory): it is ended the hard way.
+    let stopped = reply.is_some_and(|r| r.get("ok") == Some(&Value::Bool(true)));
+    if !stopped {
         kill_stuck(ep);
-        return Ok(true);
-    };
-    if let Some(f) = Fail::from_json(&reply) {
-        return Err(f);
+        return true;
     }
     let until = Instant::now() + Duration::from_secs(5);
     while Instant::now() < until {
@@ -310,7 +289,7 @@ pub async fn stop_with(ep: &Endpoint, wait: Duration) -> Res<bool> {
         }
         tokio::time::sleep(POLL_EVERY).await;
     }
-    Ok(true)
+    true
 }
 
 /// Kill the daemon named in the pid file, only when that pid is this same

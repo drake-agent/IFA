@@ -92,10 +92,10 @@ async fn run(cli: Cli) -> i32 {
         Command::Setup { fix_wifi } => return setup::run(flag, *fix_wifi).await,
         Command::Mcp { tools } => return mcp(flag, tools.as_deref()).await,
         Command::Stop => match select_phone(flag).await {
-            Ok(udid) => match crate::client::stop(&udid).await {
-                Ok(stopped) => json!({"ok": true, "outcome": "done", "elapsed_ms": elapsed_ms(), "stopped": stopped}),
-                Err(f) => fail_json(&f),
-            },
+            Ok(udid) => {
+                let stopped = crate::client::stop(&udid).await;
+                json!({"ok": true, "outcome": "done", "elapsed_ms": elapsed_ms(), "stopped": stopped})
+            }
             Err(f) => fail_json(&f),
         },
         Command::Connect { ip } => match select_phone(flag).await {

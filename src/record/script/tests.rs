@@ -87,13 +87,31 @@ async fn command(ctx: &mut Ctx, dir: &std::path::Path, args: Value) -> Res<Field
     crate::scripts::record_in(ctx, args, dir).await
 }
 
-/// Start, poll until the queue is used up, stop.
+/// The field values the next reading of the fake phone shows.
+fn next_values(fake: &Fake, start: bool) -> Vec<String> {
+    fake.with(|s| match s.reads.front() {
+        Some(Ok(sc)) => infer::watched_values(sc, start),
+        _ => Vec::new(),
+    })
+}
+
+/// Start, poll until the queue is used up, stop. The file is on disk from
+/// the start, and after every write it holds no field value read so far.
 async fn record(fake: &Fake, dir: &std::path::Path, name: &str) -> Fields {
     let mut c = ctx(fake);
+    let mut seen = next_values(fake, true);
     let r = command(&mut c, dir, json!({"action": "start", "name": name})).await.unwrap();
     assert_eq!(r["state"], "recording");
+    let path = dir.join(format!("{name}.js"));
+    let check = |seen: &[String]| {
+        let text = std::fs::read_to_string(&path).unwrap();
+        none_of(&seen.iter().map(String::as_str).collect::<Vec<_>>(), &text);
+    };
+    check(&seen);
     while fake.with(|s| !s.reads.is_empty()) {
+        seen.extend(next_values(fake, false));
         c.script_recorder.poll(&mut c.session, Duration::from_secs(60)).await;
+        check(&seen);
     }
     command(&mut c, dir, json!({"action": "stop"})).await.unwrap()
 }
@@ -319,20 +337,28 @@ async fn stop_without_start_and_taken_names() {
     let e = command(&mut c, dir.path(), json!({"action": "start", "name": "mine"})).await.unwrap_err();
     assert_eq!(e.code, "write_failed");
     assert!(!c.script_recorder.live());
+    assert_eq!(names(dir.path()), ["mine.js"]);
 
-    // Taken between start and stop: refused, nothing written, still recording.
+    // The file is there from the start; a second start is refused.
     command(&mut c, dir.path(), json!({"action": "start", "name": "later"})).await.unwrap();
     let e = command(&mut c, dir.path(), json!({"action": "start"})).await.unwrap_err();
     assert_eq!(e.code, "recording_running");
-    std::fs::write(dir.path().join("later.js"), "// someone else's").unwrap();
-    let e = command(&mut c, dir.path(), json!({"action": "stop"})).await.unwrap_err();
+    let started = std::fs::read_to_string(dir.path().join("later.js")).unwrap();
+    // A taken name at stop: refused, both files and the recording as they were.
+    let e = command(&mut c, dir.path(), json!({"action": "stop", "name": "mine"})).await.unwrap_err();
     assert_eq!(e.code, "write_failed");
-    assert_eq!(std::fs::read_to_string(dir.path().join("later.js")).unwrap(), "// someone else's");
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), "// mine\nreturn 1");
+    assert_eq!(std::fs::read_to_string(dir.path().join("later.js")).unwrap(), started);
     assert!(c.script_recorder.live());
-    // Another name at stop saves it.
+    // A free name: exactly one file, under that name.
     let r = command(&mut c, dir.path(), json!({"action": "stop", "name": "later-2"})).await.unwrap();
     assert_eq!(r["name"], "later-2");
-    assert_eq!(std::fs::read_to_string(&old).unwrap(), "// mine\nreturn 1");
+    assert_eq!(names(dir.path()), ["later-2.js", "mine.js"]);
+
+    // Its own name at stop is a plain stop.
+    command(&mut c, dir.path(), json!({"action": "start", "name": "same"})).await.unwrap();
+    let r = command(&mut c, dir.path(), json!({"action": "stop", "name": "same"})).await.unwrap();
+    assert_eq!(r["name"], "same");
 
     // A generated name is one `ifa run` loads.
     command(&mut c, dir.path(), json!({"action": "start"})).await.unwrap();
@@ -340,6 +366,14 @@ async fn stop_without_start_and_taken_names() {
     let name = r["name"].as_str().unwrap();
     assert!(name.starts_with("recorded-"), "{name}");
     assert!(crate::scripts::load_in(dir.path(), name).is_ok());
+}
+
+/// The file names in `dir`, sorted.
+fn names(dir: &std::path::Path) -> Vec<String> {
+    let mut out: Vec<String> =
+        std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    out.sort();
+    out
 }
 
 #[tokio::test]
@@ -423,64 +457,148 @@ async fn replaying_a_scroll_to_a_row_below_the_fold() {
     assert_eq!(infer::screen_name(&replay.with(|s| s.current.clone()).unwrap()), "정보");
 }
 
+#[tokio::test]
+async fn every_settled_step_is_on_disk_and_survives_a_kill() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = phone(settings_home(), &[general(), about()]);
+    let mut c = ctx(&fake);
+    command(&mut c, dir.path(), json!({"action": "start", "name": "wt"})).await.unwrap();
+    let path = dir.path().join("wt.js");
+    let on_disk = || std::fs::read_to_string(&path).unwrap();
+    assert!(on_disk().contains("launch(\"설정\", { restart: true });"), "{}", on_disk());
+    let mut taps = Vec::new();
+    while fake.with(|s| !s.reads.is_empty()) {
+        c.script_recorder.poll(&mut c.session, Duration::from_secs(60)).await;
+        taps.push(on_disk().matches("tap(").count());
+        // Listed as a saved script while recording; never a temp file.
+        assert_eq!(names(dir.path()), ["wt.js"]);
+        assert!(crate::scripts::list_in(dir.path()).iter().any(|s| s.name == "wt"));
+    }
+    // Each step is in the file once its screen settled (the second look).
+    assert_eq!(taps, [0, 1, 1, 2]);
+    // The daemon dies: no exit hook runs, the slot just goes.
+    drop(c);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    // The file replays on the fake phone to 정보 (the app by its name).
+    let script = crate::scripts::load_in(dir.path(), "wt").ok().unwrap();
+    let replay = Fake::new();
+    replay.with(|s| {
+        s.read_cost = Duration::from_millis(5);
+        s.apps = vec![settings_app()];
+        s.launch_result = Ok(1);
+        s.current = Some(about());
+        s.on_input = [settings_home(), general(), about()].into_iter().map(Some).collect();
+    });
+    let mut c = ctx(&replay);
+    let out =
+        crate::script::run_with(json!({"code": script.code}), Duration::from_secs(60), 64, &mut OnCtx(&mut c)).await;
+    out.unwrap_or_else(|f| panic!("replay failed: {}", f.to_json(0)));
+    assert_eq!(infer::screen_name(&replay.with(|s| s.current.clone()).unwrap()), "정보");
+}
+
+/// Make `dir` read-only; false when this user can still write it (root).
+#[cfg(unix)]
+fn read_only(dir: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let probe = dir.join("probe");
+    if std::fs::write(&probe, "").is_ok() {
+        let _ = std::fs::remove_file(&probe);
+        writable(dir);
+        return false;
+    }
+    true
+}
+
+#[cfg(unix)]
+fn writable(dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(unix)]
 #[tokio::test(start_paused = true)]
-async fn a_recording_left_running_is_saved_when_the_daemon_stops() {
+async fn a_failed_write_ends_the_recording_and_keeps_the_last_good_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = phone(settings_home(), &[general(), about()]);
+    let mut c = ctx(&fake);
+    command(&mut c, dir.path(), json!({"action": "start", "name": "kept"})).await.unwrap();
+    let path = dir.path().join("kept.js");
+    for _ in 0..2 {
+        c.script_recorder.poll(&mut c.session, Duration::from_secs(60)).await;
+    }
+    let good = std::fs::read(&path).unwrap();
+    assert!(String::from_utf8_lossy(&good).contains("tap({\"label\":\"일반\""));
+    if !read_only(dir.path()) {
+        eprintln!("skipped: this user writes read-only folders");
+        return;
+    }
+    for _ in 0..2 {
+        c.script_recorder.poll(&mut c.session, Duration::from_secs(60)).await;
+    }
+    writable(dir.path());
+    assert!(!c.script_recorder.live(), "the recording ends at the failed write");
+    assert_eq!(std::fs::read(&path).unwrap(), good, "the last good file is kept");
+    assert_eq!(names(dir.path()), ["kept.js"], "no temp file is left");
+    // The next stop tells it once: the path and the I/O error only.
+    let e = command(&mut c, dir.path(), json!({"action": "stop"})).await.unwrap_err();
+    assert_eq!(e.code, "write_failed");
+    assert!(e.message.starts_with(&path.display().to_string()), "{}", e.message);
+    for shown in ["설정", "일반", "정보", "26.1", "tap("] {
+        assert!(!e.message.contains(shown), "{}", e.message);
+    }
+    let e = command(&mut c, dir.path(), json!({"action": "stop"})).await.unwrap_err();
+    assert_eq!(e.code, "no_recording");
+    // Nothing holds the daemon: it shuts down.
+    assert!(!c.holds_daemon());
+    c.shutdown("stopped").await;
+    assert_eq!(std::fs::read(&path).unwrap(), good);
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn start_into_a_folder_it_cannot_write_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = phone(settings_home(), &[]);
+    let mut c = ctx(&fake);
+    if !read_only(dir.path()) {
+        eprintln!("skipped: this user writes read-only folders");
+        return;
+    }
+    let e = command(&mut c, dir.path(), json!({"action": "start", "name": "x"})).await.unwrap_err();
+    writable(dir.path());
+    assert_eq!(e.code, "write_failed");
+    assert!(!c.script_recorder.live());
+    assert!(names(dir.path()).is_empty(), "nothing is written");
+    // A file where the folder should be.
+    let blocked = dir.path().join("not-a-folder");
+    std::fs::write(&blocked, "").unwrap();
+    let e = command(&mut c, &blocked, json!({"action": "start"})).await.unwrap_err();
+    assert_eq!(e.code, "write_failed");
+    assert!(!c.script_recorder.live());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_changed_by_someone_else_is_left_alone() {
     let dir = tempfile::tempdir().unwrap();
     let fake = phone(settings_home(), &[general()]);
     let mut c = ctx(&fake);
-    command(&mut c, dir.path(), json!({"action": "start", "name": "left"})).await.unwrap();
+    command(&mut c, dir.path(), json!({"action": "start", "name": "theirs"})).await.unwrap();
+    std::fs::write(dir.path().join("theirs.js"), "// theirs").unwrap();
     while fake.with(|s| !s.reads.is_empty()) {
         c.script_recorder.poll(&mut c.session, Duration::from_secs(60)).await;
     }
-    // Past its reading time it no longer holds the daemon, which then stops.
-    assert!(!c.script_recorder.holds_daemon(Duration::ZERO));
-    let reads = fake.with(|s| s.phone_reads);
-    c.script_recorder.save_on_exit(&mut c.session, dir.path()).await;
-    assert_eq!(fake.with(|s| s.phone_reads), reads, "the phone is not asked on exit");
-    let text = std::fs::read_to_string(dir.path().join("left.js")).unwrap();
-    assert!(text.contains("tap({\"label\":\"일반\""), "{text}");
     assert!(!c.script_recorder.live());
-
-    // Its name taken meanwhile: saved under a generated one, the old file kept.
-    command(&mut c, dir.path(), json!({"action": "start", "name": "again"})).await.unwrap();
-    std::fs::write(dir.path().join("again.js"), "// theirs").unwrap();
-    c.script_recorder.save_on_exit(&mut c.session, dir.path()).await;
-    assert_eq!(std::fs::read_to_string(dir.path().join("again.js")).unwrap(), "// theirs");
-    assert!(crate::scripts::list_in(dir.path()).iter().any(|s| s.name.starts_with("recorded-")));
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_failed_save_on_exit_keeps_the_recording() {
-    let dir = tempfile::tempdir().unwrap();
-    let fake = phone(settings_home(), &[general()]);
-    let mut c = ctx(&fake);
-    command(&mut c, dir.path(), json!({"action": "start", "name": "kept"})).await.unwrap();
-    // The scripts folder cannot be made: a file stands where it should be.
-    let blocked = dir.path().join("not-a-folder");
-    std::fs::write(&blocked, "").unwrap();
-    c.script_recorder.save_on_exit(&mut c.session, &blocked).await;
-    assert!(c.script_recorder.live(), "the only copy was dropped");
-    let r = command(&mut c, dir.path(), json!({"action": "stop"})).await.unwrap();
-    assert_eq!(r["name"], "kept");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_failed_save_on_ifa_stop_keeps_the_recording() {
-    let dir = tempfile::tempdir().unwrap();
-    let fake = phone(settings_home(), &[general()]);
-    let mut c = ctx(&fake);
-    command(&mut c, dir.path(), json!({"action": "start", "name": "kept"})).await.unwrap();
-    let blocked = dir.path().join("not-a-folder");
-    std::fs::write(&blocked, "").unwrap();
-    // `ifa stop`, a newer build or a signal: refused, nothing ended.
-    let e = c.stop_in("stopped", &blocked).await.unwrap_err();
-    assert_eq!(e.code, "recording_running");
-    assert!(!e.message.contains("설정") && !e.message.contains("일반"), "{}", e.message);
-    assert!(c.script_recorder.live(), "the only copy was dropped");
-    // With a writable folder the next stop saves it and goes ahead.
-    c.stop_in("stopped", dir.path()).await.unwrap();
-    assert!(!c.script_recorder.live());
-    assert!(dir.path().join("kept.js").exists());
+    assert_eq!(std::fs::read_to_string(dir.path().join("theirs.js")).unwrap(), "// theirs");
+    // The next start tells it once, then starts.
+    let e = command(&mut c, dir.path(), json!({"action": "start", "name": "next"})).await.unwrap_err();
+    assert_eq!(e.code, "write_failed");
+    command(&mut c, dir.path(), json!({"action": "start", "name": "next"})).await.unwrap();
 }
 
 /// No watched value is a substring of the saved file.

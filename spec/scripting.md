@@ -182,26 +182,35 @@ A person shows a flow once on the phone; ifa saves it as a saved script (§1.6) 
   `record_script {action, name?}`. One recording per daemon, like video `record`'s one slot: a second `start` →
   `not_sent` `recording_running`. Any CLI or MCP client of the same daemon may stop it. `start` takes one reading
   (failing as a reading fails) and answers `{state: "recording", name?, screen}` (`screen` = the first screen's title).
-- `ifa record-script stop [--name <name>]` / `{action: "stop", name?}`: one last reading, then the steps are written to
-  `<config dir>/scripts/<name>.js` (the daemon's config dir) as a new private file (0600), and the answer is
-  `{path, name, known_steps, unknown_steps, skipped_steps}`. The name is `stop`'s, else `start`'s, else
-  `recorded-<YYYYMMDDTHHMMSSmmmZ>` (with `-2`, `-3`… if taken). With no recording → `not_sent` `no_recording`
-  `no script recording to stop`. A name already used by a file → `not_sent` `write_failed` (`path` = that file); nothing
-  is written, the old file is left as it is and the recording keeps running (stop again with another `--name`). `start`
-  refuses a taken name the same way. A name `ifa run` would refuse (§1.6), with surrounding spaces or control
-  characters, or a built-in example's name → `invalid_argument`. Other keys or actions → `invalid_argument`.
+- **Write-through.** The recording is a saved script on disk from `start` on: `<config dir>/scripts/<name>.js` (the
+  daemon's config dir), the name `start`'s, else `recorded-<YYYYMMDDTHHMMSSmmmZ>` (with `-2`, `-3`… if taken). `start`
+  creates it as a new private file (0600, never over an existing file) holding the first step; a taken name → `not_sent`
+  `write_failed` (`path` = that file), a folder it cannot write → `not_sent` `write_failed`, and nothing is recorded.
+  Whenever the script it would hold changes (a settled step, or a new watch-list value that hides a written string), the
+  daemon rebuilds the whole file from the steps with the watch list so far and replaces it atomically: a private temp
+  file `.<name>.js.<hex>.tmp` in the same folder (never a `.js` name, so `ifa scripts` never lists it), synced, then
+  renamed over. A step is durable once its write finished: a daemon that ends in any way (SIGKILL included) leaves a
+  complete file with every durable step, never a partial one; at most the step being settled is lost. Until `stop` a
+  launch names the app as the phone shows it; replay resolves that name (§1.6). The file is listed by `ifa scripts` and
+  runs with `ifa run` while the recording goes on and after a crash. The watch list is never written anywhere.
+- **A write that fails** (or finds the file changed, moved or removed by something else since the last write) ends the
+  recording there: the file is left as it was (the last good one, or the other writer's), the temp file is removed,
+  and the next `record_script` call (`stop` or `start`) answers once `not_sent` `write_failed` with `<path>: <I/O
+  error>` and `path` (no field value, no step text); the call after that works as usual.
+- `ifa record-script stop [--name <name>]` / `{action: "stop", name?}`: one last reading, launches by bundle id, the
+  final text written as above, and the recording ends; the answer is `{path, name, known_steps, unknown_steps,
+  skipped_steps}`. With `--name` other than its own, the file is then renamed to `<name>.js` without replacing anything:
+  a name already used by a file → `not_sent` `write_failed` (`path` = that file) before anything else, the old file,
+  the recording's file and the recording stay as they are (stop again with another `--name`); with a free name exactly
+  one file is left, under that name. Its own name is a plain `stop`. With no recording → `not_sent` `no_recording` `no
+  script recording to stop`. A name `ifa run` would refuse (§1.6), with surrounding spaces or control characters, or a
+  built-in example's name → `invalid_argument`. Other keys or actions → `invalid_argument`.
 - While recording, the daemon reads the phone every 500 ms between commands (a command in flight is never waited for;
   a failed reading is skipped), for at most `record_max_secs` (config, default 1800 s); until then the recording keeps
-  the daemon from exiting for idleness. A recording left running longer is no longer read. A recording still running
-  when the daemon is to stop (`ifa stop`, idle exit, a newer build taking over, SIGTERM or SIGINT) is saved without
-  asking the phone, under its name or a generated one when that is taken, and the daemon log names the file; a later
-  `stop` then answers `no_recording`. No exit drops a recording the daemon could keep: when that save fails, the
-  daemon does not exit and keeps the recording live for `ifa record-script stop`. `ifa stop` and the client of a newer
-  build then get `not_sent` `recording_running` (`a script recording could not be saved, so the daemon keeps
-  running`, no recording contents); on a signal the daemon logs the same and stays up, and each later signal tries the
-  save again. A stop the daemon does not answer within its budget (a command in flight holds it) is not
-  forced: the client answers `not_sent` `daemon_timeout` and leaves it running. Only SIGKILL, which no process can
-  catch, can drop an unsaved recording.
+  the daemon from exiting for idleness. A recording left running longer is no longer read. No exit has a rule of its
+  own for a recording: `ifa stop`, idle exit, a newer build taking over and signals stop the daemon as they always do
+  (a stop it does not answer in time is killed), and the daemon log names the recording's file. A newer client stops
+  a daemon that refuses `shutdown` the hard way too.
 - A screen's **title** is the topmost labelled `header` element (role or trait) of the front app (the first listed
   app). Two readings differ when the front app, the title, or the value of a switch, text field, search field or
   secure text field present on both differs; scrolling, focus, the keyboard and other text do not count. A different
@@ -911,15 +920,21 @@ Actions, keys, typing, geometry:
 56. A label holding quotes, `);`, `//`, a newline and U+2028 stays one JSON string in each line; the file has no raw
     U+2028.
 57. `stop` with no recording → `no_recording` `no script recording to stop`; a taken name refuses `start` and `stop`
-    with `write_failed`, leaves the old file unchanged and keeps the recording; `stop --name <other>` then saves it;
-    a generated name loads with `ifa run`. Path-like, built-in or space-padded names and unknown actions or keys →
+    with `write_failed`, leaves the old file and the recording's file unchanged and keeps the recording; `stop --name
+    <other>` then leaves exactly one file under that name; `stop --name <its own>` is a plain stop; a generated name
+    loads with `ifa run`. Path-like, built-in or space-padded names and unknown actions or keys →
     `invalid_argument`.
-58. A recording still running when the daemon stops is saved without a phone reading, under its name, or a generated
-    one when its name was taken meanwhile (the other file unchanged).
+58. Write-through, against the fake phone: Settings › 일반 › 정보 recorded with no `stop` has each tap in the file once
+    its screen settled, the folder holds only `<name>.js` (listed by `ifa scripts`) after every write, and with the
+    recording dropped (no exit hook) the file (0600) replays to 정보. With the folder made read-only mid-recording the
+    next write fails: the file keeps its last good bytes, no temp file is left, the recording ends, the next `stop`
+    answers `write_failed` with the path and no screen text, the one after `no_recording`, and shutdown goes ahead.
+    `start` into a folder it cannot write is refused and writes nothing; a file rewritten by someone else mid-recording
+    is left as theirs and the next `start` tells it once.
 59. Typed text never reaches the file: an unlabelled, unidentified field typed `Zq8` then `Zq81-mp` gives one
     `// typed text not recorded: field`; `geheim-Wx42` in a plain field labelled Kennwort is absent; `echo-Pt73` typed
     and then shown as the next title, or as the label of the row tapped next, hides that step as
     `// step hidden: it showed typed text` (the description shows `?`); a field holding `pre-Kv55` at `start` hides
     a later title showing it; a one-letter value hides the tap whose label holds it. `skipped_steps` equals those
-    comments and `known_steps` the `launch` and `tap` calls. A save that fails at idle exit or on `ifa stop` keeps the
-    recording (`ifa stop` → `recording_running`), and a later `stop` with a writable folder saves it.
+    comments and `known_steps` the `launch` and `tap` calls. The file on disk after every write holds no value a field
+    showed before that write.

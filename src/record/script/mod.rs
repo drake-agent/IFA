@@ -1,9 +1,11 @@
 //! The daemon's one script recording (scripting.md §1.7). `start` takes a
-//! first reading; while it runs the daemon reads the phone every [`POLL`]
-//! (`poll`), and each settled screen change becomes one step (`infer`).
-//! `save` writes the steps as a new saved script; the `record_script`
-//! command (`crate::scripts`) checks the names people give. A recording
-//! still running when the daemon stops is saved too (`save_on_exit`).
+//! first reading and creates the recording's saved script; while it runs
+//! the daemon reads the phone every [`POLL`] (`poll`), and each settled
+//! screen change becomes one step (`infer`). The file on disk is rewritten
+//! (atomically) whenever the script it would hold changes, so a daemon that
+//! ends in any way leaves every settled step. `save` (`record-script stop`)
+//! writes the final text and may rename it; the `record_script` command
+//! (`crate::scripts`) checks the names people give.
 
 pub mod infer;
 #[cfg(test)]
@@ -26,8 +28,12 @@ use infer::Step;
 pub const POLL: Duration = Duration::from_millis(500);
 
 struct Live {
-    /// The name asked for at `start`.
-    name: Option<String>,
+    /// The recording's saved-script name and file (`<dir>/<name>.js`).
+    name: String,
+    dir: PathBuf,
+    path: PathBuf,
+    /// The text last written to `path`.
+    written: String,
     started: Instant,
     /// The last settled screen.
     settled: Screen,
@@ -48,9 +54,12 @@ struct Live {
 }
 
 impl Live {
-    fn new(name: Option<String>, first: Screen) -> Live {
+    fn new(name: String, dir: &Path, first: Screen) -> Live {
         let mut live = Live {
+            path: script_path(dir, &name),
+            dir: dir.to_path_buf(),
             name,
+            written: String::new(),
             started: Instant::now(),
             settled: first.clone(),
             entered: first.clone(),
@@ -120,6 +129,27 @@ impl Live {
         self.settled = now;
         self.candidate = None;
     }
+
+    /// The script as it stands: every step with the watch list so far
+    /// (§1.7), launches by bundle id where `apps` names one; and its counts.
+    fn render(&self, apps: &[AppEntry]) -> (String, Counts) {
+        let watch = &self.watch;
+        let steps: Vec<Step> = self.steps.iter().cloned().map(|s| infer::hide(resolve(s, apps), watch)).collect();
+        let trail: Vec<&str> =
+            self.trail.iter().map(|n| if infer::shows(n, watch) { "?" } else { n.as_str() }).collect();
+        let trail = trail.join(" › ");
+        let description = t(&format!("기록한 흐름: {trail}"), &format!("Recorded flow: {trail}"));
+        let known = steps.iter().filter(|s| s.known()).count();
+        let skipped = steps.iter().filter(|s| s.skipped()).count();
+        let counts = Counts { known, unknown: steps.len() - known - skipped, skipped };
+        (infer::script(&description, &steps), counts)
+    }
+}
+
+struct Counts {
+    known: usize,
+    unknown: usize,
+    skipped: usize,
 }
 
 /// A saved recording: where, under which name, and its step counts.
@@ -135,6 +165,9 @@ pub struct Saved {
 #[derive(Default)]
 pub struct Slot {
     live: Option<Live>,
+    /// A write that failed and ended the recording, told by the next
+    /// `record_script` call.
+    failed: Option<Fail>,
 }
 
 impl Slot {
@@ -145,13 +178,15 @@ impl Slot {
 
     /// While a recording runs, up to `max` after its start: the daemon
     /// stays and keeps reading. A recording left running longer is no longer
-    /// read and lets the daemon exit, which saves it (`save_on_exit`).
+    /// read; its file holds every step it settled.
     pub fn holds_daemon(&self, max: Duration) -> bool {
         self.live.as_ref().is_some_and(|l| l.started.elapsed() < max)
     }
 
     /// One look at the phone while recording (the daemon calls this every
-    /// [`POLL`]). A reading that fails is skipped.
+    /// [`POLL`]). A reading that fails is skipped. When the script changed
+    /// (a settled step, or a field value that hides one) the file is
+    /// rewritten before this returns.
     pub async fn poll(&mut self, phone: &mut Session, max: Duration) {
         if !self.holds_daemon(max) {
             return;
@@ -160,21 +195,33 @@ impl Slot {
             && let Some(live) = self.live.as_mut()
         {
             live.see(r.screen);
+            self.write(&[]);
         }
     }
 
-    /// Start recording from what the phone shows now; the first screen's name.
-    pub async fn start(&mut self, phone: &mut Session, name: Option<String>) -> Res<String> {
+    /// Start recording from what the phone shows now, into `<dir>/<name>.js`
+    /// (else a generated name), created now as a new private file; the
+    /// first screen's name. A taken name or a folder it cannot write is
+    /// refused and nothing is recorded.
+    pub async fn start(&mut self, phone: &mut Session, name: Option<String>, dir: &Path) -> Res<String> {
         self.check_free()?;
         let first = phone.reading(Fresh::Force, false, Default::default()).await?;
-        let live = Live::new(name, first.screen);
+        let name = name.unwrap_or_else(|| free_name(dir));
+        let mut live = Live::new(name, dir, first.screen);
+        let (text, _) = live.render(&[]);
+        save_new(dir, &live.name, &text)?;
+        live.written = text;
         let shown = live.trail[0].clone();
         self.live = Some(live);
         Ok(shown)
     }
 
-    /// Refuse a second `start` before anything else is checked.
-    pub fn check_free(&self) -> Res<()> {
+    /// Refuse a second `start` before anything else is checked; tell a
+    /// failed write once.
+    pub fn check_free(&mut self) -> Res<()> {
+        if let Some(f) = self.failed.take() {
+            return Err(f);
+        }
         match self.live {
             Some(_) => Err(Fail::not_sent(codes::RECORDING_RUNNING, "a script recording is already running").hint(t(
                 "먼저 `ifa record-script stop`으로 멈추세요.",
@@ -184,62 +231,115 @@ impl Slot {
         }
     }
 
-    /// The name asked for at `start`; `no_recording` when none runs.
-    pub fn asked_name(&self) -> Res<Option<String>> {
-        match &self.live {
-            Some(l) => Ok(l.name.clone()),
-            None => Err(Fail::not_sent(codes::NO_RECORDING, "no script recording to stop")
-                .hint(t("먼저 `ifa record-script start`로 시작하세요.", "Start one with `ifa record-script start`."))),
+    /// The running recording; a failed write (told once), else `no_recording`.
+    fn running(&mut self) -> Res<&mut Live> {
+        if let Some(f) = self.failed.take() {
+            return Err(f);
         }
+        self.live.as_mut().ok_or_else(|| {
+            Fail::not_sent(codes::NO_RECORDING, "no script recording to stop")
+                .hint(t("먼저 `ifa record-script start`로 시작하세요.", "Start one with `ifa record-script start`."))
+        })
     }
 
-    /// Save the recording as `<dir>/<name>.js` (`name`: else the one asked
-    /// at `start`, else a generated one) and end it. With `look`, one last
-    /// reading first (where the person ended) and launches by bundle id.
-    /// A taken name is refused before anything is written, and the
-    /// recording keeps running.
-    pub async fn save(&mut self, phone: &mut Session, name: Option<String>, dir: &Path, look: bool) -> Res<Saved> {
-        let name = match name.or(self.asked_name()?) {
-            Some(n) if exists(dir, &n) => return Err(taken(dir, &n)),
-            Some(n) => n,
-            None => free_name(dir),
-        };
-        let (last, apps) = if look {
-            let last = phone.reading(Fresh::Force, false, Default::default()).await.ok();
-            (last, phone.list_apps(false).await.unwrap_or_default())
-        } else {
-            (None, Vec::new())
-        };
-        let live = self.live.as_mut().expect("a live recording");
+    /// End the recording: one last reading (where the person ended),
+    /// launches by bundle id, the final text written. With `name` (other
+    /// than its own) the file is then renamed; a taken name is refused and
+    /// the file and the recording stay as they are.
+    pub async fn save(&mut self, phone: &mut Session, name: Option<String>) -> Res<Saved> {
+        let live = self.running()?;
+        let rename = name.filter(|n| *n != live.name);
+        if let Some(n) = &rename
+            && exists(&live.dir, n)
+        {
+            return Err(taken(&live.dir, n));
+        }
+        let last = phone.reading(Fresh::Force, false, Default::default()).await.ok();
+        let apps = phone.list_apps(false).await.unwrap_or_default();
+        let live = self.running()?;
         if let Some(r) = last {
             live.note(&r.screen, false);
             if infer::changed(&live.settled, &r.screen) {
                 live.settle(r.screen);
             }
         }
-        let watch = &live.watch;
-        let steps: Vec<Step> = live.steps.iter().cloned().map(|s| infer::hide(resolve(s, &apps), watch)).collect();
-        let trail: Vec<&str> =
-            live.trail.iter().map(|n| if infer::shows(n, watch) { "?" } else { n.as_str() }).collect();
-        let trail = trail.join(" › ");
-        let description = t(&format!("기록한 흐름: {trail}"), &format!("Recorded flow: {trail}"));
-        let path = save_new(dir, &name, &infer::script(&description, &steps))?;
-        self.live = None;
-        let known = steps.iter().filter(|s| s.known()).count();
-        let skipped = steps.iter().filter(|s| s.skipped()).count();
-        Ok(Saved { path, name, known, unknown: steps.len() - known - skipped, skipped })
+        let Some(counts) = self.write(&apps) else {
+            return Err(self.failed.take().expect("the failed write"));
+        };
+        let live = self.live.as_mut().expect("a live recording");
+        if let Some(n) = rename {
+            let to = script_path(&live.dir, &n);
+            match crate::video::mp4::publish(&live.path, &to) {
+                Ok(()) => {
+                    live.path = to;
+                    live.name = n;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(taken(&live.dir, &n)),
+                Err(e) => return Err(write_failed(&to, &e)),
+            }
+        }
+        let live = self.live.take().expect("a live recording");
+        Ok(Saved {
+            path: live.path,
+            name: live.name,
+            known: counts.known,
+            unknown: counts.unknown,
+            skipped: counts.skipped,
+        })
     }
 
-    /// The daemon is stopping: save a running recording without asking the
-    /// phone (under its name, or a generated one when that is taken).
-    pub async fn save_on_exit(&mut self, phone: &mut Session, dir: &Path) {
-        let Some(live) = &self.live else { return };
-        let name = live.name.clone().filter(|n| !exists(dir, n)).unwrap_or_else(|| free_name(dir));
-        match self.save(phone, Some(name), dir, false).await {
-            Ok(s) => crate::log::line(&format!("the script recording was saved on exit: {}", s.path.display())),
-            Err(f) => crate::log::line(&format!("the script recording could not be saved on exit: {}", f.message)),
+    /// Rewrite the file when its script changed. A write that fails (or
+    /// finds the file changed by something else) ends the recording,
+    /// leaves the file as it was, and is told by the next call.
+    fn write(&mut self, apps: &[AppEntry]) -> Option<Counts> {
+        let live = self.live.as_mut().expect("a live recording");
+        let (text, counts) = live.render(apps);
+        if text == live.written {
+            return Some(counts);
+        }
+        match replace(&live.path, &live.written, &text) {
+            Ok(()) => {
+                live.written = text;
+                Some(counts)
+            }
+            Err(e) => {
+                let f = write_failed(&live.path, &e).hint(t(
+                    "기록은 끝났습니다. 마지막으로 저장된 단계까지는 이 파일에 남아 있습니다.",
+                    "The recording ended. The file keeps every step saved before this.",
+                ));
+                crate::log::line(&format!("the script recording ended: {}", f.message));
+                self.live = None;
+                self.failed = Some(f);
+                None
+            }
         }
     }
+
+    /// The daemon is stopping: the recording ends where its file is.
+    pub fn end(&mut self) {
+        if let Some(live) = self.live.take() {
+            crate::log::line(&format!("the script recording ended with the daemon: {}", live.path.display()));
+        }
+    }
+}
+
+/// Replace `path` (still holding `before`, else refused) with `text`
+/// through a private temp file in the same folder (never a `.js` name).
+fn replace(path: &Path, before: &str, text: &str) -> std::io::Result<()> {
+    match std::fs::read_to_string(path) {
+        Ok(now) if now == before => {}
+        Ok(_) => return Err(std::io::Error::other("the file was changed by something else")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(std::io::Error::other("the file was removed or moved by something else"));
+        }
+        Err(e) => return Err(e),
+    }
+    crate::paths::write_atomic_private(path, text.as_bytes())
+}
+
+fn write_failed(path: &Path, e: &std::io::Error) -> Fail {
+    Fail::not_sent(codes::WRITE_FAILED, format!("{}: {e}", path.display()))
+        .with("path", path.to_string_lossy().to_string())
 }
 
 /// A launch by the app's name becomes a launch by its bundle id when
@@ -292,7 +392,7 @@ fn free_name(dir: &Path) -> String {
 /// Write `<dir>/<name>.js` as a new private file; never over an existing one.
 fn save_new(dir: &Path, name: &str, text: &str) -> Res<PathBuf> {
     let path = script_path(dir, name);
-    let fail = |e: std::io::Error| Fail::not_sent(codes::WRITE_FAILED, format!("{}: {e}", path.display()));
+    let fail = |e: std::io::Error| write_failed(&path, &e);
     std::fs::create_dir_all(dir).map_err(fail)?;
     let mut file = match crate::paths::create_private_new(&path) {
         Ok(f) => f,
