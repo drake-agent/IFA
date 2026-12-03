@@ -14,47 +14,59 @@ fn modifier(m: &str) -> Result<u8, String> {
     }
 }
 
+/// Alternative spellings, mapped to the canonical key name.
+fn canonical(k: &str) -> &str {
+    match k {
+        "enter" => "return",
+        "escape" => "esc",
+        "forward_delete" => "delete",
+        other => other,
+    }
+}
+
+/// Consecutive HID keyboard usages (page 0x07) named in order from `first`;
+/// an empty name is a usage with no key name of its own.
+struct UsageRun {
+    first: u32,
+    names: &'static [&'static str],
+}
+
+impl UsageRun {
+    fn usage_of(&self, name: &str) -> Option<u32> {
+        let index = self.names.iter().position(|n| !n.is_empty() && *n == name)?;
+        Some(self.first + index as u32)
+    }
+}
+
+/// The named (non-alphanumeric) keys, by category.
+const USAGE_RUNS: &[UsageRun] = &[
+    // Whitespace and editing: 0x28 ..= 0x2C.
+    UsageRun { first: 0x28, names: &["return", "esc", "backspace", "tab", "space"] },
+    // US punctuation: 0x2D ..= 0x38; 0x32 is the non-US `#`, left unnamed.
+    UsageRun { first: 0x2D, names: &["-", "=", "[", "]", "\\", "", ";", "'", "`", ",", ".", "/"] },
+    // Navigation cluster: 0x4A ..= 0x52.
+    UsageRun { first: 0x4A, names: &["home", "pageup", "delete", "end", "pagedown", "right", "left", "down", "up"] },
+];
+
+/// A single letter or digit: letters run from 0x04, digits from 0x1E with `0` last.
+fn alphanumeric(c: char) -> Option<u32> {
+    if c.is_ascii_lowercase() {
+        Some(0x04 + (c as u32 - 'a' as u32))
+    } else {
+        "1234567890".find(c).map(|i| 0x1E + i as u32)
+    }
+}
+
 fn named(k: &str) -> Option<u32> {
-    Some(match k {
-        "return" | "enter" => 0x28,
-        "esc" | "escape" => 0x29,
-        "backspace" => 0x2A,
-        "tab" => 0x2B,
-        "space" => 0x2C,
-        "delete" | "forward_delete" => 0x4C,
-        "right" => 0x4F,
-        "left" => 0x50,
-        "down" => 0x51,
-        "up" => 0x52,
-        "home" => 0x4A,
-        "end" => 0x4D,
-        "pageup" => 0x4B,
-        "pagedown" => 0x4E,
-        "-" => 0x2D,
-        "=" => 0x2E,
-        "[" => 0x2F,
-        "]" => 0x30,
-        "\\" => 0x31,
-        ";" => 0x33,
-        "'" => 0x34,
-        "`" => 0x35,
-        "," => 0x36,
-        "." => 0x37,
-        "/" => 0x38,
-        _ => {
-            let mut cs = k.chars();
-            let (c, rest) = (cs.next()?, cs.next());
-            if rest.is_some() {
-                return None;
-            }
-            match c {
-                'a'..='z' => 0x04 + (c as u32 - 'a' as u32),
-                '1'..='9' => 0x1E + (c as u32 - '1' as u32),
-                '0' => 0x27,
-                _ => return None,
-            }
-        }
-    })
+    let k = canonical(k);
+    if let Some(usage) = USAGE_RUNS.iter().find_map(|run| run.usage_of(k)) {
+        return Some(usage);
+    }
+    let mut chars = k.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => alphanumeric(c),
+        _ => None,
+    }
 }
 
 fn key_usage(k: &str) -> Result<u8, String> {

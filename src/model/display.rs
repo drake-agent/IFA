@@ -32,6 +32,10 @@ impl Rotation {
     pub fn quarter(self) -> bool {
         matches!(self, Rotation::R90 | Rotation::R270)
     }
+    /// A size as this turn shows it: width and height swap on a quarter turn.
+    pub fn turn_size(self, (w, h): (f64, f64)) -> (f64, f64) {
+        if self.quarter() { (h, w) } else { (w, h) }
+    }
     /// Screen-space shares (u, v) → panel shares.
     pub fn screen_to_panel(self, (u, v): (f64, f64)) -> (f64, f64) {
         match self {
@@ -65,7 +69,7 @@ pub struct ActiveDisplay {
 impl ActiveDisplay {
     /// Screen size: the panel turned.
     pub fn screen_size(&self) -> (f64, f64) {
-        if self.rotation.quarter() { (self.panel.1, self.panel.0) } else { self.panel }
+        self.rotation.turn_size(self.panel)
     }
 }
 

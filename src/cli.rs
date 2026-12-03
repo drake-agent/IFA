@@ -89,7 +89,7 @@ async fn run(cli: Cli) -> i32 {
         Command::Diagnose { output, wifi, duration, command_timeout, ifa_command } => {
             local(wire::diagnose(diagnose_request(flag, output, *wifi, *duration, *command_timeout, ifa_command)).await)
         }
-        Command::Setup { fix_wifi } => return setup::run(flag, *fix_wifi).await,
+        Command::Setup { repair } => return setup::run(flag, repair.fix_wifi).await,
         Command::Mcp { tools } => return mcp(flag, tools.as_deref()).await,
         Command::Stop => match select_phone(flag).await {
             Ok(udid) => {

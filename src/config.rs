@@ -22,6 +22,8 @@ pub struct DndConfig {
     pub control: Option<String>,
 }
 
+/// `[daemon]`. The field names and types are the keys people write in
+/// `config.toml`, so they are a public contract and stay as declared.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct DaemonConfig {
@@ -35,19 +37,28 @@ pub struct DaemonConfig {
 impl Default for DaemonConfig {
     fn default() -> Self {
         DaemonConfig {
-            input_idle_secs: 120,
-            idle_exit_secs: 1800,
+            input_idle_secs: Self::DEFAULT_INPUT_IDLE_SECS,
+            idle_exit_secs: Self::DEFAULT_IDLE_EXIT_SECS,
             screen_video: false,
             restart_accessibility: true,
-            record_max_secs: 1800,
+            record_max_secs: Self::DEFAULT_RECORD_MAX_SECS,
         }
     }
 }
 
 impl DaemonConfig {
-    /// The idle limit the daemon applies: never under 30 s.
+    /// `input_idle_secs` when `config.toml` does not set it.
+    pub const DEFAULT_INPUT_IDLE_SECS: u64 = 120;
+    /// `idle_exit_secs` when `config.toml` does not set it.
+    pub const DEFAULT_IDLE_EXIT_SECS: u64 = 1800;
+    /// `record_max_secs` when `config.toml` does not set it.
+    pub const DEFAULT_RECORD_MAX_SECS: u64 = 1800;
+    /// The shortest idle limit the daemon applies, whatever `idle_exit_secs` says.
+    pub const MIN_IDLE_EXIT_SECS: u64 = 30;
+
+    /// The idle limit the daemon applies: never under `MIN_IDLE_EXIT_SECS`.
     pub fn idle_exit(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.idle_exit_secs.max(30))
+        std::time::Duration::from_secs(self.idle_exit_secs.max(Self::MIN_IDLE_EXIT_SECS))
     }
 }
 
@@ -91,11 +102,13 @@ impl Config {
 
     /// Load from a file. Missing → defaults. Error text: `<path>: <reason>`.
     pub fn load_from(path: &Path) -> Result<Config, String> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Config::parse(&text).map_err(|e| format!("{}: {e}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
-            Err(e) => Err(format!("{}: {e}", path.display())),
-        }
+        let at_path = |reason: &dyn std::fmt::Display| format!("{}: {reason}", path.display());
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+            Err(e) => return Err(at_path(&e)),
+        };
+        Config::parse(&text).map_err(|reason| at_path(&reason))
     }
 
     pub fn path() -> PathBuf {

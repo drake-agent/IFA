@@ -1,6 +1,6 @@
 //! The command line: every command, flag and positional argument.
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 use crate::addr::parse_ip;
 
@@ -76,9 +76,8 @@ pub enum Command {
 
     /// Walk through first-time setup until the phone is ready
     Setup {
-        /// Turn on the phone's Wi-Fi connection flags over USB
-        #[arg(long)]
-        fix_wifi: bool,
+        #[command(flatten)]
+        repair: UsbRepair,
     },
 
     /// Check everything ifa needs on the phone
@@ -86,9 +85,8 @@ pub enum Command {
         /// Skip the check that scrolls Settings down and back
         #[arg(long)]
         no_touch_test: bool,
-        /// Turn on the phone's Wi-Fi connection flags over USB
-        #[arg(long)]
-        fix_wifi: bool,
+        #[command(flatten)]
+        repair: UsbRepair,
     },
 
     /// Read the screen's accessibility tree
@@ -96,9 +94,8 @@ pub enum Command {
         /// Only the front app
         #[arg(long)]
         app: bool,
-        /// Include elements that are off screen
-        #[arg(long)]
-        all: bool,
+        #[command(flatten)]
+        scope: ElementScope,
         /// Wait for identifiers (a little slower)
         #[arg(long)]
         full: bool,
@@ -114,9 +111,8 @@ pub enum Command {
     Find {
         /// What to look for
         selector: String,
-        /// Include elements that are off screen
-        #[arg(long)]
-        all: bool,
+        #[command(flatten)]
+        scope: ElementScope,
     },
 
     /// Tap an element or a point
@@ -138,9 +134,8 @@ pub enum Command {
     Swipe {
         /// up, down, left, right, or x1,y1,x2,y2
         direction: String,
-        /// Length of the swipe in ms
-        #[arg(long)]
-        duration: Option<u64>,
+        #[command(flatten)]
+        timing: GestureTiming,
         /// Ease to a stop instead of flicking
         #[arg(long)]
         drag: bool,
@@ -159,9 +154,8 @@ pub enum Command {
         /// Centre: a selector or x,y (default: middle of the screen)
         #[arg(long)]
         at: Option<String>,
-        /// Length of the gesture in ms
-        #[arg(long)]
-        duration: Option<u64>,
+        #[command(flatten)]
+        timing: GestureTiming,
     },
 
     /// Scroll once, or until an element shows
@@ -221,18 +215,16 @@ pub enum Command {
 
     /// Save a PNG of the screen
     Screenshot {
-        /// File to write (default: a new file in this folder)
-        #[arg(short, long)]
-        output: Option<String>,
+        #[command(flatten)]
+        file: OutputFile,
     },
 
     /// Record the screen to MP4
     Record {
         /// start, stop or status
         action: String,
-        /// File to write
-        #[arg(short, long)]
-        output: Option<String>,
+        #[command(flatten)]
+        file: OutputFile,
         /// Which display to record
         #[arg(long)]
         display: Option<i64>,
@@ -248,18 +240,16 @@ pub enum Command {
     Script {
         /// A .js file, or - for stdin
         file: String,
-        /// An argument for the script (repeatable)
-        #[arg(long = "arg", value_name = "K=V")]
-        arg: Vec<String>,
+        #[command(flatten)]
+        script_args: ScriptArgs,
     },
 
     /// Run a saved script by name
     Run {
         /// The saved script's name
         name: String,
-        /// An argument for the script (repeatable)
-        #[arg(long = "arg", value_name = "K=V")]
-        arg: Vec<String>,
+        #[command(flatten)]
+        script_args: ScriptArgs,
     },
 
     /// List saved scripts
@@ -282,39 +272,10 @@ pub enum Command {
     Syslog {
         /// start, read, stop or status
         action: String,
-        /// Keep entries of this process (repeatable)
-        #[arg(long)]
-        process: Vec<String>,
-        /// Keep entries of this app (repeatable)
-        #[arg(long)]
-        app: Vec<String>,
-        /// Ask the phone for this pid only
-        #[arg(long)]
-        pid: Option<u32>,
-        /// Lowest level kept: debug, info, notice, error, fault
-        #[arg(long)]
-        level: Option<String>,
-        /// Also write entries to this JSON Lines file
-        #[arg(short, long)]
-        output: Option<String>,
-        /// Rotate the file at this many MB
-        #[arg(long)]
-        max_mb: Option<u64>,
-        /// Most entries kept in memory
-        #[arg(long)]
-        buffer_entries: Option<u64>,
-        /// Most MB kept in memory
-        #[arg(long)]
-        buffer_mb: Option<u64>,
-        /// Only entries after this cursor
-        #[arg(long)]
-        after: Option<u64>,
-        /// Only entries whose message matches this regex
-        #[arg(long)]
-        grep: Option<String>,
-        /// Most entries returned
-        #[arg(long)]
-        max: Option<u64>,
+        #[command(flatten)]
+        capture: LogCapture,
+        #[command(flatten)]
+        query: LogQuery,
     },
 
     /// Stop the phone's background daemon
@@ -330,6 +291,92 @@ pub enum Command {
         /// Daemon command name
         command: String,
     },
+}
+
+// Plain comments on the flattened groups below: a doc comment on an `Args`
+// struct can become the `about` of the command that flattens it.
+
+// Repairs `setup` and `doctor` can make to the phone over USB.
+#[derive(Debug, Args)]
+pub struct UsbRepair {
+    /// Turn on the phone's Wi-Fi connection flags over USB
+    #[arg(long)]
+    pub fix_wifi: bool,
+}
+
+// Which elements of the screen `read` and `find` consider.
+#[derive(Debug, Args)]
+pub struct ElementScope {
+    /// Include elements that are off screen
+    #[arg(long)]
+    pub all: bool,
+}
+
+// Named arguments handed to a script by `script` and `run`.
+#[derive(Debug, Args)]
+pub struct ScriptArgs {
+    /// An argument for the script (repeatable)
+    #[arg(long = "arg", value_name = "K=V")]
+    pub arg: Vec<String>,
+}
+
+// How long a `swipe` or `pinch` gesture lasts.
+#[derive(Debug, Args)]
+pub struct GestureTiming {
+    /// Length of the gesture in ms
+    #[arg(long)]
+    pub duration: Option<u64>,
+}
+
+// The file `screenshot` and `record` write.
+#[derive(Debug, Args)]
+pub struct OutputFile {
+    /// File to write (default: a new file in this folder)
+    #[arg(short, long)]
+    pub output: Option<String>,
+}
+
+// What a `syslog` capture keeps, and where it keeps it.
+#[derive(Debug, Args)]
+pub struct LogCapture {
+    /// Keep entries of this process (repeatable)
+    #[arg(long)]
+    pub process: Vec<String>,
+    /// Keep entries of this app (repeatable)
+    #[arg(long)]
+    pub app: Vec<String>,
+    /// Ask the phone for this pid only
+    #[arg(long)]
+    pub pid: Option<u32>,
+    /// Lowest level kept: debug, info, notice, error, fault
+    #[arg(long)]
+    pub level: Option<String>,
+    /// Also write entries to this JSON Lines file
+    #[arg(short, long)]
+    pub output: Option<String>,
+    /// Rotate the file at this many MB
+    #[arg(long)]
+    pub max_mb: Option<u64>,
+    /// Most entries kept in memory
+    #[arg(long)]
+    pub buffer_entries: Option<u64>,
+    /// Most MB kept in memory
+    #[arg(long)]
+    pub buffer_mb: Option<u64>,
+}
+
+// Which captured `syslog` entries are returned.
+#[derive(Debug, Args)]
+pub struct LogQuery {
+    /// Only entries after this cursor
+    #[arg(long)]
+    pub after: Option<u64>,
+    /// Only entries whose message matches this regex
+    #[arg(long)]
+    pub grep: Option<String>,
+    /// Most entries returned
+    #[arg(long)]
+    pub max: Option<u64>,
 }
 
 impl Command {
