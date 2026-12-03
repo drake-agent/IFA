@@ -374,6 +374,15 @@ mod tests {
         let before = rows(&[("B", 160.0), ("C", 240.0), ("P", 730.0)]);
         let after = rows(&[("C", 160.0), ("P", 240.0), ("P", 730.0)]);
         assert_eq!(end_check(&before, &after, true), EndCheck::New(vec![1]));
+        // Same label scrolls in one step short of the pinned button: one P is new
+        // (the moved P pairs first, so the one left at 730 is the new row).
+        let before = rows(&[("B", 570.0), ("C", 650.0), ("P", 730.0)]);
+        let after = rows(&[("C", 570.0), ("P", 650.0), ("P", 730.0)]);
+        assert_eq!(end_check(&before, &after, true), EndCheck::New(vec![2]));
+        // Equal labels that both genuinely move are not pinned.
+        let before = rows(&[("B", 570.0), ("P", 650.0), ("P", 730.0)]);
+        let after = rows(&[("B", 490.0), ("P", 570.0), ("P", 650.0), ("Q", 730.0)]);
+        assert_eq!(end_check(&before, &after, true), EndCheck::New(vec![3]));
     }
 
     // Real case: a list whose last rows share a label with the row above them, ending

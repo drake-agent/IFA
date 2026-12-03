@@ -208,6 +208,21 @@ async fn rebounding_list_still_collects_x_and_reports_end_of_list() {
     assert_eq!(ended, "end_of_list");
 }
 
+// Real case: a list that rebounded and then took a step that shares no row with the
+// held baseline; X lines up only with the discarded rebound frame.
+#[tokio::test(start_paused = true)]
+async fn rebound_then_disjoint_step_still_collects_x() {
+    let next = vec![
+        fake_page(&[("A", 130.0), ("B", 230.0), ("C", 330.0), ("X", 400.0)]),
+        fake_page(&[("X", 45.0), ("Y", 145.0)]),
+        fake_page(&[("Y", 80.0), ("Z", 180.0)]),
+    ];
+    let first = fake_page(&[("A", 100.0), ("B", 200.0), ("C", 300.0)]);
+    let (labels, ended, _) = read_fake(first, next, 40).await;
+    assert_eq!(labels, ["A", "B", "C", "X", "Y", "Z"]);
+    assert_eq!(ended, "end_of_list");
+}
+
 fn fake_page(rows: &[(&str, f64)]) -> Screen {
     use crate::device::fake;
     let elements = rows.iter().map(|&(name, y)| fake::el(name, "button", Some(name), (10.0, y, 40.0, 30.0))).collect();
