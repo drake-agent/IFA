@@ -404,6 +404,12 @@ async fn end_check_uses_earlier_readings() {
     assert_eq!((labels_of(&out).join(" ").as_str(), &out["ended"]), ("B C P P", &json!("limit")));
     let contrary = pages(&[("B", 595.0), ("C", 675.0), ("P", 755.0)]);
     assert_uncertain(run_pages(&contrary, 4, 6).await, "B C P", 5);
+    // Near-identical readings are distinct evidence: 2pt of drift must not erase one.
+    let first: Page = &[("B", 610.0), ("C", 690.0), ("P", 768.0)];
+    let near: Page = &[("B", 576.0), ("C", 656.0), ("P", 732.0)];
+    let nearer: Page = &[("B", 574.0), ("C", 654.0), ("P", 730.0)];
+    let result = run_pages(&[first, near, last, nearer, after], 4, 6).await;
+    assert_uncertain(result, "B C P", 4);
 }
 
 // Real case: Settings on an iPhone with iOS 27. Two barren readings, the end check's
