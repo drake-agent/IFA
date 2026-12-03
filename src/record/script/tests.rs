@@ -245,7 +245,7 @@ async fn typing_is_one_comment_and_a_switch_is_a_tap() {
     let fake = phone(with("", "0"), &[with("dr", "0"), with("drake \"q\"", "0"), with("drake \"q\"", "1")]);
     let r = record(&fake, dir.path(), "typing").await;
     let text = saved(&r);
-    assert!(!text.contains("drake") && !text.contains("type("), "{text}");
+    none_of(&["dr", "drake \"q\"", "drake \\\"q\\\"", "type("], &text);
     counts_match(&r, &text);
     let lines: Vec<&str> = text.lines().skip(3).collect();
     assert_eq!(
@@ -483,6 +483,13 @@ async fn a_failed_save_on_ifa_stop_keeps_the_recording() {
     assert!(dir.path().join("kept.js").exists());
 }
 
+/// No watched value is a substring of the saved file.
+fn none_of(values: &[&str], text: &str) {
+    for v in values {
+        assert!(!text.contains(v), "{v:?} is in the file: {text}");
+    }
+}
+
 /// `skipped_steps` is the number of typed-text and hidden comments,
 /// `known_steps` the `launch` and `tap` calls.
 fn counts_match(r: &Fields, text: &str) {
@@ -510,7 +517,7 @@ async fn an_unnamed_field_is_one_comment_without_its_text() {
     let text = saved(&r);
     assert_eq!(text.matches("// typed text not recorded: field\n").count(), 1, "{text}");
     assert!(!text.contains("type("), "{text}");
-    assert!(!text.contains("Zq8"), "{text}");
+    none_of(&["Zq8", "Zq81-mp"], &text);
     counts_match(&r, &text);
     assert_eq!((&r["known_steps"], &r["skipped_steps"]), (&json!(1), &json!(1)));
 }
@@ -522,7 +529,7 @@ async fn a_password_field_no_guess_finds_keeps_its_text_out() {
     let fake = phone(at(""), &[at("geh"), at("geheim-Wx42")]);
     let r = record(&fake, dir.path(), "kennwort").await;
     let text = saved(&r);
-    assert!(!text.contains("geheim-Wx42") && !text.contains("geh\""), "{text}");
+    none_of(&["geh", "geheim-Wx42"], &text);
     assert!(text.contains("// typed text not recorded: Kennwort\n"), "{text}");
     counts_match(&r, &text);
 }
@@ -587,7 +594,7 @@ async fn a_short_value_hides_every_step_it_is_in() {
     let text = saved(&r);
     assert!(text.contains("// typed text not recorded: 검색\n"), "{text}");
     assert!(text.contains("// step hidden: it showed typed text\n"), "{text}");
-    assert!(!text.contains("일반"), "{text}");
+    none_of(&["일"], &text);
     counts_match(&r, &text);
     assert_eq!((&r["known_steps"], &r["unknown_steps"], &r["skipped_steps"]), (&json!(1), &json!(0), &json!(2)));
 }

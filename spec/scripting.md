@@ -199,7 +199,9 @@ A person shows a flow once on the phone; ifa saves it as a saved script (§1.6) 
   daemon does not exit and keeps the recording live for `ifa record-script stop`. `ifa stop` and the client of a newer
   build then get `not_sent` `recording_running` (`a script recording could not be saved, so the daemon keeps
   running`, no recording contents); on a signal the daemon logs the same and stays up, and each later signal tries the
-  save again. Only SIGKILL, which no process can catch, can drop an unsaved recording.
+  save again. A stop the daemon does not answer within its budget (a command in flight holds it) is not
+  forced: the client answers `not_sent` `daemon_timeout` and leaves it running. Only SIGKILL, which no process can
+  catch, can drop an unsaved recording.
 - A screen's **title** is the topmost labelled `header` element (role or trait) of the front app (the first listed
   app). Two readings differ when the front app, the title, or the value of a switch, text field, search field or
   secure text field present on both differs; scrolling, focus, the keyboard and other text do not count. A different

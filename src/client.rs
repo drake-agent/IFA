@@ -277,7 +277,25 @@ pub async fn stop_with(ep: &Endpoint, wait: Duration) -> Res<bool> {
     let Ok(mut conn) = connect(ep).await else { return Ok(false) };
     let line = request_line(&crate::build::stamp(), "shutdown", &Value::Null);
     let sent = conn.write_all(line.as_bytes()).await.is_ok();
-    let reply = if sent { tokio::time::timeout(wait, read_reply(conn)).await.ok().flatten() } else { None };
+    let reply = if sent {
+        match tokio::time::timeout(wait, read_reply(conn)).await {
+            Ok(r) => r,
+            // Still busy (a command in flight holds it): it may hold a script
+            // recording only it can save, so it is left running, never killed.
+            Err(_) => {
+                return Err(Fail::not_sent(
+                    crate::codes::DAEMON_TIMEOUT,
+                    format!("the daemon did not answer the stop within {} s and was left running", wait.as_secs()),
+                )
+                .hint(t(
+                    "실행 중인 명령이 끝난 뒤 다시 멈추세요.",
+                    "Stop it again once the command in flight has finished.",
+                )));
+            }
+        }
+    } else {
+        None
+    };
     let Some(reply) = reply else {
         kill_stuck(ep);
         return Ok(true);
