@@ -81,10 +81,6 @@ enum Panel {
     System,
 }
 
-fn system_front(screen: &Screen) -> bool {
-    screen.apps.first().is_some_and(|a| a.name.is_none())
-}
-
 fn focus_control<'a>(screen: &'a Screen, names: &Names) -> Option<&'a Element> {
     buttons(screen).find(|e| matches(e.label.as_deref(), &names.controls))
 }
@@ -120,7 +116,7 @@ fn active_in_control(el: &Element) -> Option<String> {
 }
 
 fn panel(screen: &Screen, names: &Names, base_system: bool) -> Panel {
-    if !system_front(screen) {
+    if !screen.system_front() {
         return Panel::None;
     }
     if dnd_row(screen, names).is_some() {
@@ -252,7 +248,7 @@ pub async fn run(ctx: &mut Ctx, args: Value) -> Res<Fields> {
     if panel(&base, &names, false) != Panel::None {
         base = close(ctx, &names, false, base).await?;
     }
-    let base_system = system_front(&base);
+    let base_system = base.system_front();
     let outcome = steps(ctx, action, &names, &base).await;
     let closing = read(ctx).await.map(|r| r.screen);
     let closed = match closing {

@@ -244,8 +244,8 @@ async fn collect(s: Shared, opts: &Options, exe: &Path) {
         eprintln!(
             "{}",
             t(
-                "USB 기준 상태를 기록합니다. 아직 케이블을 연결해 두세요.",
-                "Recording the USB baseline. Keep the cable connected for now."
+                "USB 연결 상태를 기준값으로 기록하고 있어요. 아직은 케이블을 뽑지 마세요.",
+                "Capturing the USB baseline. Leave the cable plugged in for now."
             )
         );
     }
@@ -264,9 +264,9 @@ async fn collect(s: Shared, opts: &Options, exe: &Path) {
         eprintln!(
             "{}",
             t(
-                &format!("지금 USB 케이블을 빼세요. {window}초 동안 검색과 Bonjour 변화를 기록합니다."),
+                &format!("이제 USB 케이블을 뽑으세요. {window}초 동안 검색 및 Bonjour 변화를 기록합니다."),
                 &format!(
-                    "Unplug the USB cable now. {window} seconds of discovery and Bonjour changes will be recorded."
+                    "Disconnect the USB cable now. Changes in discovery and Bonjour will be recorded for {window} seconds."
                 ),
             )
         );

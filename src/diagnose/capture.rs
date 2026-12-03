@@ -194,7 +194,7 @@ pub async fn system_logs() -> Value {
 // ---------------------------------------------------------------- Bonjour
 
 pub const SERVICE: &str = "_apple-mobdev2._tcp";
-pub const NOTE: &str = "Advertisements may belong to other devices. Absence alone does not identify whether the phone, network, or host blocked discovery.";
+pub const NOTE: &str = "A Bonjour advertisement may come from any device on the network. If no advertisement appears, this check cannot tell whether the phone, the local network, or the host blocked discovery.";
 
 /// One browse line with the word `Add`: `(instance, interface)`.
 pub fn parse_browse_line(line: &str) -> Option<(String, Option<u32>)> {

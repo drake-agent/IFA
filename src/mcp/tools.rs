@@ -259,7 +259,10 @@ pub fn tool(name: &str) -> Option<(&'static str, Value)> {
             "Check everything ifa needs on the phone and say what to fix.",
             schema(
                 vec![
-                    ("no_touch_test", bool_p("Skip the check that scrolls Settings down and back.")),
+                    (
+                        "no_touch_test",
+                        bool_p("Skip the diagnostic check that scrolls the iPhone Settings app down and then back up."),
+                    ),
                     ("fix_wifi", bool_p("Turn on the phone's Wi-Fi connection flags over USB first.")),
                 ],
                 &[],

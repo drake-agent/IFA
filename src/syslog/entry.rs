@@ -153,29 +153,41 @@ mod tests {
 
     #[test]
     fn syslog_t1_entry_shape() {
-        let date = crate::clock::Date { year: 2026, month: 11, day: 19 };
-        let secs = crate::clock::days_from_date(date) * 86_400 + 3600 + 2 * 60 + 3;
-        let r = RawLog {
-            unix_secs: secs,
-            sub: 4005,
-            pid: 412,
-            filename: "/Applications/Preferences.app/Preferences".into(),
-            image_name: "/System/Library/Frameworks/UIKitCore.framework/UIKitCore".into(),
+        let midnight = crate::clock::days_from_date(crate::clock::Date { year: 2028, month: 3, day: 1 }) * 86_400;
+        let labeled = RawLog {
+            unix_secs: midnight - 1,
+            sub: 42,
+            pid: 9001,
+            filename: "/test/Notes.app/Notes".into(),
+            image_name: "/usr/lib/libsqlite3.dylib".into(),
             level: "Error".into(),
-            label: Some(("com.apple.settings".into(), "ui".into())),
-            message: "tapped row".into(),
+            label: Some(("com.apple.notes".into(), "storage".into())),
+            message: "save failed\n\"draft\" kept at C:\\temp".into(),
         };
-        let text = serde_json::to_string(&Entry::from_raw(&r, 7).to_json(true)).unwrap();
+        let wire = serde_json::to_string(&Entry::from_raw(&labeled, 41).to_json(true)).unwrap();
         assert_eq!(
-            text,
-            r#"{"seq":7,"time":"2026-11-19T01:02:03.004005Z","pid":412,"process":"Preferences","sender":"UIKitCore","level":"error","subsystem":"com.apple.settings","category":"ui","message":"tapped row"}"#
+            wire,
+            r#"{"seq":41,"time":"2028-02-29T23:59:59.000042Z","pid":9001,"process":"Notes","sender":"libsqlite3.dylib","level":"error","subsystem":"com.apple.notes","category":"storage","message":"save failed\n\"draft\" kept at C:\\temp"}"#
         );
-        let e = Entry::from_raw(&raw("/usr/libexec/backboardd", "Notice", "x"), 1).to_json(true);
-        assert_eq!(e["process"], "backboardd");
-        assert_eq!(e["level"], "notice");
-        assert!(e.get("subsystem").is_none() && e.get("category").is_none());
-        // the sub-second value clamps
-        assert!(format_time(0, 5_000_000).ends_with(".999999Z"));
+        let unlabeled = RawLog {
+            unix_secs: midnight,
+            sub: u32::MAX,
+            pid: 27,
+            filename: "/usr/libexec/locationd".into(),
+            image_name: "/System/Library/CoreRoutine".into(),
+            level: "Notice".into(),
+            label: None,
+            message: "new day".into(),
+        };
+        assert_eq!(
+            Entry::from_raw(&unlabeled, 42).to_json(true),
+            json!({
+                "seq": 42, "time": "2028-03-01T00:00:00.999999Z", "pid": 27, "process": "locationd",
+                "sender": "CoreRoutine", "level": "notice", "message": "new day"
+            })
+        );
+        let alias = RawLog { level: "Default".into(), ..unlabeled };
+        assert_eq!(Entry::from_raw(&alias, 43).level, "notice");
     }
 
     #[test]
@@ -222,10 +234,14 @@ mod tests {
 
     #[test]
     fn weight_above_json_size() {
-        let mut r = raw("/Applications/Preferences.app/Preferences", "error", "tapped row");
-        r.label = Some(("com.apple.settings".into(), "ui".into()));
-        let e = Entry::from_raw(&r, 123_456);
-        let json = serde_json::to_string(&e.to_json(false)).unwrap();
-        assert!(e.weight() > json.len() as u64);
+        let message = "Lantern Atlas finished preparing the overnight route for 서울 and Zürich. Cached museum notes, ferry times and the café map are ready for offline reading 🧭 while the traveler's preferred language remains 한국어.";
+        let mut record = raw("/Applications/LanternAtlas.app/LanternAtlas", "info", message);
+        for label in [None, Some(("org.example.lantern-atlas".to_string(), "offline-routes".to_string()))] {
+            record.label = label;
+            let entry = Entry::from_raw(&record, 8_204);
+            let json = serde_json::to_string(&entry.to_json(false)).unwrap();
+            assert!(json.contains("Lantern Atlas finished preparing"));
+            assert!(entry.weight() > json.len() as u64, "weight {} for JSON size {}", entry.weight(), json.len());
+        }
     }
 }

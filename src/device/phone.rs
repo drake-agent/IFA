@@ -51,15 +51,15 @@ const LEFTOVER_BACKOFF: Duration = Duration::from_secs(30);
 
 pub(crate) fn tunnel_failed(e: &str) -> Fail {
     Fail::not_sent(codes::TUNNEL_FAILED, e).hint(t(
-        "폰이 같은 Wi-Fi에 있거나 USB로 연결되어 있고 잠금이 풀려 있는지 확인하세요. `ifa doctor`로 점검할 수 있습니다.",
-        "Check that the phone is on the same Wi-Fi or plugged in, and unlocked. Run `ifa doctor`.",
+        "폰이 같은 Wi-Fi에 연결되어 있거나 USB로 꽂혀 있는지, 그리고 잠금이 해제되어 있는지 확인하세요. 점검하려면 `ifa doctor`를 실행하세요.",
+        "Make sure the phone is either on the same Wi-Fi or connected by USB, and that it is unlocked. Run `ifa doctor` to check.",
     ))
 }
 
 fn ax_unavailable(e: &str) -> Fail {
     Fail::not_sent(codes::AX_UNAVAILABLE, e).hint(t(
-        "개발자 모드가 켜져 있고 개발자 디스크 이미지가 연결되어 있어야 합니다. `ifa doctor`로 확인하세요.",
-        "Developer Mode must be on and the developer disk image mounted. Run `ifa doctor`.",
+        "개발자 모드를 켜고 개발자 디스크 이미지를 마운트해야 합니다. `ifa doctor`로 상태를 확인하세요.",
+        "Developer Mode needs to be on, and the developer disk image needs to be mounted. Check both with `ifa doctor`.",
     ))
 }
 
@@ -73,8 +73,8 @@ fn input_unavailable(e: &str) -> Fail {
         ));
     }
     fail.hint(t(
-        "터치 입력에는 개발자 디스크 이미지의 display service가 필요합니다. `ifa doctor`로 확인하세요.",
-        "Touch input needs the display service from the developer disk image. Run `ifa doctor`.",
+        "터치 입력을 사용하려면 개발자 디스크 이미지에 포함된 display service가 필요합니다. `ifa doctor`로 확인하세요.",
+        "Touch input requires the display service provided by the developer disk image. Check it with `ifa doctor`.",
     ))
 }
 
@@ -292,7 +292,7 @@ impl Phone {
     }
 
     fn note_reading(&mut self, r: &Reading) {
-        let system = r.screen.apps.first().is_some_and(|a| a.name.is_none());
+        let system = r.screen.system_front();
         self.system_ui = system;
         if let Some(s) = &mut self.input_session
             && system
@@ -428,10 +428,7 @@ impl Link for Phone {
     async fn active_display(&mut self) -> Res<ActiveDisplay> {
         self.ensure_tunnel().await?;
         let t = self.tunnel.as_ref().expect("tunnel");
-        cdx::display_info(&mut self.info, t).await.map_err(|why| {
-            Fail::not_sent(codes::DISPLAY_UNKNOWN, format!("the display in use is not known: {why}"))
-                .hint(t_hint_wait())
-        })
+        cdx::display_info(&mut self.info, t).await.map_err(|why| input::display_unknown(&why))
     }
 
     async fn clipboard_peek(&mut self) -> Clip {
@@ -634,13 +631,6 @@ impl Link for Phone {
             t.close().await;
         }
     }
-}
-
-fn t_hint_wait() -> String {
-    t(
-        "이 폰은 화면이 둘인데 지금 쓰는 화면을 알 수 없습니다. 폰을 접거나 펴는 중일 수 있으니 잠시 뒤 다시 시도하세요.",
-        "This phone has two displays and ifa could not tell which one is in use. The phone may be folding or unfolding; wait a moment and try again.",
-    )
 }
 
 impl Phone {

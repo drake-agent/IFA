@@ -531,8 +531,8 @@ Result fields (success, and on `type_not_verified` / `input_failed` as extra fie
 value was read), `value_before`, `value` (`""` readable empty, `null` unknown; whitespace kept), `value_changed`
 (`true`/`false`/`null`), `field` (brief), `submit_sent` (`true`, `false` when not asked or withheld, `null` when
 Return may have gone out), `clipboard_restored`, `screen_changed`, `warning`? and `clipboard_note`?. A warning without
-`submit` keeps `ok: true`, `outcome: "done"`. Failures carry the hint "Input has already been sent. Do not
-automatically retype or submit; check with `ifa read` or a screenshot first."
+`submit` keeps `ok: true`, `outcome: "done"`. After a failure following input, the hint asks the caller to inspect
+the field with `ifa read` or a screenshot before typing or submitting again.
 
 ### 5.1 Saving and restoring the user's clipboard
 
@@ -632,12 +632,13 @@ Behavior (each reading uses a reading ≤ 1.5 s old unless said otherwise):
 - **End check**, after two barren readings in a row: when at least three scrolls remain, step back once. If the
   screen did not change, close the input session and try once more. If it still did not change, proceed to the
   forward confirmation above. Otherwise take one fixed step forward, then read. Only rows
-  beyond the far edge of the last reading before the check (+3 pt) count as new. When the rows move as a block,
-  first pair the rows the move explains, one to one; a leftover row at the same place (2 pt) as a leftover row with
-  its identity is a stationary control, left out of the moving edge and the newly exposed rows. If that reading cannot be lined up
-  and has unknown rows, take up to 2 more fresh readings; still not → `unknown` `list_uncertain`
-  `at the end of the list, the screen could not be lined up with what was read; rows may be missing or repeated`
-  (exact), hint to run it again, `rows_so_far`, `scrolls`. New rows resume the walk. Without new rows, proceed to
+  beyond the previous moving edge by more than 3 pt count as new. A fixed control stays at the same position
+  (within 2 pt) while other rows advance. When a moving row has the same identity as a possible fixed control,
+  compare separate readings. Identical coordinates count once. Contradictory readings leave the match unresolved.
+  The end check takes up to two fresh readings before returning `list_uncertain` with outcome `unknown`,
+  the partial `rows_so_far` and the number of `scrolls`. Its exact message is
+  `at the end of the list, the screen could not be lined up with what was read; rows may be missing or repeated`.
+  The hint asks the caller to rerun the list read. New rows resume the walk. Without new rows, proceed to
   forward confirmation. The back-and-forth check runs at most once. Subsequent pairs of barren readings go
   directly to forward confirmation within the remaining budget.
 - Result rows in collection order, truncated to `limit`. With `group`, each row gets column `as` = the heading it was

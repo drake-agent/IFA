@@ -14,8 +14,8 @@ use tokio::time::Instant;
 
 use crate::codes;
 use crate::ctx::Ctx;
+pub(crate) use crate::device::phone::input::may_have_gone_out;
 use crate::env::reuse;
-use crate::i18n::t;
 use crate::model::display::Canvas;
 use crate::model::link::{Fresh, Reading};
 use crate::model::tree::{BuildOptions, Screen};
@@ -132,12 +132,11 @@ pub(crate) async fn fresh(ctx: &mut Ctx, full: bool) -> Res<Reading> {
 /// On a phone with several displays, points from a reading that could not
 /// tell its display are not sent (media.md §3.5).
 pub(crate) fn check_display(ctx: &Ctx, screen: &Screen) -> Res<()> {
+    use crate::device::phone::input::display_unknown;
+
     if ctx.session.several_displays() && screen.display.is_none() {
-        let why = screen.display_unknown.clone().unwrap_or_else(|| "the reading did not say".into());
-        return Err(Fail::not_sent(codes::DISPLAY_UNKNOWN, format!("the display in use is not known: {why}")).hint(t(
-            "이 폰은 화면이 둘인데 지금 쓰는 화면을 알 수 없습니다. 폰을 접거나 펴는 중일 수 있으니 잠시 뒤 다시 시도하세요.",
-            "This phone has two displays and ifa could not tell which one is in use. The phone may be folding or unfolding; wait a moment and try again.",
-        )));
+        let why = screen.display_unknown.as_deref().unwrap_or("the reading did not say");
+        return Err(display_unknown(why));
     }
     Ok(())
 }
@@ -269,14 +268,6 @@ pub(crate) fn screen_fields(r: &Reading) -> Fields {
     f.insert("seq".into(), json!(r.seq));
     f.insert("elements".into(), json!(s.elements));
     f
-}
-
-/// The hint for a failure after input may have gone out.
-pub(crate) fn may_have_gone_out() -> String {
-    t(
-        "입력이 나갔을 수 있습니다. 다시 보내지 말고 `ifa read`로 화면을 확인하세요.",
-        "The input may have gone out. Do not resend; check the screen with `ifa read`.",
-    )
 }
 
 /// A failure after some input already went out: outcome `unknown`.

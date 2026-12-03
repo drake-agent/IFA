@@ -5,6 +5,7 @@ use idevice::core_device::TouchscreenContact;
 use serde_json::Value;
 
 use crate::i18n::t;
+pub use crate::model::display::round1;
 use crate::model::display::{Canvas, num};
 use crate::model::gesture::{PinchFrame, PinchPlan};
 use crate::model::tree::{Element, Rect, Screen};
@@ -347,11 +348,6 @@ pub fn report_to_points(on: &Canvas, (x, y): (u16, u16)) -> (f64, f64) {
         None => on.size,
     };
     (x as f64 / 65535.0 * w, y as f64 / 65535.0 * h)
-}
-
-/// Rounded to 0.1.
-pub fn round1(v: f64) -> f64 {
-    (v * 10.0).round() / 10.0
 }
 
 /// Picture vs points shape check (§8, media.md §3.4): the scale, or `display_mismatch`.

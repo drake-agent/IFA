@@ -120,10 +120,9 @@ Replies (`read`, `stop`) cut `message` to its first **500 characters** (characte
   same). An app with no usable absolute path, or not in the list: `app_not_found`, message
   `no installed app has the bundle id <id>, or the phone gave no path for it`, hint to see `ifa apps`. The same app
   named twice (by name and bundle id) is kept once. An entry is selected when its executable path (normalized the same
-  way) lies **inside** the bundle directory: it starts with the bundle path followed by `/`. So the app's own
-  executable and its extensions (`…/Papago.app/PlugIns/Share.appex/Share`) match; another install of the same app, a
-  sibling directory that only starts alike (`Papago.appex`), and the bundle directory itself do not. Non-ASCII paths
-  work (`/Applications/메모.app/메모`).
+  way) lies **inside** the bundle directory. Include the main executable and its embedded extensions, such as
+  `Lantern Reader ✦.app/PlugIns/Clip.appex/Clip`. Exclude a neighboring directory that shares the same
+  prefix, a different installation container, and the bare bundle path. A Unicode bundle name follows the same rules.
   Normalization in order: drop a leading `file://`; decode each `%XX` hex escape into a byte (invalid escapes stay as
   text), then read the bytes as UTF-8 (invalid sequences replaced); strip trailing `/` (keeping a lone `/`); drop a
   leading `/private`.
@@ -247,25 +246,29 @@ fast.
 
 ## Acceptance tests
 
-1. A log with filename `/Applications/Preferences.app/Preferences`, level Error, label (`com.apple.settings`, `ui`),
-   image `/System/Library/Frameworks/UIKitCore.framework/UIKitCore`, pid 412, message `tapped row`, device time
-   01:02:03.004005 on 2026-11-19, as seq 7 → exactly `{"seq":7,"time":"2026-11-19T01:02:03.004005Z","pid":412,
-   "process":"Preferences","sender":"UIKitCore","level":"error","subsystem":"com.apple.settings","category":"ui",
-   "message":"tapped row"}`. A Notice log from `/usr/libexec/backboardd` without label → `process` `backboardd`,
-   `level` `notice`, no `subsystem`.
+1. Serialize a labeled Error from Notes at 23:59:59 UTC on leap day 2028 with 42 microseconds.
+   The sender is the basename of the image path. Preserve the newline, quotes and backslash in the message.
+   Check the serialized field order as well as the values.
+
+   ```json
+   {"seq":41,"time":"2028-02-29T23:59:59.000042Z","pid":9001,"process":"Notes","sender":"libsqlite3.dylib","level":"error","subsystem":"com.apple.notes","category":"storage","message":"save failed\n\"draft\" kept at C:\\temp"}
+   ```
+
+   An unlabeled Notice from `/usr/libexec/locationd` at midnight starts the next day.
+   It omits the subsystem and category and caps an oversized fractional timestamp at 999999 microseconds.
 2. A 900-char message → reply has 500 characters and `message_cut: true`; file line has all 900 and no `message_cut`;
    a short message has no `message_cut`; 600 Hangul characters cut to 500 characters.
-3. No filter keeps a SpringBoard debug entry. `process` [Preferences, Papago] + `level` notice: Preferences/notice and
-   Papago/fault kept; Preferences/info, SpringBoard/error, PreferencesExtension/error dropped.
-4. App bundle `file:///private/var/containers/Bundle/Application/AAAA-1111/Papago.app/` normalizes to
-   `/var/containers/Bundle/Application/AAAA-1111/Papago.app`; executables in it, with or without `/private`, and its
-   extension match; `BBBB-2222/Papago.app/Papago`, `Papago.appex/Papago`, the bundle dir itself, `/usr/libexec/backboardd`
-   and `""` do not; three other spellings of the same bundle normalize equal; any pid matches;
-   `file:///Applications/%EB%A9%94%EB%AA%A8.app/` → `/Applications/메모.app` and matches `/Applications/메모.app/메모`.
-5. `process` SpringBoard + `app` Papago + `level` notice: listed process notice kept, app error kept, app info dropped,
-   process debug dropped, unlisted fault dropped; `process` Papago alone keeps `/elsewhere/Papago`; `app` alone does not.
-6. App list lookup: bundle id found → path; `com.apple.Preferences` → `/Applications/Preferences.app`; missing id or
-   empty path → none; `Papago` and `com.naver.papago` → one bundle; `Unknown` or a missing id → `app_not_found`.
+3. With no filters, a daemon's debug entry is visible. With process and minimum-level filters enabled,
+   check the exact executable name, a similarly named helper, a second process, and a message below the threshold.
+4. Resolve the escaped file URL for `Lantern Reader ✦.app` and filter by its normalized install path.
+   Its executable and an embedded extension both match with or without the `/private` prefix. Reject the
+   bare directory, a sibling beginning with the same name, the same executable under another container,
+   and an unrelated system daemon. A different PID does not change the match.
+5. Combine a process filter for `lampd` with the Lantern app filter. At minimum level `notice`, accept
+   a notice from the daemon and an error from the app. Reject debug from the daemon and info from the app.
+   A name-only filter can match an executable elsewhere that the bundle filter excludes.
+6. Resolve Lantern by `org.example.lantern` and by display name. Verify that duplicate selectors resolve once,
+   valid absolute bundle paths survive normalization, and missing, empty or unusable paths cannot select an app.
 7. Parse errors: `unknown log level byte value` is skipped (counted); `expected leading byte 0x02 …` and a connection
    reset end the capture.
 8. Device levels Fault, Debug, Error, Notice, Info sort to debug, info, notice, error, fault.

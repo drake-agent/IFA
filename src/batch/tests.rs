@@ -70,27 +70,33 @@ async fn scripting_t22_pinch_bodies() {
 
 #[test]
 fn scripting_t23_date_substitution() {
-    let d = Date::parse("2026-11-03").unwrap();
-    assert_eq!(substitute_text("{{today.month}}/{{today.day}}", d), "11/3");
-    assert_eq!(substitute_text("{{ago.6.month}}/{{ago.6.day}}", d), "10/28");
-    assert_eq!(substitute_text("{{ ago.0.year }}", d), "2026");
-    let d = Date::parse("2027-01-02").unwrap();
-    assert_eq!(substitute_text("{{ago.6.year}}-{{ago.6.month}}-{{ago.6.day}}", d), "2026-12-27");
-    let d = Date::parse("2028-03-01").unwrap();
-    assert_eq!(substitute_text("{{ago.1.month}}/{{ago.1.day}}", d), "2/29");
-    assert_eq!(substitute_text("{{name}} {{today.week}}", d), "{{name}} {{today.week}}");
-    assert_eq!(substitute_text("{{ago.12345.day}}", d), "{{ago.12345.day}}");
+    let period = "{{ago.30.year}}.{{ago.30.month}}.{{ago.30.day}} to {{today.year}}.{{today.month}}.{{today.day}}";
+    for (date, template, expected) in [
+        ("2025-01-15", period, "2024.12.16 to 2025.1.15"),
+        ("2024-03-10", period, "2024.2.9 to 2024.3.10"),
+        ("2025-03-10", period, "2025.2.8 to 2025.3.10"),
+        ("2024-03-10", "{{ago.10.month}}.{{ago.10.day}}", "2.29"),
+        ("2025-03-10", "{{ago.10.month}}.{{ago.10.day}}", "2.28"),
+        ("2025-04-07", "{{ ago.0.year }}.{{ ago.0.month }}.{{ ago.0.day }}", "2025.4.7"),
+        (
+            "2025-04-07",
+            "{{account}} | {{today.quarter}} | {{ago.100000.month}}",
+            "{{account}} | {{today.quarter}} | {{ago.100000.month}}",
+        ),
+    ] {
+        let today = Date::parse(date).unwrap();
+        assert_eq!(substitute_text(template, today), expected, "{date}: {template}");
+    }
 }
 
 #[tokio::test]
 async fn scripting_t23_ifa_today_in_a_batch() {
-    // `IFA_TODAY` as `clock::today` reads it, injected instead of set: tests run in parallel.
-    let today = crate::clock::today_from(Some("2026-11-03"));
-    assert_eq!(today, Date::parse("2026-11-03").unwrap());
+    let today = crate::clock::today_from(Some("2032-01-04"));
+    assert_eq!(today, Date::parse("2032-01-04").unwrap());
     let mut fake = Fake::default();
-    let steps = json!({"steps": [{"type": "{{today.month}}/{{today.day}} {{ago.6.month}}/{{ago.6.day}} {{name}}"}]});
+    let steps = json!({"steps": [{"type": "«{{today.day}}{{account}}{{ago.4.year}}»…{{ago.4.month}}·{{ago.4.day}}{{today.weekday}}—{{today.month}}"}]});
     run_on(steps, &mut fake, today).await.unwrap();
-    assert_eq!(fake.sent[0].1, json!({"text": "11/3 10/28 {{name}}"}));
+    assert_eq!(fake.sent[0].1, json!({"text": "«4{{account}}2031»…12·31{{today.weekday}}—1"}));
 }
 
 #[tokio::test]

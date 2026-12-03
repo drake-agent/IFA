@@ -143,24 +143,24 @@ pub fn ax_timeout(
     }
     if stall == Stall::None {
         return fail.hint(t(
-            "화면 읽기 응답을 이해하지 못했습니다. `ifa read --raw`로 확인하세요.",
-            "The screen-reading answers were not understood. Look with `ifa read --raw`.",
+            "화면 읽기 응답을 해석하지 못했습니다. `ifa read --raw`로 원본 응답을 확인하세요.",
+            "Could not interpret the screen-reading response. Inspect the raw response with `ifa read --raw`.",
         ));
     }
     let hint = if system_ui {
         t(
-            "폰의 화면 읽기 서비스가 응답하지 않습니다. 홈 화면이나 제어 센터 같은 시스템 화면이 앞에 있습니다. 화면 기록 중에는 제어 센터가 읽히지 않습니다. `ifa button home`으로 닫거나 `ifa launch`로 앱을 띄운 뒤 다시 읽으세요. 이 두 명령은 화면을 못 읽어도 나갑니다.",
-            "The phone's screen-reading service is not answering, and the home screen or a system panel such as Control Center is in front. Control Center cannot be read while the screen is being recorded. Close it with `ifa button home` or bring an app up with `ifa launch`, then read again; both go out without a reading.",
+            "홈 화면 또는 시스템 UI(제어 센터)가 앞에 있고, 폰의 화면 읽기 서비스가 응답하지 않습니다. 화면 기록 중에는 제어 센터를 읽을 수 없습니다. `ifa button home`으로 닫거나 `ifa launch`로 앱을 앞에 띄운 다음 다시 읽어 주세요. 두 명령은 화면을 읽지 못한 상태에서도 작동합니다.",
+            "The home screen or system UI (Control Center) is in front, and the phone's screen-reading service is not answering. Control Center cannot be read during screen recording. Dismiss it with `ifa button home` or bring an app to the front with `ifa launch`, then read again. Both commands work without a screen reading.",
         )
     } else if unhelpful {
         t(
-            "폰의 화면 읽기 서비스를 다시 띄워도 응답이 없습니다. 폰을 잠갔다가 다시 풀어 주세요.",
-            "The phone's screen-reading service did not answer after a restart either. Lock the phone and unlock it again.",
+            "폰의 화면 읽기 서비스를 재시작한 뒤에도 응답이 없습니다. 폰을 잠근 다음 다시 잠금 해제해 주세요.",
+            "The phone's screen-reading service still did not answer after being restarted. Lock the phone, then unlock it again.",
         )
     } else {
         t(
-            "폰의 화면 읽기 서비스(axauditd)가 응답하지 않습니다. 폰이 잠긴 것은 아닙니다. 잠시 뒤 다시 시도하세요. ifa가 2분에 한 번까지 그 서비스를 다시 띄웁니다.",
-            "The phone's screen-reading service (axauditd) is not answering. The phone is not locked. Try again shortly; ifa restarts that service at most every 2 minutes.",
+            "폰의 화면 읽기 서비스(axauditd)에서 응답이 없습니다. 폰은 잠겨 있지 않습니다. ifa는 이 서비스를 최대 2분에 한 번 다시 시작하니 잠시 후 재시도하세요.",
+            "The phone is not locked. The screen-reading service on the phone (axauditd) is not responding. Retry shortly. ifa restarts the service no more than once every 2 minutes.",
         )
     };
     fail.hint(hint).with("ax_restart_skipped", skipped.unwrap_or(""))
@@ -214,6 +214,12 @@ mod tests {
 
         let locked = ax_timeout(&seen(1, 2, 0), Some(true), Stall::EmptyOnly, false, false, None);
         assert!(!locked.extra.contains_key("ax_restart_skipped"));
+
+        let system = ax_timeout(&seen(1, 0, 0), Some(false), Stall::Silent, true, false, Some(SKIP_SYSTEM_UI));
+        let hint = system.hint.as_ref().unwrap();
+        assert!(hint.contains("ifa button home"));
+        assert!(hint.contains("ifa launch"));
+
         let parser = ax_timeout(&seen(1, 0, 2), Some(false), Stall::None, false, false, None);
         assert!(!parser.extra.contains_key("ax_restart_skipped"));
         assert!(parser.hint.unwrap().contains("ifa read --raw"));

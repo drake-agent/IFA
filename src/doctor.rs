@@ -110,8 +110,8 @@ fn pairing_check(r: &Result<(), String>, ko: bool) -> Check {
         Ok(()) => Check::new("pairing", true, Status::Ok),
         Err(e) => Check::new("pairing", true, Status::Fail).detail(e.clone()).action(pick(
             ko,
-            "USB로 연결하고 폰에서 '이 컴퓨터를 신뢰'를 누르세요.",
-            "Connect the phone by USB and tap \"Trust This Computer\" on it.",
+            "폰을 USB로 연결한 뒤 화면에서 '이 컴퓨터를 신뢰'를 누르세요.",
+            "Connect the phone over USB, then tap \"Trust This Computer\" on its screen.",
         )),
     }
 }
@@ -121,8 +121,8 @@ fn connection_check(r: &Result<String, String>, ko: bool) -> Check {
         Ok(c) => Check::new("connection", true, Status::Ok).detail(c.clone()),
         Err(e) => Check::new("connection", true, Status::Fail).detail(e.clone()).action(pick(
             ko,
-            "폰을 USB로 연결하거나 컴퓨터와 같은 LAN에 두고 화면을 켜 주세요. USB로 신뢰한 폰이 자동 검색되지 않으면 `ifa --udid <UDID> connect --ip <폰 IP>`로 직접 주소를 등록할 수 있습니다.",
-            "Plug the phone in, or put it on the same LAN and wake its screen. If a USB-paired phone is not discovered, register its address with `ifa --udid <UDID> connect --ip <phone IP>`.",
+            "폰을 USB로 연결하거나, 컴퓨터와 같은 LAN에 연결한 뒤 화면을 켜세요. USB로 신뢰한 폰이 자동으로 검색되지 않으면 `ifa --udid <UDID> connect --ip <폰 IP>` 명령으로 주소를 직접 등록하세요.",
+            "Connect the phone by USB, or join it to the same LAN as the computer and wake its screen. If a USB-paired phone isn't found automatically, register its address with `ifa --udid <UDID> connect --ip <phone IP>`.",
         )),
     }
 }
@@ -144,8 +144,8 @@ fn developer_mode_check(d: &DevMode, ko: bool) -> Check {
         DevMode::Off { revealed } => {
             let c = Check::new("developer_mode", true, Status::Fail).action(pick(
                 ko,
-                "설정 → 개인정보 보호 및 보안 → 개발자 모드 → 켜기 → 재시동 후 비밀번호를 입력하세요.",
-                "Settings → Privacy & Security → Developer Mode → turn on → restart, then enter the passcode.",
+                "설정 → 개인정보 보호 및 보안 → 개발자 모드에서 기능을 켠 뒤, 폰을 재시동하고 비밀번호를 입력하세요.",
+                "Open Settings → Privacy & Security → Developer Mode and enable it, then restart the phone and enter the passcode.",
             ));
             if *revealed { c.fixed(true).detail("the Developer Mode switch was made visible in Settings") } else { c }
         }
@@ -179,14 +179,14 @@ fn ddi_check(d: &Ddi, ko: bool) -> Check {
             }
             Check::new(name, true, Status::Fail).detail(detail).action(pick(
                 ko,
-                "개발자 디스크 이미지를 설치하지 못했습니다. 인터넷 연결(Apple 서명 서버, GitHub)을 확인하고 `ifa doctor`를 다시 실행하세요. Mac이라면 Xcode → Window → Devices and Simulators에서 이 폰을 한 번 선택해도 됩니다.",
-                "Could not install the developer disk image. Check the internet connection (Apple's signing server, GitHub) and run `ifa doctor` again. On a Mac, selecting this phone once in Xcode → Window → Devices and Simulators also works.",
+                "개발자 디스크 이미지 설치에 실패했습니다. 인터넷 연결 상태와 Apple 서명 서버 및 GitHub에 접속할 수 있는지 확인한 뒤 `ifa doctor`로 다시 점검하세요. macOS에서는 Xcode → Window → Devices and Simulators에서 이 폰을 한 번 선택하는 방법도 있습니다.",
+                "Installing the developer disk image failed. Check your internet connection and access to both Apple's signing service and GitHub, then check again with `ifa doctor`. On macOS, you also have the option of selecting this phone once in Xcode → Window → Devices and Simulators.",
             ))
         }
         Ddi::TunnelFailed(e) => Check::new(name, true, Status::Fail).detail(e.clone()).action(pick(
             ko,
-            "폰 잠금을 풀고 다시 시도하세요. 계속 실패하면 USB로 연결하세요.",
-            "Unlock the phone and try again. If it keeps failing, connect by USB.",
+            "폰의 잠금을 해제한 뒤 다시 시도하세요. 계속 실패하면 USB로 연결하세요.",
+            "Unlock the phone, then retry. If it still fails, connect it by USB.",
         )),
         Ddi::Skipped(why) => Check::new(name, true, Status::Skipped).detail(*why),
     }
@@ -195,8 +195,8 @@ fn ddi_check(d: &Ddi, ko: bool) -> Check {
 fn auto_lock_check(ko: bool) -> Check {
     Check::new("auto_lock", false, Status::Info).action(pick(
         ko,
-        "오래 쓸 때는 설정 → 디스플레이 및 밝기 → 자동 잠금 → 안 함으로 두세요. 폰이 잠기면 읽기와 입력이 멈춥니다.",
-        "For long sessions set Settings → Display & Brightness → Auto-Lock → Never. Reading and input stop when the phone locks.",
+        "장시간 작업할 때는 설정 → 디스플레이 및 밝기 → 자동 잠금 → 안 함을 선택하세요. 폰이 잠기면 화면 읽기와 입력이 중단됩니다.",
+        "Before a long session, choose Settings → Display & Brightness → Auto-Lock → Never. A locked phone stops both reading and input.",
     ))
 }
 

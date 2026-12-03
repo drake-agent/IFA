@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{Map, Value};
 
 use crate::ax::dump::{Dump, ElementData, element_key_json};
+use crate::model::display::round1;
 use crate::model::tree::{AppInfo, BuildOptions, Element, Rect, Screen};
 
 pub const ATTR_LABEL: u32 = 3;
@@ -82,10 +83,6 @@ pub fn value_text(v: Option<&Value>) -> Option<String> {
         }
         other => raw_text(other).map(str::to_string),
     }
-}
-
-fn round1(v: f64) -> f64 {
-    (v * 10.0).round() / 10.0
 }
 
 /// `{{x, y}, {w, h}}` → a rect, each number rounded to one decimal.

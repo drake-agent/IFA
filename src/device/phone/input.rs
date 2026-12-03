@@ -210,10 +210,10 @@ pub fn several(listed: Option<usize>, saved: usize) -> bool {
     }
 }
 
-fn display_unknown(why: &str) -> Fail {
+pub(crate) fn display_unknown(why: &str) -> Fail {
     Fail::not_sent(crate::codes::DISPLAY_UNKNOWN, format!("the display in use is not known: {why}")).hint(t(
-        "이 폰은 화면이 둘인데 지금 쓰는 화면을 알 수 없습니다. 폰을 접거나 펴는 중일 수 있으니 잠시 뒤 다시 시도하세요.",
-        "This phone has two displays and ifa could not tell which one is in use. The phone may be folding or unfolding; wait a moment and try again.",
+        "화면이 두 개인 이 폰에서 IFA가 활성 화면을 구분하지 못했습니다. 폰을 접거나 펴는 중일 수 있으니 잠깐 기다렸다가 다시 시도하세요.",
+        "The active screen could not be identified on this two-display phone. It might be in the middle of folding or unfolding. Wait briefly, then retry.",
     ))
 }
 
@@ -223,8 +223,8 @@ fn display_changed(read: &Canvas, now: &Canvas) -> Fail {
         format!("the screen was read as {} and is {} now", read.describe(), now.describe()),
     )
     .hint(t(
-        "화면을 읽은 뒤 폰을 접거나 펴거나 돌렸거나, 읽을 때 지금 쓰는 화면을 알 수 없어서 보내지 않았습니다. `ifa read`로 다시 읽고 시도하세요.",
-        "The phone was folded, unfolded or turned after the screen was read, or the reading could not tell which display was in use, so nothing was sent. Read it again with `ifa read` and retry.",
+        "화면을 읽은 후 폰이 접혔거나 펴졌거나 회전했거나, 해당 읽기에서 사용 중인 화면을 확인하지 못해 아무것도 전송하지 않았습니다. `ifa read`로 새로 읽은 다음 다시 시도해 주세요.",
+        "Nothing was sent because the phone was folded, unfolded or turned after the screen reading, or that reading could not determine which display was in use. Take a fresh reading with `ifa read`, then retry.",
     ))
 }
 
@@ -274,14 +274,15 @@ fn failed(error: &str, sent: bool) -> Fail {
         crate::codes::INPUT_FAILED,
         error.to_string(),
     );
-    if sent {
-        f.hint(t(
-            "입력이 나갔을 수 있습니다. 다시 보내지 말고 `ifa read`로 화면을 확인하세요.",
-            "The input may have gone out. Do not resend; check the screen with `ifa read`.",
-        ))
-    } else {
-        f
-    }
+    if sent { f.hint(may_have_gone_out()) } else { f }
+}
+
+/// The hint for a failure after input may have gone out.
+pub(crate) fn may_have_gone_out() -> String {
+    t(
+        "`ifa read`로 현재 화면부터 확인하고 같은 입력은 다시 보내지 마세요. 앞선 입력이 이미 전달됐을 수 있습니다.",
+        "Check the screen with `ifa read` before doing anything else, and do not send the input again. It may already have gone through.",
+    )
 }
 
 /// Send a gesture; when nothing went out, once more on a new session
@@ -585,7 +586,7 @@ mod tests {
         };
         let e = send(&mut h, &g).await.unwrap_err();
         assert_eq!((e.code.as_str(), e.outcome), ("input_failed", crate::reply::Outcome::Unknown));
-        assert!(e.hint.is_some());
+        assert!(e.hint.as_ref().unwrap().contains("ifa read"));
         assert_eq!(h.tried, 1);
 
         let refused = Fail::not_sent("display_changed", "x");

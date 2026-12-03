@@ -166,6 +166,12 @@ impl Screen {
         Canvas { display: self.display.clone(), size: self.size(space), space }
     }
 
+    /// Whether the first listed application exists and is one of the
+    /// system's own surfaces (no name).
+    pub(crate) fn system_front(&self) -> bool {
+        matches!(self.apps.first(), Some(AppInfo { name: None, .. }))
+    }
+
     /// Whether this application is one of the system's own surfaces (no
     /// name: home screen, Control Center), whose frames are in panel space.
     fn system_pid(&self, pid: i64) -> bool {
@@ -211,8 +217,7 @@ impl Screen {
         self.elements
             .iter()
             .map(|e| {
-                let f =
-                    e.frame.map(|f| [f.x.round() as i64, f.y.round() as i64, f.w.round() as i64, f.h.round() as i64]);
+                let f = e.frame.map(|f| [f.x, f.y, f.w, f.h].map(|v| v.round() as i64));
                 (e.role.clone(), e.label.clone(), e.value.clone(), f)
             })
             .collect()

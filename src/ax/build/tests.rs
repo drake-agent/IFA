@@ -271,22 +271,43 @@ fn accessibility_t11_value_text() {
 
 #[test]
 fn accessibility_t12_rects_and_on_screen() {
-    assert_eq!(parse_rect("{{20, 59}, {44, 44}}"), Some(Rect { x: 20.0, y: 59.0, w: 44.0, h: 44.0 }));
-    let r = parse_rect("{{168.66666666666669, 70.666666666666657}, {92.3, 20.67}}").unwrap();
-    assert_eq!(r.x, 168.7);
-    assert_eq!(r.y, 70.7);
-    assert_eq!(parse_rect("{{nan, 0}, {1, 1}}"), None);
-    assert_eq!(parse_rect("{1, 2}"), None);
+    assert_eq!(parse_rect("{{-240, 120}, {120, 44}}"), Some(Rect { x: -240.0, y: 120.0, w: 120.0, h: 44.0 }));
+    let start = parse_rect("{{-160.04, 120.06}, {120.5, 44}}").unwrap();
+    assert_eq!((start.x, start.y), (-160.0, 120.1));
+    let above = parse_rect("{{-0.26, -18.44}, {64, 32}}").unwrap();
+    assert_eq!((above.x, above.y), (-0.3, -18.4));
+    assert_eq!(parse_rect("{{12, inf}, {30, 40}}"), None);
+    assert_eq!(parse_rect("{{12, 18}, {-inf, 40}}"), None);
+    assert_eq!(parse_rect("{{12, 18}, {30}}"), None);
+    assert_eq!(parse_rect("{{12, 18}, {30, 40, 50}}"), None);
 
-    let screen = (430.0, 932.0);
-    let el = |f: Rect| Element { frame: Some(f), ..Element::default() };
-    assert!(!on_screen(&el(Rect { x: 0.0, y: 1000.0, w: 10.0, h: 10.0 }), false, screen));
-    assert!(on_screen(&el(Rect { x: 0.0, y: 900.0, w: 10.0, h: 50.0 }), false, screen));
-    assert!(!on_screen(&el(Rect { x: 0.0, y: 932.0, w: 10.0, h: 10.0 }), false, screen), "edge touching");
-    assert!(on_screen(&el(Rect { x: 5.0, y: 5.0, w: 1.0, h: 1.0 }), false, (0.0, 0.0)));
-    assert!(!on_screen(&el(Rect { x: 5.0, y: 5.0, w: 0.0, h: 1.0 }), false, (0.0, 0.0)));
-    assert!(!on_screen(&Element::default(), false, screen));
-    assert!(on_screen(&Element::default(), true, screen));
+    let screen = (390.0, 844.0);
+    let (y, w, h) = (start.y, start.w, start.h);
+    let mut component = Element { frame: Some(start), ..Element::default() };
+    assert!(!on_screen(&component, false, screen), "starts fully left of the viewport");
+    for (x, visible) in
+        [(-120.5, false), (-100.25, true), (80.0, true), (350.0, true), (389.5, true), (390.0, false), (480.0, false)]
+    {
+        component.frame = Some(Rect { x, y, w, h });
+        assert_eq!(on_screen(&component, false, screen), visible, "horizontal position {x}");
+    }
+    for (y, visible) in
+        [(-80.0, false), (-44.0, false), (-43.5, true), (400.0, true), (820.0, true), (844.0, false), (900.0, false)]
+    {
+        component.frame = Some(Rect { x: 24.0, y, w, h });
+        assert_eq!(on_screen(&component, false, screen), visible, "vertical position {y}");
+    }
+
+    component.frame = Some(above);
+    assert!(on_screen(&component, false, screen), "partly visible at the top left");
+    assert!(on_screen(&component, false, (0.0, 0.0)));
+    component.frame = parse_rect("{{-500, -300}, {24, 0}}");
+    assert!(!on_screen(&component, false, (0.0, 0.0)));
+    component.frame = parse_rect("{{-500, -300}, {24, 16}}");
+    assert!(on_screen(&component, false, (0.0, 0.0)));
+    component.frame = None;
+    assert!(!on_screen(&component, false, screen));
+    assert!(on_screen(&component, true, screen));
 }
 
 #[test]

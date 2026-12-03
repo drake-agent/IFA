@@ -37,8 +37,8 @@ pub async fn read(ctx: &mut Ctx, args: Value) -> Res<Fields> {
                 "code": crate::codes::DISPLAY_UNKNOWN,
                 "message": format!("the display in use could not be told ({why}); the screen size may be that of the other display"),
                 "hint": t(
-                    "폰을 접거나 펴는 중이면 잠시 뒤 `ifa read`로 다시 읽으세요. 제스처는 보내기 전에 화면을 다시 확인하며, 이 읽기의 좌표는 화면을 다시 읽을 때까지 보내지 않습니다.",
-                    "If the phone is folding or unfolding, wait a moment and read again with `ifa read`. Gestures check the display again before they are sent, and points from this reading are not sent until the screen is read again.",
+                    "각 제스처는 전송 전에 화면을 다시 확인합니다. 이번 읽기에서 얻은 좌표는 화면을 새로 읽기 전까지 전송되지 않습니다. 폰을 접거나 펴는 중이라면 잠시 기다린 후 `ifa read`로 다시 읽어 주세요.",
+                    "If the phone is folding or unfolding, wait briefly, then read again with `ifa read`. Each gesture rechecks the display before it is sent. Points from this reading will not be sent until there is a fresh screen reading.",
                 ),
             }),
         );
