@@ -53,7 +53,11 @@ fn alphanumeric(c: char) -> Option<u32> {
     if c.is_ascii_lowercase() {
         Some(0x04 + (c as u32 - 'a' as u32))
     } else {
-        "1234567890".find(c).map(|i| 0x1E + i as u32)
+        match c {
+            '1'..='9' => Some(0x1E + (c as u32 - '1' as u32)),
+            '0' => Some(0x27),
+            _ => None,
+        }
     }
 }
 

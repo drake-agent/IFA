@@ -76,6 +76,23 @@ fn mcp1_5_protocol_basics() {
     assert_eq!(r[6]["result"], json!({"prompts": []}));
 }
 
+/// Only blank lines are skipped: a no-break space or vertical tab before the
+/// JSON is a parse error (not JSON whitespace), while a CRLF ending is allowed.
+#[test]
+fn mcp_line_whitespace_reaches_the_parser() {
+    let sb = Sandbox::new();
+    let ping = |id: i64| json!({"jsonrpc": "2.0", "id": id, "method": "ping"}).to_string();
+    let lines = vec![ping(1), format!("\u{a0}{}", ping(2)), format!("\u{b}{}", ping(3)), format!("{}\r", ping(4))];
+    let (r, code) = session(&sb, &[], &lines);
+    assert_eq!(code, 0);
+    assert_eq!(r.len(), 4, "{r:?}");
+    assert_eq!(r[0], json!({"jsonrpc": "2.0", "id": 1, "result": {}}));
+    let parse_error = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}});
+    assert_eq!(r[1], parse_error);
+    assert_eq!(r[2], parse_error);
+    assert_eq!(r[3], json!({"jsonrpc": "2.0", "id": 4, "result": {}}));
+}
+
 fn strip(v: &Value) -> Value {
     match v {
         Value::Object(m) => Value::Object(

@@ -22,8 +22,6 @@ pub struct DndConfig {
     pub control: Option<String>,
 }
 
-/// `[daemon]`. The field names and types are the keys people write in
-/// `config.toml`, so they are a public contract and stay as declared.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct DaemonConfig {
@@ -37,28 +35,19 @@ pub struct DaemonConfig {
 impl Default for DaemonConfig {
     fn default() -> Self {
         DaemonConfig {
-            input_idle_secs: Self::DEFAULT_INPUT_IDLE_SECS,
-            idle_exit_secs: Self::DEFAULT_IDLE_EXIT_SECS,
+            input_idle_secs: 120,
+            idle_exit_secs: 1800,
             screen_video: false,
             restart_accessibility: true,
-            record_max_secs: Self::DEFAULT_RECORD_MAX_SECS,
+            record_max_secs: 1800,
         }
     }
 }
 
 impl DaemonConfig {
-    /// `input_idle_secs` when `config.toml` does not set it.
-    pub const DEFAULT_INPUT_IDLE_SECS: u64 = 120;
-    /// `idle_exit_secs` when `config.toml` does not set it.
-    pub const DEFAULT_IDLE_EXIT_SECS: u64 = 1800;
-    /// `record_max_secs` when `config.toml` does not set it.
-    pub const DEFAULT_RECORD_MAX_SECS: u64 = 1800;
-    /// The shortest idle limit the daemon applies, whatever `idle_exit_secs` says.
-    pub const MIN_IDLE_EXIT_SECS: u64 = 30;
-
-    /// The idle limit the daemon applies: never under `MIN_IDLE_EXIT_SECS`.
+    /// The idle limit the daemon applies: never under 30 s.
     pub fn idle_exit(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.idle_exit_secs.max(Self::MIN_IDLE_EXIT_SECS))
+        std::time::Duration::from_secs(self.idle_exit_secs.max(30))
     }
 }
 
