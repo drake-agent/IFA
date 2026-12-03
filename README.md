@@ -52,6 +52,16 @@ Any other MCP client can run `/path/to/ifa mcp` as a stdio server. The tools and
 - `vendor/` — vendored dependencies (`jktcp`, the userspace TCP stack).
 - `REAL-PHONE.md` — checks that need a real iPhone plugged in.
 
+## Origins
+
+IFA is an idea fork of [iphone-cli](https://github.com/HyunSeob/iphone-cli) by HyunSeob (MIT): the idea of driving
+a real iPhone from an agent through its accessibility tree, with no XCUITest, WebDriverAgent or Xcode signing, comes
+from that project. IFA is a separate rewrite from its own behavior spec (`spec/`); the only text kept from
+iphone-cli is some diagnostic wording, retained for compatibility and credited in `LICENSE`.
+
+IFA also builds on [idevice](https://github.com/jkcoxson/idevice) and [jktcp](https://github.com/jkcoxson/jktcp) by
+Jackson Coxson (MIT); `jktcp` is vendored in `vendor/jktcp` with a longer retransmit give-up.
+
 ## License
 
 MIT, see `LICENSE`.
