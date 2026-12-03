@@ -37,23 +37,41 @@ async fn scripting_t36_typing_observations_that_pass() {
 
 #[tokio::test(start_paused = true)]
 async fn scripting_t37_typing_warnings_withhold_return() {
-    let cases = [
-        (Some(""), Some(""), "value_unchanged"),
-        (Some("old"), Some("old"), "value_unchanged"),
-        (Some("old"), None, "value_unreadable"),
-        (None, Some("hello"), "value_change_unknown"),
-        (Some("old"), Some(""), "value_empty"),
+    struct Scenario {
+        story: &'static str,
+        before: Option<&'static str>,
+        after: Option<&'static str>,
+        warning: &'static str,
+    }
+    let scenarios = [
+        Scenario { story: "blank field stays blank", before: Some(""), after: Some(""), warning: "value_unchanged" },
+        Scenario {
+            story: "existing draft is not edited",
+            before: Some("draft"),
+            after: Some("draft"),
+            warning: "value_unchanged",
+        },
+        Scenario { story: "result cannot be read", before: Some("draft"), after: None, warning: "value_unreadable" },
+        Scenario {
+            story: "there is no earlier value to compare",
+            before: None,
+            after: Some("hello"),
+            warning: "value_change_unknown",
+        },
+        Scenario { story: "draft disappears", before: Some("draft"), after: Some(""), warning: "value_empty" },
     ];
-    for (before, after, code) in cases {
-        let (fake, r) = type_case(before, after, json!({"text": "hello", "submit": true})).await;
-        let e = r.unwrap_err();
-        assert_eq!((e.code.as_str(), e.outcome), ("type_not_verified", Outcome::Unknown), "{before:?} {after:?}");
-        assert_eq!(e.message, "the input was sent, but its effect is uncertain; Return was not sent");
-        assert_eq!(e.extra["warning"]["code"], code);
-        assert_eq!(e.extra["submit_sent"], false);
-        assert_eq!(e.extra["sent"], true);
-        assert_eq!(e.extra["value"], json!(after));
-        assert_eq!(fake.with(|s| s.key_presses.len()), 1, "Return withheld");
+
+    for Scenario { story, before, after, warning } in scenarios {
+        let (phone, result) = type_case(before, after, json!({"text": "hello", "submit": true})).await;
+        let error = result.unwrap_err();
+        assert_eq!(error.code.as_str(), "type_not_verified", "{story}");
+        assert_eq!(error.outcome, Outcome::Unknown, "{story}");
+        assert_eq!(error.message, "the input was sent, but its effect is uncertain; Return was not sent", "{story}");
+        assert_eq!(error.extra["warning"]["code"], warning, "{story}");
+        assert_eq!(error.extra["sent"], true, "{story}");
+        assert_eq!(error.extra["submit_sent"], false, "{story}");
+        assert_eq!(error.extra["value"], json!(after), "{story}");
+        assert_eq!(phone.with(|state| state.key_presses.len()), 1, "{story}: Return must be withheld");
     }
 }
 

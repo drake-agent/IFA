@@ -319,33 +319,45 @@ fn cli12_17_phone_selection_failures() {
 
 #[test]
 fn cli13_syslog_arguments() {
-    let sb = Sandbox::new();
-    let fake = sb.fake_daemon(ok_reply);
-    let o = sb.run(&["syslog", "read", "--after", "120", "--grep", "row", "--max", "5"]);
-    assert_eq!(code(&o), 0);
-    let r = fake.requests()[0]["args"].clone();
-    assert_eq!(r["action"], "read");
-    assert_eq!(r["after"], 120);
-    assert_eq!(r["grep"], "row");
-    assert_eq!(r["max"], 5);
-    assert_eq!(r["process"], Value::Null);
-    let cwd = tempfile::Builder::new().prefix("iphw").tempdir_in("/tmp").unwrap();
-    let o = sb
+    let sandbox = Sandbox::new();
+    let daemon = sandbox.fake_daemon(ok_reply);
+
+    let read = sandbox.run(&["syslog", "read", "--after", "37", "--grep", "timeout", "--max", "25"]);
+    assert_eq!(code(&read), 0, "{}", String::from_utf8_lossy(&read.stderr));
+    let sent = daemon.requests()[0]["args"].clone();
+    for (field, expected) in [
+        ("action", json!("read")),
+        ("after", json!(37)),
+        ("grep", json!("timeout")),
+        ("max", json!(25)),
+        ("process", Value::Null),
+    ] {
+        assert_eq!(sent[field], expected, "read: {field}");
+    }
+
+    let workspace = tempfile::Builder::new().prefix("iphw").tempdir_in("/tmp").unwrap();
+    let start = sandbox
         .cmd()
-        .current_dir(cwd.path())
-        .args(["syslog", "start", "--process", "A", "--process", "B", "--app", "com.naver.papago", "--app", "설정"])
-        .args(["-o", "cap.jsonl", "--max-mb", "8", "--buffer-entries", "500", "--buffer-mb", "2"])
+        .current_dir(workspace.path())
+        .args(["syslog", "start"])
+        .args(["--process", "SpringBoard", "--process", "backboardd"])
+        .args(["--app", "com.example.notes", "--app", "지도"])
+        .args(["-o", "session.jsonl", "--max-mb", "12", "--buffer-entries", "750", "--buffer-mb", "3"])
         .output()
         .unwrap();
-    assert_eq!(code(&o), 0);
-    let r = fake.requests()[1]["args"].clone();
-    assert_eq!(r["process"], json!(["A", "B"]));
-    assert_eq!(r["app"], json!(["com.naver.papago", "설정"]));
-    let real = cwd.path().canonicalize().unwrap();
-    assert_eq!(r["output"], json!(real.join("cap.jsonl").to_str().unwrap()));
-    assert_eq!(r["max_mb"], 8);
-    assert_eq!(r["buffer_entries"], 500);
-    assert_eq!(r["buffer_mb"], 2);
+    assert_eq!(code(&start), 0, "{}", String::from_utf8_lossy(&start.stderr));
+    let sent = daemon.requests()[1]["args"].clone();
+    let output = workspace.path().canonicalize().unwrap().join("session.jsonl");
+    for (field, expected) in [
+        ("process", json!(["SpringBoard", "backboardd"])),
+        ("app", json!(["com.example.notes", "지도"])),
+        ("output", json!(output.to_str().unwrap())),
+        ("max_mb", json!(12)),
+        ("buffer_entries", json!(750)),
+        ("buffer_mb", json!(3)),
+    ] {
+        assert_eq!(sent[field], expected, "start: {field}");
+    }
 }
 
 #[test]

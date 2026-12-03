@@ -219,15 +219,24 @@ fn cover() -> ActiveDisplay {
 
 #[test]
 fn media_t08_candidates() {
-    assert_eq!(candidates(None, None).unwrap(), vec![1, 0, 2]);
-    assert_eq!(candidates(Some(0), None).unwrap(), vec![0]);
-    assert_eq!(candidates(None, Some(&inner(Rotation::R0, Some(2)))).unwrap(), vec![2]);
-    assert_eq!(candidates(None, Some(&cover())).unwrap(), vec![1]);
-    assert_eq!(candidates(Some(0), Some(&inner(Rotation::R0, Some(2)))).unwrap(), vec![0]);
-    let f = candidates(None, Some(&inner(Rotation::R0, None))).unwrap_err();
-    assert_eq!(f.code, "display_unknown");
-    assert!(f.message.starts_with("the display in use is not known: "));
-    assert!(f.message.contains("the phone gave no number for the display in use"));
+    let inside = inner(Rotation::R0, Some(2));
+    let outside = cover();
+    let selections = [
+        ("nothing known: try the fallbacks in order", None, None, vec![1, 0, 2]),
+        ("explicit choice without an active display", Some(0), None, vec![0]),
+        ("inner display is active", None, Some(&inside), vec![2]),
+        ("cover display is active", None, Some(&outside), vec![1]),
+        ("explicit choice overrides the active display", Some(0), Some(&inside), vec![0]),
+    ];
+    for (story, requested, active, expected) in selections {
+        assert_eq!(candidates(requested, active).unwrap(), expected, "{story}");
+    }
+
+    let unnumbered = inner(Rotation::R0, None);
+    let error = candidates(None, Some(&unnumbered)).unwrap_err();
+    assert_eq!(error.code, "display_unknown");
+    assert!(error.message.starts_with("the display in use is not known: "));
+    assert!(error.message.contains("the phone gave no number for the display in use"));
 }
 
 #[test]

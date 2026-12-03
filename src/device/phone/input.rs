@@ -462,73 +462,84 @@ mod tests {
         assert!(t.held.is_none());
     }
 
+    const INNER_ID: &str = "123-456-789";
+    const COVER_ID: &str = "987-654-321";
+
+    fn display(id: &str, number: u8, panel: (f64, f64), rotation: Rotation) -> ActiveDisplay {
+        ActiveDisplay { unique_id: id.into(), display_id: Some(number.into()), panel, rotation }
+    }
     fn inner(rot: Rotation) -> ActiveDisplay {
-        ActiveDisplay { unique_id: "123-456-789".into(), display_id: Some(2), panel: (669.0, 951.0), rotation: rot }
+        display(INNER_ID, 2, (669.0, 951.0), rot)
     }
     fn cover() -> ActiveDisplay {
-        ActiveDisplay {
-            unique_id: "987-654-321".into(),
-            display_id: Some(1),
-            panel: (466.0, 678.0),
-            rotation: Rotation::R0,
-        }
+        display(COVER_ID, 1, (466.0, 678.0), Rotation::R0)
     }
     fn canvas(d: ActiveDisplay) -> Canvas {
-        let size = d.screen_size();
-        Canvas { display: Some(d), size, space: Space::Screen }
+        Canvas { size: d.screen_size(), display: Some(d), space: Space::Screen }
     }
 
     // device-protocol.md acceptance 19 and 20.
     #[test]
     fn gestures_aim_at_the_display_in_use() {
-        let products = [
-            ("CoreDevice touchscreen(987-654-321)", 257),
-            ("CoreDevice touchscreen(123-456-789)", 258),
+        let services = [
             ("CoreDevice keyboard", 512),
+            ("CoreDevice touchscreen(123-456-789)", 258),
             ("CoreDevice buttons", 1026),
-            ("CoreDevice avpCustom", 1280),
             ("CoreDevice touchscreenGesture", 1281),
+            ("CoreDevice touchscreen(987-654-321)", 257),
+            ("CoreDevice avpCustom", 1280),
         ];
         let screens: Vec<(String, u64)> =
-            products.iter().filter_map(|(p, s)| touchscreen_of(p).map(|u| (u, *s))).collect();
-        assert_eq!(screens.len(), 2);
-        assert!(several(Some(screens.len()), 0));
-        assert!(!several(Some(1), 2));
-        assert!(!several(None, 0));
-        assert!(several(None, 2));
+            services.iter().filter_map(|(product, service)| touchscreen_of(product).map(|id| (id, *service))).collect();
+        assert_eq!(screens, [(INNER_ID.to_string(), 258), (COVER_ID.to_string(), 257)]);
         assert_eq!(touchscreen_of("CoreDevice touchscreen(nil)").as_deref(), Some("nil"));
 
-        assert_eq!(aim(&screens, Ok(inner(Rotation::R0)), &canvas(inner(Rotation::R0))).unwrap(), 258);
-        assert_eq!(aim(&screens, Ok(cover()), &canvas(cover())).unwrap(), 257);
+        for (touchscreen_count, fallback_count, expected) in
+            [(Some(screens.len()), 0, true), (Some(1), 2, false), (None, 0, false), (None, 2, true)]
+        {
+            assert_eq!(
+                several(touchscreen_count, fallback_count),
+                expected,
+                "touchscreens={touchscreen_count:?}, fallback={fallback_count}"
+            );
+        }
 
-        let mut stranger = cover();
-        stranger.unique_id = "000".into();
-        let e = aim(&screens, Ok(stranger.clone()), &canvas(stranger)).unwrap_err();
-        assert_eq!(e.code, "display_unknown");
-        assert!(e.message.starts_with("the display in use is not known: "));
-        assert!(!e.hint.unwrap().contains("doctor"));
+        for (active, service) in [(inner(Rotation::R0), 258), (cover(), 257)] {
+            let read = canvas(active.clone());
+            assert_eq!(aim(&screens, Ok(active), &read).unwrap(), service);
+        }
+
+        let mut unlisted = cover();
+        unlisted.unique_id = "000".into();
+        let error = aim(&screens, Ok(unlisted.clone()), &canvas(unlisted)).unwrap_err();
+        assert_eq!(error.code, "display_unknown");
+        assert!(error.message.starts_with("the display in use is not known: "));
+        assert!(!error.hint.unwrap().contains("doctor"));
         assert_eq!(aim(&[], Ok(cover()), &canvas(cover())).unwrap_err().code, "display_unknown");
-        assert_eq!(
-            aim(&screens, Err("folding".into()), &canvas(cover())).unwrap_err().message,
-            "the display in use is not known: folding"
-        );
+        let error = aim(&screens, Err("folding".into()), &canvas(cover())).unwrap_err();
+        assert_eq!(error.message, "the display in use is not known: folding");
 
         let changed = |read: Canvas, now: ActiveDisplay| aim(&screens, Ok(now), &read).unwrap_err();
-        let e = changed(canvas(cover()), inner(Rotation::R270));
-        assert_eq!(e.code, "display_changed");
-        assert_eq!(e.outcome, crate::reply::Outcome::NotSent);
+        let unfolded = changed(canvas(cover()), inner(Rotation::R270));
+        assert_eq!(unfolded.code, "display_changed");
+        assert_eq!(unfolded.outcome, crate::reply::Outcome::NotSent);
         assert_eq!(
-            e.message,
+            unfolded.message,
             "the screen was read as 466x678 on display 987-654-321 turned rot0 and is 951x669 on display 123-456-789 turned rot270 now"
         );
-        assert!(e.hint.unwrap().contains("ifa read"));
-        assert_eq!(changed(canvas(inner(Rotation::R0)), inner(Rotation::R270)).code, "display_changed");
-        assert_eq!(changed(canvas(inner(Rotation::R90)), inner(Rotation::R270)).code, "display_changed");
-        let mut twin = inner(Rotation::R0);
-        twin.unique_id = "987-654-321".into();
-        assert_eq!(changed(canvas(twin), cover()).code, "display_changed");
-        let e = changed(Canvas::plain(466.0, 678.0), cover());
-        assert!(e.message.contains("on a display that was not known"));
+        assert!(unfolded.hint.unwrap().contains("ifa read"));
+
+        for earlier in [Rotation::R0, Rotation::R90] {
+            let error = changed(canvas(inner(earlier)), inner(Rotation::R270));
+            assert_eq!(error.code, "display_changed");
+        }
+
+        let mut same_id_other_geometry = inner(Rotation::R0);
+        same_id_other_geometry.unique_id = COVER_ID.into();
+        assert_eq!(changed(canvas(same_id_other_geometry), cover()).code, "display_changed");
+
+        let unidentified = changed(Canvas::plain(466.0, 678.0), cover());
+        assert!(unidentified.message.contains("on a display that was not known"));
     }
 
     struct FakeHost {
