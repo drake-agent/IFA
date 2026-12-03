@@ -19,7 +19,7 @@ use crate::reply::{Fail, Outcome, Res};
 use crate::selector::{Selector, inside, take_regex, take_text};
 use lineup::{
     EndCheck, FIRST_LAG, LineUp, Row, Stride, end_check_with_readings, heading_above, heading_number, line_up,
-    line_up_pinned, next_lag, settle, stride, stride_drag,
+    line_up_pinned, next_lag, same_view, settle, stride, stride_drag,
 };
 
 /// The exact message when the end check cannot line up.
@@ -390,8 +390,12 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
+    /// Keep a reading as evidence. A reread replaces its earlier copy, so
+    /// rereading never pushes other evidence out.
     fn note(&mut self, rows: Vec<Row>) {
-        if self.recent.len() >= RECENT {
+        if let Some(k) = self.recent.iter().position(|r| same_view(r, &rows)) {
+            self.recent.remove(k);
+        } else if self.recent.len() >= RECENT {
             self.recent.remove(0);
         }
         self.recent.push(rows);
@@ -400,6 +404,11 @@ impl Walk<'_> {
     /// `line_up`, a row that could be a fixed control or a moved row placed
     /// by the recent readings; none telling which is a failure, not a guess.
     fn line(&self, prev: &[Row], now: &[Row]) -> Res<LineUp> {
+        // A backwards reading is discarded: its rows need no placing.
+        let plain = line_up(prev, now);
+        if plain.moved.is_some_and(|d| self.behind(d)) {
+            return Ok(plain);
+        }
         let pinned = settle(prev, now, &self.recent).ok_or_else(|| uncertain(FIXED_OR_MOVED))?;
         Ok(line_up_pinned(prev, now, &pinned))
     }
@@ -510,14 +519,14 @@ impl Walk<'_> {
         }
         // The reverse step moved the list a different way from the forward
         // one: where it left each row tells fixed controls from moved rows.
-        let reverse = idents(&rows_on(self.a, &back.screen).0);
-        self.note(reverse.clone());
-        let reverse = [reverse];
+        self.note(idents(&rows_on(self.a, &back.screen).0));
+        // Witnesses: earlier readings and the reverse one, no forward one judged below.
+        let witnesses = self.recent.clone();
         self.step(ctx, &back.screen, down).await?;
         let mut r = self.read(ctx, false).await?;
         for attempt in 0..3 {
             let seen = self.see(&r.screen);
-            match end_check_with_readings(last, &idents(&seen), down, &reverse) {
+            match end_check_with_readings(last, &idents(&seen), down, &witnesses) {
                 EndCheck::New(idx) if idx.is_empty() => return Ok(None),
                 EndCheck::New(idx) => {
                     self.got.add(&seen, &idx);

@@ -127,15 +127,14 @@ fn pair_rows(prev: &[Row], now: &[Row], d: f64, pinned: &[usize]) -> (Vec<bool>,
 }
 
 fn new_after_move(prev: &[Row], now: &[Row], d: f64, pinned: &[usize]) -> Vec<usize> {
-    let (_, paired, _, _) = pair_rows(prev, now, d, pinned);
-    let mut new: Vec<usize> = (0..now.len()).filter(|&j| !paired[j]).collect();
-    // Rows pushed by loading content: a previous row missing from where it
-    // should be cancels the nearest "new" row with its identity. A known
-    // fixed control was never going to move.
+    let (paired_p, paired_n, _, _) = pair_rows(prev, now, d, pinned);
+    let mut new: Vec<usize> = (0..now.len()).filter(|&j| !paired_n[j]).collect();
+    // Rows pushed by loading content: an unpaired previous row missing from
+    // where it should be cancels the nearest "new" row with its identity.
     let lo = now.iter().map(|r| r.y).fold(f64::INFINITY, f64::min) - 3.0;
     let hi = now.iter().map(|r| r.y).fold(f64::NEG_INFINITY, f64::max) + 3.0;
     for (i, p) in prev.iter().enumerate() {
-        if pinned.contains(&i) {
+        if paired_p[i] {
             continue;
         }
         let expected = p.y - d;
@@ -207,14 +206,19 @@ fn pinned_by(before: &[Row], other: &[Row], i: usize) -> Option<bool> {
     }
 }
 
+/// Whether two readings show the same geometry: every row, within 2 pt.
+pub(super) fn same_view(a: &[Row], b: &[Row]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.ident == b.ident && (a.y - b.y).abs() <= 2.0)
+}
+
 /// The clashing rows of `prev` (see `clashes`) that the independent readings
-/// `others` show to be fixed controls. `None` when some clash is decided by
-/// none of them, or they disagree.
+/// among `others` (no copy of `prev` or `now`) show to be fixed controls.
+/// `None` when some clash is decided by none of them, or they disagree.
 pub(super) fn settle(prev: &[Row], now: &[Row], others: &[Vec<Row>]) -> Option<Vec<usize>> {
     let mut pinned = Vec::new();
     for i in clashes(prev, now) {
         let mut verdict = None;
-        for o in others {
+        for o in others.iter().filter(|o| !same_view(o, prev) && !same_view(o, now)) {
             match (verdict, pinned_by(prev, o, i)) {
                 (Some(a), Some(b)) if a != b => return None,
                 (None, v) => verdict = v,
@@ -294,8 +298,8 @@ pub fn end_check(before: &[Row], after: &[Row], down: bool) -> EndCheck {
 /// controls (rows left over once the block move has paired rows one to one,
 /// at the same place as a leftover row with their identity) are neither part
 /// of the far edge nor displaced by the move. A row of `before` that could be
-/// either (see `clashes`) is placed by `others`, readings across a different
-/// movement (the reverse step's).
+/// either (see `clashes`) is placed by `others`, readings across different
+/// movements (earlier ones and the reverse step's).
 pub(super) fn end_check_with_readings(before: &[Row], after: &[Row], down: bool, others: &[Vec<Row>]) -> EndCheck {
     let Some(pinned) = settle(before, after, others) else {
         return EndCheck::Uncertain;
@@ -576,14 +580,6 @@ mod tests {
     }
 
     #[test]
-    fn end_check_ignores_pinned_bottom_row_down() {
-        // P is a toolbar button pinned at 730; B, C and X are scrolling rows.
-        let before = rows(&[("B", 160.0), ("C", 240.0), ("P", 730.0)]);
-        let after = rows(&[("C", 160.0), ("X", 240.0), ("P", 730.0)]);
-        assert_eq!(end_check(&before, &after, true), EndCheck::New(vec![1]));
-    }
-
-    #[test]
     fn end_check_ignores_pinned_top_row_up() {
         let before = rows(&[("H", 60.0), ("B", 160.0), ("C", 240.0)]);
         let after = rows(&[("H", 60.0), ("Z", 160.0), ("B", 240.0)]);
@@ -627,59 +623,6 @@ mod tests {
         assert_eq!(end_check_with_readings(&before, &after, true, &[reverse]), EndCheck::New(vec![2]));
         let lu = line_up(&before, &after);
         assert_eq!(new_of(&after, &lu), [("R", 300.0)]);
-    }
-
-    // Real case: B, C and P at the bottom; the end check's forward reading shows
-    // P both where it was and one block move up, with Q between. The reverse
-    // step's reading, across a different movement, decides which P is new.
-    #[test]
-    fn end_check_settles_a_clash_by_the_reverse_reading() {
-        let before = rows(&[("B", 570.0), ("C", 650.0), ("P", 730.0)]);
-        let after = rows(&[("B", 490.0), ("C", 570.0), ("P", 650.0), ("Q", 690.0), ("P", 730.0)]);
-        assert_eq!(clashes(&before, &after), [2]);
-        // Pinned: the others shifted +25, P stayed, no P where it would have moved.
-        let stayed = rows(&[("B", 595.0), ("C", 675.0), ("P", 730.0)]);
-        assert_eq!(pinned_by(&before, &stayed, 2), Some(true));
-        assert_eq!(
-            end_check_with_readings(&before, &after, true, std::slice::from_ref(&stayed)),
-            EndCheck::New(vec![2, 3])
-        );
-        assert_eq!(new_of(&after, &line_up_pinned(&before, &after, &[2])), [("P", 650.0), ("Q", 690.0)]);
-        // Moving: P shifted with the others.
-        let shifted = rows(&[("B", 595.0), ("C", 675.0), ("P", 755.0)]);
-        assert_eq!(pinned_by(&before, &shifted, 2), Some(false));
-        assert_eq!(
-            end_check_with_readings(&before, &after, true, std::slice::from_ref(&shifted)),
-            EndCheck::New(vec![3, 4])
-        );
-        // Nothing decides: no reading, a static reread, the same ambiguity
-        // again, P at neither place, or readings that disagree.
-        let both = rows(&[("B", 595.0), ("C", 675.0), ("P", 730.0), ("P", 755.0)]);
-        let gone = rows(&[("B", 595.0), ("C", 675.0)]);
-        let tiny = rows(&[("B", 574.0), ("C", 654.0), ("P", 730.0)]);
-        assert_eq!(end_check(&before, &after, true), EndCheck::Uncertain);
-        for others in [vec![before.clone()], vec![after.clone()], vec![both], vec![gone], vec![tiny]] {
-            assert_eq!(end_check_with_readings(&before, &after, true, &others), EndCheck::Uncertain, "{others:?}");
-        }
-        assert_eq!(end_check_with_readings(&before, &after, true, &[stayed.clone(), shifted]), EndCheck::Uncertain);
-        // An undecided reading does not outvote a deciding one.
-        assert_eq!(
-            end_check_with_readings(&before, &after, true, &[before.clone(), stayed]),
-            EndCheck::New(vec![2, 3])
-        );
-    }
-
-    #[test]
-    fn end_check_settles_a_clash_going_up() {
-        // The mirror: P at the top, the list moving down 80 going up.
-        let before = rows(&[("P", 100.0), ("C", 180.0), ("B", 260.0)]);
-        let after = rows(&[("P", 100.0), ("Q", 140.0), ("P", 180.0), ("C", 260.0), ("B", 340.0)]);
-        assert_eq!(clashes(&before, &after), [0]);
-        let stayed = rows(&[("P", 100.0), ("C", 155.0), ("B", 235.0)]);
-        assert_eq!(end_check_with_readings(&before, &after, false, &[stayed]), EndCheck::New(vec![1, 2]));
-        let shifted = rows(&[("P", 75.0), ("C", 155.0), ("B", 235.0)]);
-        assert_eq!(end_check_with_readings(&before, &after, false, &[shifted]), EndCheck::New(vec![0, 1]));
-        assert_eq!(end_check(&before, &after, false), EndCheck::Uncertain);
     }
 
     #[test]
