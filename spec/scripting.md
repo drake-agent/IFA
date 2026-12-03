@@ -174,6 +174,56 @@ when no such frame exists. A syntax error reports the line it was found on.
 The four example files are product data; only their names, their non-empty descriptions and that `settings-version`'s
 code contains `launch(` are fixed.
 
+### 1.7 Recording a script (`record-script`)
+
+A person shows a flow once on the phone; ifa saves it as a saved script (§1.6) that `ifa run` and `ifa_run` replay.
+
+- `ifa record-script start [--name <name>]` / MCP `ifa_record_script {action: "start", name?}`; daemon request
+  `record_script {action, name?}`. One recording per daemon, like video `record`'s one slot: a second `start` →
+  `not_sent` `recording_running`. Any CLI or MCP client of the same daemon may stop it. `start` takes one reading
+  (failing as a reading fails) and answers `{state: "recording", name?, screen}` (`screen` = the first screen's title).
+- `ifa record-script stop [--name <name>]` / `{action: "stop", name?}`: one last reading, then the steps are written to
+  `<config dir>/scripts/<name>.js` (the daemon's config dir) as a new private file (0600), and the answer is
+  `{path, name, known_steps, unknown_steps, skipped_steps}`. The name is `stop`'s, else `start`'s, else
+  `recorded-<YYYYMMDDTHHMMSSmmmZ>` (with `-2`, `-3`… if taken). With no recording → `not_sent` `no_recording`
+  `no script recording to stop`. A name already used by a file → `not_sent` `write_failed` (`path` = that file); nothing
+  is written, the old file is left as it is and the recording keeps running (stop again with another `--name`). `start`
+  refuses a taken name the same way. A name `ifa run` would refuse (§1.6), with surrounding spaces or control
+  characters, or a built-in example's name → `invalid_argument`. Other keys or actions → `invalid_argument`.
+- While recording, the daemon reads the phone every 500 ms between commands (a command in flight is never waited for;
+  a failed reading is skipped), for at most `record_max_secs` (config, default 1800 s); until then the recording keeps
+  the daemon from exiting for idleness. A recording left running longer is no longer read; `stop` still saves it.
+- A screen's **title** is the topmost labelled `header` element (role or trait) of the front app (the first listed
+  app). Two readings differ when the front app, the title, or the value of a switch, text field, search field or
+  secure text field present on both differs; scrolling, focus, the keyboard and other text do not count. A different
+  reading becomes a step only when the next reading agrees with it (settled).
+- Each settled change becomes one step, in this order of precedence:
+  1. A new named front app → `launch(<bundle id>)` (the app's name when no single installed app has it), with
+     `{ restart: true }` the first time that app comes to the front during the recording. The home screen or another
+     system surface coming up is unknown.
+  2. A new title → `tap({"label": <title>, "role": <role>})` on the one element of the screen before whose label is the
+     new title (a row, or a back button); when several carry it, the one button, link, tab, cell or other. None, or
+     still several → unknown.
+  3. The same title: a secure text field's value changed → the comment `// secure field skipped`; one switch's value
+     changed → `tap({label, role: "switch"})`; one text or search field's value changed →
+     `tap({label, role})` then `type(<the field's new value>, { clear: true })`. Several changed → unknown.
+  
+  A step needs a selector that picks one element on its screen (by label, else identifier, with the role); otherwise
+  it is unknown. After a `launch` or a title `tap`, `waitFor({label, role})` on the new screen's title follows (none when
+  it has no title). More typing into the same field keeps only the final text; repeated secure input in the same field
+  gives one comment. The app in front at `start` is the first step: `launch(<app>, { restart: true })` and a wait for
+  its title.
+- An unexplained change is the comment `// unknown step: <title before> → <title after>` (the app's name when a screen
+  has no title, `?` when neither), never a coordinate tap. A script with unknown or skipped steps is still saved; the
+  comments tell the person what to fill in, and replaying it past them is not promised.
+- The file: the first line is the description `// 기록한 흐름: <title> › <title> …` (English: `Recorded flow: …`), then
+  one call or comment per line. Phone strings are written as JSON string and object literals (U+2028/U+2029 escaped),
+  so they stay data when the script runs; comment text is kept on one line (control characters become spaces). Nothing
+  from a secure text field — value or typed text — is written anywhere in the file. `known_steps` counts `launch`, `tap`
+  and `type` steps, `skipped_steps` the secure-field comments, `unknown_steps` the unknown comments.
+- Not recorded: coordinate taps, swipes, pinches, scrolls, keys and buttons as steps; several phones; editing a
+  recorded script.
+
 ---
 
 ## 2. Batch steps
@@ -829,3 +879,18 @@ Actions, keys, typing, geometry:
     `12,300`.
 52. End check: Settings › General at the end, a short forward reading 104 pt back → nothing past the end; a list that
     moves on shows exactly the four rows past the old last row; a smeared reading → cannot be lined up.
+53. Record script, against the fake phone: Settings home → 일반 → 정보 (each settled) gives
+    `launch("com.apple.Preferences", { restart: true })`, taps on 일반 and 정보 each followed by a wait on that title,
+    saved as `<dir>/<name>.js` (0600) with a `기록한 흐름`/`Recorded flow` description; 3 known, 0 unknown.
+54. Replaying that saved script on the fake phone, whose screens follow the replay's own launch and taps, ends on 정보
+    with no error and 3 inputs sent.
+55. A title change no element explains gives exactly one `// unknown step: 설정 → 개인정보` line; a back button labelled
+    with the next title is a tap. A secure text field's changed value gives one `// secure field skipped` and the typed
+    text appears nowhere in the file. More typing into one field keeps only the final text (`type(…, { clear: true })`
+    after a tap on the field); a flipped switch is a tap on it. A screen seen in one reading only is no step.
+56. A label holding quotes, `);`, `//`, a newline and U+2028 stays one JSON string in each line; the file has no raw
+    U+2028.
+57. `stop` with no recording → `no_recording` `no script recording to stop`; a taken name refuses `start` and `stop`
+    with `write_failed`, leaves the old file unchanged and keeps the recording; `stop --name <other>` then saves it;
+    a generated name loads with `ifa run`. Path-like, built-in or space-padded names and unknown actions or keys →
+    `invalid_argument`.
