@@ -288,9 +288,15 @@ impl Adapter {
         Ok(host_port)
     }
 
+    /// Start a packet capture in a new file. An existing file is never
+    /// touched: opening fails with `AlreadyExists` instead.
     #[cfg(feature = "pcap")]
     pub async fn pcap(&mut self, path: impl AsRef<Path>) -> Result<(), std::io::Error> {
-        let mut file = tokio::fs::File::create(path).await?;
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .await?;
         file.write_all(&0xa1b2c3d4_u32.to_le_bytes()).await?;
         file.write_all(&2_u16.to_le_bytes()).await?;
         file.write_all(&4_u16.to_le_bytes()).await?;
