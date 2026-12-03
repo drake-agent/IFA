@@ -136,18 +136,16 @@ pub async fn launch(ctx: &mut Ctx, args: Value) -> Res<Fields> {
 
 pub async fn apps(ctx: &mut Ctx, _args: Value) -> Res<Fields> {
     let list = ctx.session.list_apps(true).await?;
-    let apps: Vec<Value> = list
-        .iter()
-        .map(|a| {
-            json!({
-                "bundle_id": a.bundle_identifier,
-                "name": a.name,
-                "version": a.version,
-                "first_party": a.first_party,
-                "removable": a.removable,
-            })
-        })
-        .collect();
+    let mut apps: Vec<Value> = Vec::new();
+    for app in list.iter() {
+        apps.push(json!({
+            "bundle_id": app.bundle_identifier,
+            "name": app.name,
+            "version": app.version,
+            "first_party": app.first_party,
+            "removable": app.removable,
+        }));
+    }
     let mut f = Fields::new();
     f.insert("count".into(), json!(apps.len()));
     f.insert("apps".into(), Value::Array(apps));

@@ -10,29 +10,32 @@ pub struct Date {
     pub day: u32,
 }
 
-/// Days since 1970-01-01 → date (proleptic Gregorian).
-pub fn date_from_days(days: i64) -> Date {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    Date { year, month, day }
+/// Days in a 400-year Gregorian cycle.
+const CYCLE_DAYS: i128 = 146_097;
+
+/// Days from 1970-01-01 to `year`-`month`-`day`, proleptic Gregorian: the one
+/// calendar formula, in i128 so no i64 year or day count can overflow it.
+fn day_number(year: i64, month: u32, day: u32) -> i128 {
+    let m = i128::from(month);
+    let y = i128::from(year) - i128::from(m <= 2);
+    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + i128::from(day) - 1;
+    era * CYCLE_DAYS + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
 }
 
-/// Date → days since 1970-01-01.
+/// Days since 1970-01-01 → date (proleptic Gregorian).
+pub fn date_from_days(days: i64) -> Date {
+    let days = i128::from(days);
+    // `days / 365.2425` lands within one year of the true year.
+    let est = ((days * 400).div_euclid(CYCLE_DAYS) + 1970) as i64;
+    let year = (est - 1..=est + 1).rev().find(|&y| day_number(y, 1, 1) <= days).unwrap_or(est - 1);
+    let month = (1..=12).rev().find(|&m| day_number(year, m, 1) <= days).unwrap_or(1);
+    Date { year, month, day: (days - day_number(year, month, 1) + 1) as u32 }
+}
+
+/// Date → days since 1970-01-01, saturating at the ends of i64.
 pub fn days_from_date(d: Date) -> i64 {
-    let y = d.year - i64::from(d.month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let m = i64::from(d.month);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(d.day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    day_number(d.year, d.month, d.day).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
 impl Date {
@@ -48,7 +51,7 @@ impl Date {
     }
 
     pub fn minus_days(self, n: i64) -> Date {
-        date_from_days(days_from_date(self) - n)
+        date_from_days(days_from_date(self).saturating_sub(n))
     }
 }
 
