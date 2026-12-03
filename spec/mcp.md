@@ -121,7 +121,7 @@ launch and dnd. The argument parsing of syslog, record and doctor is specified i
 | `ifa_script` | `code` | `code` string (function body), `args` object | Run JavaScript (`scripting.md`). | `outputs`, `logs`, `calls`, `inputs_sent`, `recording`? |
 | `ifa_run` | `name` | `name`, `args` object | Run a saved script by name. Same result as `ifa_script` plus `script`, `source`. | as `ifa_script` |
 | `ifa_scripts` | — | none | List saved scripts (answered by the MCP process, no phone). | `count`, `scripts: [{name, description, source}]` |
-| `ifa_doctor` | — | `no_touch_test` bool (skip the check that scrolls Settings down and back); `fix_wifi` bool (enable Wi-Fi connection/debugging flags over USB, then briefly check network discovery) | Readiness checks. | `cli.md` (`ifa doctor`) |
+| `ifa_doctor` | — | `no_touch_test` bool (omit the Settings scroll test), `fix_wifi` bool (enable the wireless connection and debugging flags over USB, then check network discovery) | Readiness checks. | `cli.md` (`ifa doctor`) |
 
 `?` = present only in the case described in `scripting.md` or the referenced file.
 

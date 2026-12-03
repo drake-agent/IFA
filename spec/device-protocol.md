@@ -165,12 +165,13 @@ route).
 `--udid`, then `IFA_UDID`, then `udid` in `config.toml`, then the only phone usbmuxd lists (USB and Wi-Fi rows of one
 UDID count once). None: `no_device` / `no iPhone is connected`. Several: `multiple_devices` / `<n> iPhones are
 connected` with `devices` (the summarized list). usbmuxd unreachable: `usbmuxd_unreachable`. A `device_selection`
-event is recorded. Hints:
+event is recorded. The hint follows the configured language.
 
-| Code | English hint | Korean hint |
-|---|---|---|
-| `no_device` | `Plug the phone in, or put it on the same LAN and wake it. For a USB-paired phone missing from discovery, verify and save its address with `ifa --udid <UDID> connect --ip <phone IP>`. First time? Run `ifa setup`.` | `폰을 USB로 연결하거나 컴퓨터와 같은 LAN에 두고 화면을 켜 주세요. USB로 신뢰한 폰이 검색되지 않으면 `ifa --udid <UDID> connect --ip <폰 IP>`로 주소를 검증·저장하세요. 처음이라면 `ifa setup`을 실행하세요.` |
-| `multiple_devices` | ``Pick one with `--udid <UDID>` or put `udid = "…"` in ~/.config/ifa/config.toml.`` | ``--udid <UDID>`로 하나를 고르거나 ~/.config/ifa/config.toml에 `udid = "…"`를 적으세요.`` |
+- `no_device` explains the USB and local Wi-Fi connection options. Wake the phone for wireless discovery.
+  On first use, run `ifa setup`. If discovery misses a previously USB-paired phone, register its verified
+  address with `ifa --udid <UDID> connect --ip <phone IP>`.
+- `multiple_devices` asks the caller to choose a phone with `--udid <UDID>` or set `udid` in
+  `~/.config/ifa/config.toml`.
 
 ### 2.7 `ifa devices`
 
@@ -493,18 +494,15 @@ Option `0xE2`, Command `0xE3`. Key-name parsing for the CLI is in `scripting.md`
 
 ### 10.7 Multi-display phones (iPhone Duo)
 
-Only a phone with more than one touchscreen is asked which display is in use (getdisplayinfo, §6.1), once per gesture.
-The gesture goes to the touchscreen whose `uniqueId` matches the active display. It is **not sent** when:
-- the display cannot be told, or no touchscreen belongs to it → `display_unknown` (`not_sent`), message
-  `the display in use is not known: <why>`, hint EN `This phone has two displays and ifa could not tell which one is
-  in use. The phone may be folding or unfolding; wait a moment and try again.` / KO `이 폰은 화면이 둘인데 지금 쓰는 화면을
-  알 수 없습니다. 폰을 접거나 펴는 중일 수 있으니 잠시 뒤 다시 시도하세요.` (this hint never mentions `doctor`);
-- the reading the points came from was on another display, another rotation (rot90 vs rot270 included, though the
-  size is the same), a size differing by more than 0.5 pt, or did not know its display → `display_changed`
-  (`not_sent`), message `the screen was read as <read> and is <now> now` (each `<w>x<h> on display <id> turned
-  <rotN>` or `<w>x<h> on a display that was not known`), hint EN ``The phone was folded, unfolded or turned after the
-  screen was read, or the reading could not tell which display was in use, so nothing was sent. Read it again with
-  `ifa read` and retry.`` / KO ``화면을 읽은 뒤 폰을 접거나 펴거나 돌렸거나, 읽을 때 지금 쓰는 화면을 알 수 없어서 보내지 않았습니다. `ifa read`로 다시 읽고 시도하세요.``
+For each gesture on a phone with multiple touchscreens, IFA queries the active display with `getdisplayinfo`
+(§6.1) and looks up its touchscreen by `uniqueId`. Input fails with outcome `not_sent` in either case below.
+
+- `display_unknown` means IFA could not identify the active display or find its touchscreen. The hint asks
+  the caller to wait for folding or unfolding to finish and retry.
+- `display_changed` reports that the coordinates came from a reading with a different display, rotation,
+  or size, or whose display was unknown. A size difference over 0.5 pt counts, as does a change from
+  rot90 to rot270 at the same size. The message compares the old and new dimensions, display ID (if
+  known), and rotation (if known). Run `ifa read` before retrying the gesture.
 
 Mapping points to report coordinates on such phones (panel vs screen space, rotation): `media.md`.
 
@@ -556,12 +554,11 @@ is never read as the next one's):
   bytes are only promised and reading them waits on that app (from here: stalled past 8 s, then the service answered
   nothing, writes included, for about a minute) — such content is never read. Promised own kinds are resolved with a
   2 s limit (75–124 ms measured); a resolve timeout gives "unknown".
-- Restore: skip for empty text; wait 150 ms; only if the clipboard still holds exactly the typed text (the user may
-  have copied something meanwhile): put back text or the image (by its kind), then read back to confirm; when the
-  original was empty, app content or unknown, set it to empty text. `clipboard_restored` is true only when the
-  clipboard is known to hold what it held before. When it was not restorable the result carries `clipboard_note`
-  (EN `The phone's clipboard held something copied in an app, which cannot be read from here (reading it stalls the
-  phone's clipboard for about a minute), so it could not be put back. The typed text was cleared from the clipboard.`).
+- After a paste, wait 150 ms and compare the clipboard with the inserted text. If it has changed, leave
+  the user's newer copy alone. Otherwise restore the previous text or typed image and verify it with a read.
+  When IFA saved no recoverable item, it clears the pasted text. An originally empty clipboard counts as
+  restored after clearing. For unavailable app content, `clipboard_note` explains the missing original
+  and the roughly one-minute stall that reading app-promised bytes can cause. Empty input skips restoration.
 
 ## 12. App service
 
@@ -648,15 +645,15 @@ doctor have a 15 s limit each.
 
 | # | check | required | Behavior |
 |---|---|---|---|
-| 1 | `pairing` | yes | pair record readable via usbmuxd. Fail action EN `Connect the phone by USB and tap "Trust This Computer" on it.` / KO `USB로 연결하고 폰에서 '이 컴퓨터를 신뢰'를 누르세요.` |
-| 2 | `connection` | yes | route (§2); detail = `usb`/`wifi`, or the error. Fail action EN ``Plug the phone in, or put it on the same LAN and wake its screen. If a USB-paired phone is not discovered, register its address with `ifa --udid <UDID> connect --ip <phone IP>`.`` / KO ``폰을 USB로 연결하거나 컴퓨터와 같은 LAN에 두고 화면을 켜 주세요. USB로 신뢰한 폰이 자동 검색되지 않으면 `ifa --udid <UDID> connect --ip <폰 IP>`로 직접 주소를 등록할 수 있습니다.`` |
-| 3 | `developer_mode` | yes | image mounter `query_developer_mode_status`, else lockdown `DeveloperModeStatus` in `com.apple.security.mac.amfi`. Off: fail, and AMFI reveals the switch in Settings (`auto_fixed` true and detail `the Developer Mode switch was made visible in Settings` when that worked); action EN `Settings → Privacy & Security → Developer Mode → turn on → restart, then enter the passcode.` / KO `설정 → 개인정보 보호 및 보안 → 개발자 모드 → 켜기 → 재시동 후 비밀번호를 입력하세요.` Unknown with a route: `warn`, detail `could not ask the phone; judged by the services below`. No route: `skipped` `phone not reachable`. |
-| 4 | `developer_disk_image` | yes | RSD must offer the accessibility service, `com.apple.coredevice.displayservice`, `com.apple.coredevice.hid.universalhidservice`, `com.apple.coredevice.appservice`. Missing → install (§7), then look again. ok (`auto_fixed` and detail `installed the developer disk image (<source>)` after an install); fail detail `missing services: <list>[; cryptex install failed: …; image mounter: …]` action EN ``Could not install the developer disk image. Check the internet connection (Apple's signing server, GitHub) and run `ifa doctor` again. On a Mac, selecting this phone once in Xcode → Window → Devices and Simulators also works.``; tunnel failure: fail with its message, action EN `Unlock the phone and try again. If it keeps failing, connect by USB.` / KO `폰 잠금을 풀고 다시 시도하세요. 계속 실패하면 USB로 연결하세요.` Skipped when Developer Mode is off or no route. |
+| 1 | `pairing` | yes | Read the pairing record through usbmuxd. On failure, connect over USB and accept the trust prompt on the phone. |
+| 2 | `connection` | yes | Attempt the route from §2 and report `usb`, `wifi`, or the error. The recovery steps cover USB, an awake phone on the same LAN, and direct IP registration for an already paired phone (§2.6). |
+| 3 | `developer_mode` | yes | Query the image mounter first, then `DeveloperModeStatus` in lockdown's `com.apple.security.mac.amfi` domain. When off, ask AMFI to expose the switch and set `auto_fixed` if it succeeds. The user must enable Developer Mode under Settings → Privacy & Security, restart and enter their passcode. An unknown state with an available route gives `warn` and defers to service checks. Without a route the check is `skipped`. |
+| 4 | `developer_disk_image` | yes | Check RSD for the accessibility, display, HID and app services (§7). If any are missing, install the image and query RSD again. On a successful install report its source and set `auto_fixed`. On failure report missing services and available installation errors. The hint covers network access to Apple signing and GitHub, retrying `ifa doctor`, or selecting the phone in Xcode's Devices and Simulators window. A tunnel failure keeps its error and suggests unlocking, then USB. Skip when Developer Mode is off or the phone has no route. |
 | 5 | `wifi` | no | §16.1 (inspected before check 3 so a missing image never prevents wireless setup; listed here) |
 | 6 | `screen_unlocked`, `settings_in_front` | yes | §16.2 |
-| 7 | `accessibility_tree` | yes | a forced reading with more than one element → ok, detail `<n> elements`; else fail, action EN `Make sure the phone's screen is on and try again.` / KO `폰 화면이 켜져 있는지 확인하고 다시 시도하세요.`; skipped `Settings is not in front` |
-| 8 | `touch_input` | yes | scroll Settings down; if the screen changed scroll back up → ok; else try up then down (detail `the first drag did not move the screen; the second did`). Fail detail `the drags were sent but the screen did not move` or the error, action EN `Turn on Settings → Developer → Enable UI Automation and try again. If it still fails, restart the phone.` / KO `설정 → 개발자 → 'UI 자동화 활성화'를 켜고 다시 시도하세요. 그래도 안 되면 폰을 재시동하세요.` Skipped with `--no-touch-test` (detail `--no-touch-test`) or `no accessibility tree`. |
-| 9 | `auto_lock` | no | always `info`, action EN `For long sessions set Settings → Display & Brightness → Auto-Lock → Never. Reading and input stop when the phone locks.` |
+| 7 | `accessibility_tree` | yes | Force a fresh read. More than one element passes and the detail gives the count. On failure ask the user to check that the screen is awake. Skip if Settings is in the background. |
+| 8 | `touch_input` | yes | Scroll Settings down and back. If the first drag leaves the screen unchanged, try the opposite direction. Report which drag moved the screen, an unchanged screen after both attempts, or the input error. On failure, enable UI Automation under Settings → Developer, retry, and restart the phone if needed. Skip for `--no-touch-test` or an unavailable tree. |
+| 9 | `auto_lock` | no | Always `info`. Explain that locking interrupts input and reads. For long sessions the user can choose Never under Settings → Display & Brightness → Auto-Lock. |
 | 10 | `do_not_disturb` | no | `info` only when `ifa dnd on` left DND on (`dnd` in `scripting.md`/`cli.md`) |
 
 ### 16.1 `wifi` check
@@ -743,8 +740,8 @@ Collects an issue attachment without needing a selected or reachable phone; neve
 - Bonjour: `dns-sd -B _apple-mobdev2._tcp local.` for the window; instances from lines with the word `Add` (names
   may contain spaces); up to 8 resolved with `dns-sd -L <instance> _apple-mobdev2._tcp local.` (2 s), endpoint from
   `can be reached at <host>:<port> (interface <n>)`, up to 4 addresses TCP-probed (link-local gets the interface).
-  `note`: `Advertisements may belong to other devices. Absence alone does not identify whether the phone, network, or
-  host blocked discovery.`
+  The report's `note` explains two limits of this observation. A result can identify a different device.
+  An empty result cannot distinguish a phone, network or host discovery problem.
 - Every external command is captured with stdin closed, both outputs drained concurrently, the last 256 KiB kept
   (`stdout_truncated`), killed on timeout keeping partial output, pipes given 1 s after exit (`output_pipes_closed`).
   Host commands (6 s): macOS `sw_vers`, `uname -a`, `ifconfig`, `scutil --nwi`, `scutil --nc list`,
@@ -775,8 +772,10 @@ Fakes: a TCP usbmuxd fixture on `127.0.0.1:<port>` via `USBMUXD_SOCKET_ADDRESS`,
 3. NetworkAddress, families 10, 23 and 30, `fe80::1234` with scope 12 at bytes 24–27, with and without a leading
    `sa_len` byte 28 → `fe80::1234%12`; scope 0 with InterfaceIndex 7 → `%7`; scope 0 and no index → error; any
    input shorter than 28 bytes of an IPv6 family → error.
-4. Wi-Fi addresses `0.0.0.0`, `::`, `224.0.0.251`, `ff02::fb%12`, `fe80::1`, `fe80::1%0`, `192.0.2.1%12`,
-   `fe80::1%name`, `host.local` → rejected; `192.0.2.1`, `2001:db8::1`, `fe80::1234%12` round-trip.
+4. Address parsing accepts numeric IPv4 and global IPv6 addresses, plus link-local IPv6 with a positive
+   numeric scope. Verify round trips using `198.51.100.8`, `2001:db8::20` and `fe80::8%7`. Reject
+   unspecified addresses, multicast, host names, IPv4 with a scope, and link-local IPv6 with an absent,
+   zero or nonnumeric scope.
 5. Candidates for PHONE with rows [OTHER net 192.0.2.2, PHONE net fe80::1%7, PHONE net 192.0.2.1, PHONE USB, PHONE net
    192.0.2.1] and saved 192.0.2.2 → `usb`, `192.0.2.1:usbmuxd`, `fe80::1%7:usbmuxd`, `192.0.2.2:cached_wifi_address`;
    with `IFA_PREFER=wifi` and saved 192.0.2.1 → `192.0.2.1:usbmuxd`, `fe80::1%7:usbmuxd`, `usb`.

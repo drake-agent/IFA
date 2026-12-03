@@ -247,12 +247,16 @@ fast.
 
 ## Acceptance tests
 
-1. A log with filename `/Applications/Preferences.app/Preferences`, level Error, label (`com.apple.settings`, `ui`),
-   image `/System/Library/Frameworks/UIKitCore.framework/UIKitCore`, pid 412, message `tapped row`, device time
-   01:02:03.004005 on 2026-11-19, as seq 7 → exactly `{"seq":7,"time":"2026-11-19T01:02:03.004005Z","pid":412,
-   "process":"Preferences","sender":"UIKitCore","level":"error","subsystem":"com.apple.settings","category":"ui",
-   "message":"tapped row"}`. A Notice log from `/usr/libexec/backboardd` without label → `process` `backboardd`,
-   `level` `notice`, no `subsystem`.
+1. Feed an Error from `/Applications/Meter.app/Meter` with sender image `/opt/ProbeKit`,
+   subsystem `org.example.meter`, category `sample`, pid 73, and message `sensor paused`. At sequence 12
+   and device time 2030-02-03 04:05:06.007008 UTC, check the entire exported object:
+
+   ```json
+   {"message":"sensor paused","level":"error","category":"sample","subsystem":"org.example.meter","process":"Meter","sender":"ProbeKit","pid":73,"time":"2030-02-03T04:05:06.007008Z","seq":12}
+   ```
+
+   A second, unlabeled Notice from `/usr/libexec/backboardd` has process `backboardd`, level `notice`
+   and no subsystem.
 2. A 900-char message → reply has 500 characters and `message_cut: true`; file line has all 900 and no `message_cut`;
    a short message has no `message_cut`; 600 Hangul characters cut to 500 characters.
 3. No filter keeps a SpringBoard debug entry. `process` [Preferences, Papago] + `level` notice: Preferences/notice and

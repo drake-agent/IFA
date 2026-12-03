@@ -195,15 +195,15 @@ new daemon answered at once.
 
 The final failure is `ax_timeout` (`not_sent`), message
 `no accessibility tree within <ms> ms (<empty> empty, <unparsed> not understood)`, field `phone_locked`
-(`true`/`false`/`null`), and hint:
+(`true`/`false`/`null`). The localized hint gives the next action for that reading.
 
-| Case | English hint | Korean hint |
-|---|---|---|
-| locked | `The phone is locked. Unlock it.` | `폰이 잠겨 있습니다. 잠금을 풀어 주세요.` |
-| stall, system UI in front | ``The phone's screen-reading service is not answering, and the home screen or a system panel such as Control Center is in front. Control Center cannot be read while the screen is being recorded. Close it with `ifa button home` or bring an app up with `ifa launch`, then read again; both go out without a reading.`` | ``폰의 화면 읽기 서비스가 응답하지 않습니다. 홈 화면이나 제어 센터 같은 시스템 화면이 앞에 있습니다. 화면 기록 중에는 제어 센터가 읽히지 않습니다. `ifa button home`으로 닫거나 `ifa launch`로 앱을 띄운 뒤 다시 읽으세요. 이 두 명령은 화면을 못 읽어도 나갑니다.`` |
-| stall, restart unhelpful | `The phone's screen-reading service did not answer after a restart either. Lock the phone and unlock it again.` | `폰의 화면 읽기 서비스를 다시 띄워도 응답이 없습니다. 폰을 잠갔다가 다시 풀어 주세요.` |
-| other stall | `The phone's screen-reading service (axauditd) is not answering. The phone is not locked. Try again shortly; ifa restarts that service at most every 2 minutes.` | `폰의 화면 읽기 서비스(axauditd)가 응답하지 않습니다. 폰이 잠긴 것은 아닙니다. 잠시 뒤 다시 시도하세요. ifa가 2분에 한 번까지 그 서비스를 다시 띄웁니다.` |
-| no stall (not understood) | ``The screen-reading answers were not understood. Look with `ifa read --raw`.`` | ``화면 읽기 응답을 이해하지 못했습니다. `ifa read --raw`로 확인하세요.`` |
+| Last observation | Recovery |
+|---|---|
+| Phone locked | Unlock the phone before reading again. |
+| Home screen or a system panel in front | During recording, Control Center can stop answering screen reads. Use `ifa button home` or `ifa launch` to leave it, then read again. Neither command needs a fresh reading. |
+| Restart failed to restore readings | Lock and unlock the phone. |
+| Service stalled on an unlocked phone | Retry shortly. IFA limits restarts of `axauditd` to once every two minutes. |
+| Service replied but the data could not be decoded | Inspect the response with `ifa read --raw`. |
 
 The three stall cases also carry `ax_restart_skipped` (empty string when a restart was tried).
 
@@ -211,11 +211,10 @@ The three stall cases also carry `ax_restart_skipped` (empty string when a resta
 
 A reading taken while an app comes to the front can lack the application frame (size 0). Up to 3 readings are taken
 (forced after the first); if all have no size, the last one gets the size of the last reading that had one. On a phone
-with several displays, the display in use is asked after each reading (`media.md`); when it cannot be told the reading
-still succeeds, without a display, and `ifa read` adds `warning` `{code: "display_unknown", message: "the display in use
-could not be told (<why>); the screen size may be that of the other display", hint}` with hint EN `If the phone is
-folding or unfolding, wait a moment and read again with `ifa read`. Gestures check the display again before they are
-sent, and points from this reading are not sent until the screen is read again.`
+with several displays, IFA also queries the active display after each read (see `media.md`). If that query fails,
+the reading still succeeds. It omits the display and adds a `warning` with code `display_unknown`, a message
+explaining the failure and a localized hint. The reported dimensions may belong to the other display. After a fold
+or unfold, obtain fresh coordinates with `ifa read`. Gestures check the active display again before sending input.
 
 ## 5. Building the element list
 
