@@ -18,13 +18,25 @@ use crate::reply::Fields;
 use crate::reply::{Fail, Outcome, Res};
 use crate::selector::{Selector, inside, take_regex, take_text};
 use lineup::{
-    EndCheck, FIRST_LAG, LineUp, Row, Stride, end_check, heading_above, heading_number, line_up, next_lag, stride,
-    stride_drag,
+    EndCheck, FIRST_LAG, LineUp, Row, Stride, end_check_with_readings, heading_above, heading_number, line_up,
+    line_up_pinned, next_lag, settle, stride, stride_drag,
 };
 
 /// The exact message when the end check cannot line up.
 pub const UNCERTAIN: &str =
     "at the end of the list, the screen could not be lined up with what was read; rows may be missing or repeated";
+
+/// The message when no reading tells a fixed control from a scrolling row
+/// with its identity.
+pub const FIXED_OR_MOVED: &str = "a row could be a fixed control or a scrolling row with the same identity, and no reading told which; rows may be missing or repeated";
+
+/// How many recent readings are kept as evidence of what stays in place.
+const RECENT: usize = 6;
+
+fn uncertain(message: &'static str) -> Fail {
+    Fail::unknown(crate::codes::LIST_UNCERTAIN, message)
+        .hint(t("목록을 한 번 더 읽어 보세요.", "Run it again; the list may read cleanly the next time."))
+}
 
 /// How one column is read.
 #[derive(Debug, Clone)]
@@ -373,9 +385,33 @@ struct Walk<'a> {
     /// from, held while readings that show the list moved backwards are
     /// discarded.
     held: Option<Vec<Row>>,
+    /// The rows of the latest readings, oldest first (at most `RECENT`).
+    recent: Vec<Vec<Row>>,
 }
 
 impl Walk<'_> {
+    /// Only identical measurements are interchangeable as evidence of a small movement.
+    fn note(&mut self, rows: Vec<Row>) {
+        if let Some(k) = self.recent.iter().position(|r| *r == rows) {
+            self.recent.remove(k);
+        } else if self.recent.len() >= RECENT {
+            self.recent.remove(0);
+        }
+        self.recent.push(rows);
+    }
+
+    /// `line_up`, a row that could be a fixed control or a moved row placed
+    /// by the recent readings; none telling which is a failure, not a guess.
+    fn line(&self, prev: &[Row], now: &[Row]) -> Res<LineUp> {
+        // A backwards reading is discarded: its rows need no placing.
+        let plain = line_up(prev, now);
+        if plain.moved.is_some_and(|d| self.behind(d)) {
+            return Ok(plain);
+        }
+        let pinned = settle(prev, now, &self.recent).ok_or_else(|| uncertain(FIXED_OR_MOVED))?;
+        Ok(line_up_pinned(prev, now, &pinned))
+    }
+
     async fn read(&self, ctx: &mut Ctx, force: bool) -> Res<Reading> {
         let fresh = if force { Fresh::Force } else { Fresh::MaxAge(crate::env::reuse()) };
         ctx.session.reading(fresh, self.full, Default::default()).await
@@ -392,6 +428,7 @@ impl Walk<'_> {
             });
         }
         self.got.remember(self.a, &seen, &headings);
+        self.note(idents(&seen));
         seen
     }
 
@@ -430,19 +467,19 @@ impl Walk<'_> {
     /// `None`: the list moved backwards; nothing is collected and the last
     /// reading collected from stays the baseline. Else the rows collected,
     /// lined up against that baseline.
-    fn take(&mut self, prev: &[Seen], seen: &[Seen], lu: LineUp) -> Option<usize> {
+    fn take(&mut self, prev: &[Seen], seen: &[Seen], lu: LineUp) -> Res<Option<usize>> {
         if lu.moved.is_some_and(|d| self.behind(d)) {
             self.held.get_or_insert_with(|| idents(prev));
-            return None;
+            return Ok(None);
         }
         let new = match self.held.take() {
             None => lu.new,
             Some(base) => {
-                let lb = line_up(&base, &idents(seen));
+                let lb = self.line(&base, &idents(seen))?;
                 if lb.moved.is_some_and(|d| self.behind(d)) {
                     // Forward again, but not yet past the baseline.
                     self.held = Some(base);
-                    return Some(0);
+                    return Ok(Some(0));
                 }
                 if lb.shared {
                     lb.new
@@ -463,7 +500,7 @@ impl Walk<'_> {
                 }
             }
         };
-        Some(self.got.add(seen, &new))
+        Ok(Some(self.got.add(seen, &new)))
     }
 
     /// The end check. `None` = the end of the list; else the reading to go on from.
@@ -479,11 +516,15 @@ impl Walk<'_> {
                 return Ok(None);
             }
         }
+        // The reverse movement can distinguish fixed controls from scrolling rows.
+        self.note(idents(&rows_on(self.a, &back.screen).0));
+        // Witnesses: earlier readings and the reverse one, no forward one judged below.
+        let witnesses = self.recent.clone();
         self.step(ctx, &back.screen, down).await?;
         let mut r = self.read(ctx, false).await?;
         for attempt in 0..3 {
             let seen = self.see(&r.screen);
-            match end_check(last, &idents(&seen), down) {
+            match end_check_with_readings(last, &idents(&seen), down, &witnesses) {
                 EndCheck::New(idx) if idx.is_empty() => return Ok(None),
                 EndCheck::New(idx) => {
                     self.got.add(&seen, &idx);
@@ -493,8 +534,7 @@ impl Walk<'_> {
                 EndCheck::Uncertain => break,
             }
         }
-        Err(Fail::unknown(crate::codes::LIST_UNCERTAIN, UNCERTAIN)
-            .hint(t("목록을 한 번 더 읽어 보세요.", "Run it again; the list may read cleanly the next time.")))
+        Err(uncertain(UNCERTAIN))
     }
 
     async fn walk(&mut self, ctx: &mut Ctx) -> Res<&'static str> {
@@ -557,7 +597,7 @@ impl Walk<'_> {
                 // of its last rows (Settings on an iPhone with iOS 27).
                 self.step(ctx, &screen, a.down).await?;
                 let (seen, s) = self.settled(ctx).await?;
-                let lu = line_up(&idents(&prev), &idents(&seen));
+                let lu = self.line(&idents(&prev), &idents(&seen))?;
                 // Progress is a never-collected identity on a forward or still
                 // reading, or any row added past the baseline (so repeated
                 // labels in real scrolling content can advance).
@@ -565,7 +605,7 @@ impl Walk<'_> {
                 // baseline and the loop carries on within max_scrolls.
                 let back = lu.moved.is_some_and(|d| self.behind(d));
                 let fresh = !back && !self.got.never_collected(&seen, a.down).is_empty();
-                let added = self.take(&prev, &seen, lu).is_some_and(|n| n > 0);
+                let added = self.take(&prev, &seen, lu)?.is_some_and(|n| n > 0);
                 ended = !back && !fresh && !added && !short;
                 prev = seen;
                 screen = s;
@@ -587,7 +627,7 @@ impl Walk<'_> {
             }
             let mut r = self.read(ctx, false).await?;
             let mut seen = self.see(&r.screen);
-            let mut lu = line_up(&idents(&prev), &idents(&seen));
+            let mut lu = self.line(&idents(&prev), &idents(&seen))?;
             if let Stride::Travel(tr) = plan
                 && !lu.shared
                 && !prev.is_empty()
@@ -599,14 +639,14 @@ impl Walk<'_> {
                 self.lag += 40.0;
                 r = self.read(ctx, false).await?;
                 seen = self.see(&r.screen);
-                lu = line_up(&idents(&prev), &idents(&seen));
+                lu = self.line(&idents(&prev), &idents(&seen))?;
             }
             if let (Stride::Travel(tr), Some(d)) = (plan, lu.moved)
                 && !self.behind(d)
             {
                 self.lag = next_lag(tr, d, a.down);
             }
-            match self.take(&prev, &seen, lu) {
+            match self.take(&prev, &seen, lu)? {
                 None => {
                     barren += 1;
                     fixed_next = true;
@@ -631,6 +671,7 @@ pub async fn run(ctx: &mut Ctx, args: Value) -> Res<Fields> {
         lag: FIRST_LAG,
         edge: None,
         held: None,
+        recent: Vec::new(),
     };
     let ended = match w.walk(ctx).await {
         Ok(e) => e,

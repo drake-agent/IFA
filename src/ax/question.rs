@@ -2,7 +2,7 @@
 
 use plist::Value as P;
 
-use crate::ax::archive::write::{archive, class, dict, uid};
+use crate::ax::archive::write::{Builder, archive, class, dict, uid};
 
 fn int(v: u64) -> P {
     P::Integer(v.into())
@@ -37,11 +37,9 @@ pub fn attribute_request(key: (i64, u64), attribute: u32) -> Vec<u8> {
         class(&["AXPTranslationObject", "NSObject"]),
         class(&["AXPTranslatorRequest", "NSObject"]),
     ]);
-    archive(vec![
-        P::String("$null".into()),
-        dict(vec![("NS.data", P::Data(inner)), ("$class", uid(2))]),
-        class(&["NSMutableData", "NSData", "NSObject"]),
-    ])
+    let mut outer = Builder::new();
+    outer.instance(&["NSMutableData", "NSData", "NSObject"], vec![("NS.data", P::Data(inner))]);
+    outer.finish()
 }
 
 #[cfg(test)]

@@ -50,14 +50,15 @@ impl Frame {
 
     /// The first NAL of a type, if any.
     pub fn first_of(&self, kind: u8) -> Option<&[u8]> {
-        self.nals.iter().find(|n| nal_type(n) == kind).map(Vec::as_slice)
+        self.nals.iter().find_map(|n| (nal_type(n) == kind).then_some(n.as_slice()))
     }
 
     /// The MP4 sample: every NAL but VPS, SPS, PPS and AUD, each behind a
     /// 4-byte big-endian length.
     pub fn sample(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        for n in self.nals.iter().filter(|n| !(VPS..=AUD).contains(&nal_type(n))) {
+        let kept = || self.nals.iter().filter(|n| !(VPS..=AUD).contains(&nal_type(n)));
+        let mut out = Vec::with_capacity(kept().map(|n| 4 + n.len()).sum::<usize>());
+        for n in kept() {
             out.extend_from_slice(&(n.len() as u32).to_be_bytes());
             out.extend_from_slice(n);
         }

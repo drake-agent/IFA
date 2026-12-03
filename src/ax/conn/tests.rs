@@ -189,7 +189,7 @@ async fn full_reading_merges_the_second_pass() {
     quiet_window_peer(log.clone(), tx.clone(), false, true);
     let r = conn.read(Fresh::Force, true, BuildOptions::default()).await.unwrap();
     assert!(r.full);
-    assert!(r.screen.elements.iter().any(|e| e.identifier.as_deref() == Some("Equals")));
+    assert!(r.screen.elements.iter().any(|e| e.identifier.as_deref() == Some("pad.19")));
     assert_eq!(log.requests().len(), 1);
 }
 

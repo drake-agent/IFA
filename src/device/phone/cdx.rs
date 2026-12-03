@@ -23,25 +23,29 @@ pub const STOP_ACTION: &str = "com.apple.coredevice.action.mediastreamstop";
 
 /// The invocation dictionary.
 pub fn envelope(feature: &str, input: Dictionary, action: Option<&str>) -> Dictionary {
-    let mut version = Dictionary::new();
-    version.insert("originalComponentsCount".into(), XPCObject::Int64(2));
-    version.insert("components".into(), XPCObject::Array(vec![XPCObject::UInt64(629), XPCObject::UInt64(3)]));
-    version.insert("stringValue".into(), XPCObject::String("629.3".into()));
-    let mut req = Dictionary::new();
-    req.insert(
-        "CoreDevice.CoreDeviceDDIProtocolVersion".into(),
-        XPCObject::Int64(if action.is_some() { 2 } else { 0 }),
-    );
-    req.insert("CoreDevice.action".into(), XPCObject::Dictionary(Dictionary::new()));
-    req.insert("CoreDevice.coreDeviceVersion".into(), XPCObject::Dictionary(version));
-    req.insert("CoreDevice.deviceIdentifier".into(), XPCObject::String(uuid::Uuid::new_v4().to_string()));
-    req.insert("CoreDevice.featureIdentifier".into(), XPCObject::String(feature.into()));
-    req.insert("CoreDevice.input".into(), XPCObject::Dictionary(input));
-    req.insert("CoreDevice.invocationIdentifier".into(), XPCObject::String(uuid::Uuid::new_v4().to_string()));
-    if let Some(a) = action {
-        req.insert("CoreDevice.actionIdentifier".into(), XPCObject::String(a.into()));
+    fn dict<'a>(entries: impl IntoIterator<Item = (&'a str, XPCObject)>) -> Dictionary {
+        entries.into_iter().map(|(key, value)| (key.to_string(), value)).collect()
     }
-    req
+    let text = |s: &str| XPCObject::String(s.into());
+    let uuid = || XPCObject::String(uuid::Uuid::new_v4().to_string());
+    let version = dict([
+        ("originalComponentsCount", XPCObject::Int64(2)),
+        ("components", XPCObject::Array(vec![XPCObject::UInt64(629), XPCObject::UInt64(3)])),
+        ("stringValue", text("629.3")),
+    ]);
+    dict(
+        [
+            ("CoreDevice.CoreDeviceDDIProtocolVersion", XPCObject::Int64(if action.is_some() { 2 } else { 0 })),
+            ("CoreDevice.action", XPCObject::Dictionary(Dictionary::new())),
+            ("CoreDevice.coreDeviceVersion", XPCObject::Dictionary(version)),
+            ("CoreDevice.deviceIdentifier", uuid()),
+            ("CoreDevice.featureIdentifier", text(feature)),
+            ("CoreDevice.input", XPCObject::Dictionary(input)),
+            ("CoreDevice.invocationIdentifier", uuid()),
+        ]
+        .into_iter()
+        .chain(action.map(|a| ("CoreDevice.actionIdentifier", text(a)))),
+    )
 }
 
 /// The result of an answer: `CoreDevice.output`, else the error's text.

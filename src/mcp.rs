@@ -35,15 +35,22 @@ pub fn offered(filter: Option<&str>) -> Vec<&'static str> {
 /// Serve until stdin ends.
 pub async fn serve(udid: &str, filter: Option<&str>) -> Result<(), String> {
     let server = Server { udid: udid.to_string(), tools: offered(filter) };
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut input = BufReader::new(tokio::io::stdin());
     let mut stdout = tokio::io::stdout();
-    while let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        // Reading zero bytes means stdin has closed.
+        if input.read_line(&mut line).await.map_err(|e| e.to_string())? == 0 {
+            break;
+        }
+        // Trim only to recognise a blank line; the parser gets every byte of
+        // the rest, so whitespace JSON does not allow is a parse error.
         if line.trim().is_empty() {
             continue;
         }
         if let Some(reply) = server.handle_line(&line).await {
-            let mut text = reply.to_string();
-            text.push('\n');
+            let text = format!("{reply}\n");
             stdout.write_all(text.as_bytes()).await.map_err(|e| e.to_string())?;
             stdout.flush().await.map_err(|e| e.to_string())?;
         }
@@ -56,12 +63,21 @@ pub struct Server {
     pub tools: Vec<&'static str>,
 }
 
+/// A JSON-RPC 2.0 response with `body` under `key` (`result` or `error`).
+fn rpc_response(id: Value, key: &str, body: Value) -> Value {
+    let mut m = Map::new();
+    m.insert("jsonrpc".into(), Value::from("2.0"));
+    m.insert("id".into(), id);
+    m.insert(key.into(), body);
+    Value::Object(m)
+}
+
 fn rpc_error(id: Value, code: i64, message: &str) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+    rpc_response(id, "error", json!({"code": code, "message": message}))
 }
 
 fn rpc_result(id: Value, result: Value) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "result": result})
+    rpc_response(id, "result", result)
 }
 
 impl Server {
@@ -203,9 +219,17 @@ mod tests {
         assert_eq!(a, json!({"code": "return 1", "args": {"n": 2}}));
         let (_, a) = forward_request("ifa_script", json!({"script": "return 2"})).unwrap();
         assert_eq!(a["code"], "return 2");
-        let (_, a) = forward_request("ifa_script", json!({"code": "a", "script": "b"})).unwrap();
-        assert_eq!(a["code"], "a");
-        for bad in [json!({}), json!({"code": 1}), json!({"code": "x", "args": [1]})] {
+        // `code` takes precedence when both spellings are given.
+        let both = json!({"script": "return 'old'", "code": "return 'new'"});
+        let (_, a) = forward_request("ifa_script", both).unwrap();
+        assert_eq!(a["code"], "return 'new'");
+        let bad_inputs = [
+            json!({"args": {"n": 1}}),
+            json!({"code": false}),
+            json!({"code": 7, "script": "return 7"}),
+            json!({"script": "return 1", "args": ["n"]}),
+        ];
+        for bad in bad_inputs {
             let e = forward_request("ifa_script", bad).unwrap_err();
             assert_eq!(e.code, "invalid_argument");
         }

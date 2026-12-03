@@ -364,32 +364,33 @@ fn syslog(v: &Value, out: &mut Vec<String>) {
     }
 }
 
-/// Keys printed for every other command, in this order.
-const PLAIN_KEYS: &[&str] = &[
-    "screen_changed",
-    "foreground",
-    "found",
-    "scrolls",
-    "value",
-    "clipboard_restored",
-    "path",
-    "state",
-    "duration_s",
-    "frames",
-    "lost_packets",
-    "stopped",
-    "on",
-    "focus",
-    "set_by_ifa",
+/// Keys printed for every other command, in this order. The flag marks the
+/// keys `type` leaves off this line because its own detail line shows them.
+const PLAIN_KEYS: &[(&str, bool)] = &[
+    ("screen_changed", true),
+    ("foreground", false),
+    ("found", false),
+    ("scrolls", false),
+    ("value", true),
+    ("clipboard_restored", false),
+    ("path", false),
+    ("state", false),
+    ("duration_s", false),
+    ("frames", false),
+    ("lost_packets", false),
+    ("stopped", false),
+    ("on", false),
+    ("focus", false),
+    ("set_by_ifa", false),
 ];
 
 fn plain(cmd: &str, v: &Value, out: &mut Vec<String>) {
     let mut line = String::from("✓");
-    for k in PLAIN_KEYS {
-        if cmd == "type" && matches!(*k, "value" | "screen_changed") {
+    for &(k, shown_by_type) in PLAIN_KEYS {
+        if shown_by_type && cmd == "type" {
             continue;
         }
-        if let Some(x) = v.get(*k).filter(|x| !x.is_null()) {
+        if let Some(x) = v.get(k).filter(|x| !x.is_null()) {
             line.push_str(&format!("  {k}={}", bare(x)));
         }
     }
@@ -413,8 +414,13 @@ mod tests {
 
     #[test]
     fn tap_with_element() {
-        let v = json!({"ok":true,"element":{"role":"search_field","value":"검색"},"elapsed_ms":5});
-        assert_eq!(render("tap", &v), "✓  element=\"검색\"  5 ms");
+        // Without a label the element is named by its value.
+        let v = json!({"ok": true, "screen_changed": false,
+            "element": {"role": "cell", "value": "Réglages"}, "elapsed_ms": 12});
+        assert_eq!(render("tap", &v), "✓  screen_changed=false  element=\"Réglages\"  12 ms");
+        // A label wins over value and role; no elapsed time adds nothing.
+        let v = json!({"ok": true, "element": {"role": "button", "label": "Envoyer", "value": "x"}});
+        assert_eq!(render("tap", &v), "✓  element=\"Envoyer\"");
     }
 
     #[test]
@@ -463,13 +469,14 @@ mod tests {
             render("doctor", &v),
             format!("✓ {:<22} required\n! {:<22} recommended  (d)\n    → do it\nnot ready", "pairing", "wifi")
         );
-        let s = json!({"ok": true, "state": "running", "seen": 5000, "kept": 1234, "unparsed": 0,
-            "buffer": {"entries": 1234, "bytes": 699_392, "max_entries": 100000, "max_bytes": 67_108_864,
-                       "evicted": 0, "oldest_seq": 1, "newest_seq": 1234}, "elapsed_ms": 3});
+        // A ring that has already dropped its oldest entries.
+        let s = json!({"ok": true, "state": "running", "seen": 9000, "kept": 2055, "unparsed": 2,
+            "buffer": {"entries": 2048, "bytes": 524_288, "max_entries": 50000, "max_bytes": 13_107_200,
+                "evicted": 7, "oldest_seq": 8, "newest_seq": 2055}, "elapsed_ms": 1});
         let text = render("syslog", &s);
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[0], "✓ syslog running  seen 5000  kept 1234  unparsed 0");
-        assert_eq!(lines[1], "  buffer 1234/100000 entries, 683 KiB of 64.0 MiB, seq 1 to 1234, 0 evicted");
+        assert_eq!(lines[0], "✓ syslog running  seen 9000  kept 2055  unparsed 2");
+        assert_eq!(lines[1], "  buffer 2048/50000 entries, 512 KiB of 12.5 MiB, seq 8 to 2055, 7 evicted");
         assert_eq!(render("syslog", &json!({"ok": true, "state": "none"})), "✓ syslog: no capture");
     }
 

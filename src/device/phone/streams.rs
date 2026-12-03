@@ -48,13 +48,11 @@ type Indigo = IndigoHidClient<Box<dyn ReadWrite>>;
 /// What Xcode's device window sends about itself.
 pub fn call_info() -> CallInfoBlob {
     CallInfoBlob {
-        call_id: 0,
         client_version: 1,
         device_type: "Mac17,7".into(),
         framework_version: "2205.3.1".into(),
         os_version: "25F71".into(),
-        device_name: None,
-        audio_device_uid: None,
+        ..Default::default()
     }
 }
 

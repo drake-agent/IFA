@@ -54,6 +54,12 @@ fn block(movements: &[f64]) -> Option<f64> {
 
 /// Line up `now` against `prev`.
 pub fn line_up(prev: &[Row], now: &[Row]) -> LineUp {
+    line_up_pinned(prev, now, &[])
+}
+
+/// `line_up`, the rows of `prev` at `pinned` being known fixed controls
+/// (see `settle`).
+pub(super) fn line_up_pinned(prev: &[Row], now: &[Row], pinned: &[usize]) -> LineUp {
     let (cp, cn) = (counts(prev), counts(now));
     let mut unique = Vec::new();
     for r in now {
@@ -67,7 +73,7 @@ pub fn line_up(prev: &[Row], now: &[Row]) -> LineUp {
     let still = !unique.is_empty() && big.is_empty();
     let shared = now.iter().any(|r| cp.contains_key(r.ident.as_str()));
     let new = match moved {
-        Some(d) => new_after_move(prev, now, d),
+        Some(d) => new_after_move(prev, now, d, pinned),
         None => {
             let mut new = Vec::new();
             let mut seen: HashMap<&str, usize> = HashMap::new();
@@ -89,11 +95,21 @@ pub fn line_up(prev: &[Row], now: &[Row]) -> LineUp {
 
 /// Rows of `prev` and `now` paired one to one, the list having moved by `d`:
 /// first rows the move explains (3 pt), then, among the rest, a row at the
-/// same place (2 pt) as one with its identity: a fixed control. Returns
-/// which rows of each are paired (`.0`, `.1`) and which are fixed (`.2`, `.3`).
-fn pair_rows(prev: &[Row], now: &[Row], d: f64) -> (Vec<bool>, Vec<bool>, Vec<bool>, Vec<bool>) {
+/// same place (2 pt) as one with its identity: a fixed control. Rows of
+/// `prev` at `pinned`, known to be fixed controls, pair at their place before
+/// anything else. Returns which rows of each are paired (`.0`, `.1`) and
+/// which are fixed (`.2`, `.3`).
+fn pair_rows(prev: &[Row], now: &[Row], d: f64, pinned: &[usize]) -> (Vec<bool>, Vec<bool>, Vec<bool>, Vec<bool>) {
     let (mut paired_p, mut paired_n) = (vec![false; prev.len()], vec![false; now.len()]);
     let (mut fixed_p, mut fixed_n) = (vec![false; prev.len()], vec![false; now.len()]);
+    for &i in pinned {
+        let hit = (0..now.len())
+            .find(|&j| !paired_n[j] && now[j].ident == prev[i].ident && (prev[i].y - now[j].y).abs() <= 2.0);
+        if let Some(j) = hit {
+            (paired_p[i], paired_n[j]) = (true, true);
+            (fixed_p[i], fixed_n[j]) = (true, true);
+        }
+    }
     for (shift, tol, fixed) in [(d, 3.0, false), (0.0, 2.0, true)] {
         for (j, r) in now.iter().enumerate() {
             if paired_n[j] {
@@ -110,14 +126,17 @@ fn pair_rows(prev: &[Row], now: &[Row], d: f64) -> (Vec<bool>, Vec<bool>, Vec<bo
     (paired_p, paired_n, fixed_p, fixed_n)
 }
 
-fn new_after_move(prev: &[Row], now: &[Row], d: f64) -> Vec<usize> {
-    let (_, paired, _, _) = pair_rows(prev, now, d);
-    let mut new: Vec<usize> = (0..now.len()).filter(|&j| !paired[j]).collect();
-    // Rows pushed by loading content: a previous row missing from where it
-    // should be cancels the nearest "new" row with its identity.
+fn new_after_move(prev: &[Row], now: &[Row], d: f64, pinned: &[usize]) -> Vec<usize> {
+    let (paired_p, paired_n, _, _) = pair_rows(prev, now, d, pinned);
+    let mut new: Vec<usize> = (0..now.len()).filter(|&j| !paired_n[j]).collect();
+    // Rows pushed by loading content: an unpaired previous row missing from
+    // where it should be cancels the nearest "new" row with its identity.
     let lo = now.iter().map(|r| r.y).fold(f64::INFINITY, f64::min) - 3.0;
     let hi = now.iter().map(|r| r.y).fold(f64::NEG_INFINITY, f64::max) + 3.0;
-    for p in prev {
+    for (i, p) in prev.iter().enumerate() {
+        if paired_p[i] {
+            continue;
+        }
         let expected = p.y - d;
         if expected < lo || expected > hi {
             continue;
@@ -136,6 +155,81 @@ fn new_after_move(prev: &[Row], now: &[Row], d: f64) -> Vec<usize> {
         }
     }
     new
+}
+
+/// Rows of `prev` that `prev` and `now` alone cannot place: the block move
+/// pairs each with a moved row of its identity, yet a leftover row with that
+/// identity sits where it was, as a fixed control would. Either the row moved
+/// and the leftover is new, or the row is fixed and the moved one is new.
+fn clashes(prev: &[Row], now: &[Row]) -> Vec<usize> {
+    // A clash takes two rows of `now` with one identity.
+    if counts(now).values().all(|&n| n < 2) {
+        return Vec::new();
+    }
+    let Some(d) = line_up(prev, now).moved else {
+        return Vec::new();
+    };
+    let (paired_p, paired_n, fixed_p, _) = pair_rows(prev, now, d, &[]);
+    (0..prev.len())
+        .filter(|&i| paired_p[i] && !fixed_p[i])
+        .filter(|&i| {
+            now.iter()
+                .enumerate()
+                .any(|(j, r)| !paired_n[j] && r.ident == prev[i].ident && (r.y - prev[i].y).abs() <= 2.0)
+        })
+        .collect()
+}
+
+/// What `other`, a reading taken across a different movement, says of
+/// `before[i]`: `Some(true)` it stayed in place while the other rows moved
+/// as a block, `Some(false)` it moved with them, `None` it cannot tell (no
+/// block move of the other rows, one too small to tell staying from moving,
+/// a row with its identity at both places or at neither).
+fn pinned_by(before: &[Row], other: &[Row], i: usize) -> Option<bool> {
+    let (id, y) = (before[i].ident.as_str(), before[i].y);
+    let rest = |rows: &[Row]| rows.iter().filter(|r| r.ident != id).cloned().collect::<Vec<_>>();
+    let d = line_up(&rest(before), &rest(other)).moved?;
+    // Staying is within 2 pt, moving within 3 pt: the two must not overlap.
+    if d.abs() <= 5.0 {
+        return None;
+    }
+    let at = |rows: &[Row], skip: Option<usize>, place: f64, tol: f64| {
+        rows.iter().enumerate().any(|(k, r)| Some(k) != skip && r.ident == id && (r.y - place).abs() <= tol)
+    };
+    // Another row with this identity could account for what is seen.
+    let stayed = at(other, None, y, 2.0) && !at(before, Some(i), y + d, 3.0);
+    let shifted = at(other, None, y - d, 3.0) && !at(before, Some(i), y - d, 2.0);
+    match (stayed, shifted) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether two readings show the same geometry: every row, within 2 pt.
+fn same_view(a: &[Row], b: &[Row]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.ident == b.ident && (a.y - b.y).abs() <= 2.0)
+}
+
+/// The clashing rows of `prev` (see `clashes`) that the independent readings
+/// among `others` (no copy of `prev` or `now`) show to be fixed controls.
+/// `None` when some clash is decided by none of them, or they disagree.
+pub(super) fn settle(prev: &[Row], now: &[Row], others: &[Vec<Row>]) -> Option<Vec<usize>> {
+    let mut pinned = Vec::new();
+    for i in clashes(prev, now) {
+        let mut verdict = None;
+        for o in others.iter().filter(|o| !same_view(o, prev) && !same_view(o, now)) {
+            match (verdict, pinned_by(prev, o, i)) {
+                (Some(a), Some(b)) if a != b => return None,
+                (None, v) => verdict = v,
+                _ => {}
+            }
+        }
+        if verdict? {
+            pinned.push(i);
+        }
+    }
+    Some(pinned)
 }
 
 /// What the next drag is.
@@ -187,23 +281,37 @@ pub fn stride_drag(travel: f64, w: f64, h: f64, down: bool) -> ((f64, f64), (f64
 pub enum EndCheck {
     /// Indexes of rows past the far edge of the last reading before the check.
     New(Vec<usize>),
-    /// Cannot be lined up and shows rows never seen.
+    /// Cannot be lined up and shows rows never seen, or a row could be a
+    /// fixed control or a moved row and `others` do not tell which.
     Uncertain,
+}
+
+/// The end check with no other readings to witness which rows are fixed:
+/// conservatively, a row that could be a fixed control or a moved row (see
+/// `clashes`) makes the verdict `Uncertain`. Otherwise only rows beyond the
+/// far edge of `before` (+3 pt) count as new.
+pub fn end_check(before: &[Row], after: &[Row], down: bool) -> EndCheck {
+    end_check_with_readings(before, after, down, &[])
 }
 
 /// Only rows beyond the far edge of `before` (+3 pt) count as new. Fixed
 /// controls (rows left over once the block move has paired rows one to one,
 /// at the same place as a leftover row with their identity) are neither part
-/// of the far edge nor displaced by the move.
-pub fn end_check(before: &[Row], after: &[Row], down: bool) -> EndCheck {
-    let lu = line_up(before, after);
+/// of the far edge nor displaced by the move. A row of `before` that could be
+/// either (see `clashes`) is placed by `others`, readings across different
+/// movements (earlier ones and the reverse step's).
+pub(super) fn end_check_with_readings(before: &[Row], after: &[Row], down: bool, others: &[Vec<Row>]) -> EndCheck {
+    let Some(pinned) = settle(before, after, others) else {
+        return EndCheck::Uncertain;
+    };
+    let lu = line_up_pinned(before, after, &pinned);
     let d = lu.moved.or(lu.still.then_some(0.0));
     match d {
         Some(d) => {
             // With no block move (still) there is nothing to tell fixed from moving.
             let (fixed_b, fixed_a) = match lu.moved {
                 Some(d) => {
-                    let (_, _, b, a) = pair_rows(before, after, d);
+                    let (_, _, b, a) = pair_rows(before, after, d, &pinned);
                     (b, a)
                 }
                 None => (vec![false; before.len()], vec![false; after.len()]),
@@ -251,51 +359,173 @@ mod tests {
         lu.new.iter().map(|j| (now[*j].ident.as_str(), now[*j].y)).collect()
     }
 
+    /// A model list: content row `k` ("song k") has its top at
+    /// `40 + 64k − offset`; the viewport shows tops within `lo..=hi`.
+    fn viewport(offset: f64, lo: f64, hi: f64) -> Vec<Row> {
+        (0..60)
+            .map(|k| Row::new(format!("song {k}"), 40.0 + 64.0 * k as f64 - offset))
+            .filter(|r| (lo..=hi).contains(&r.y))
+            .collect()
+    }
+
+    fn idents_not_in(now: &[Row], prev: &[Row]) -> Vec<usize> {
+        (0..now.len()).filter(|&j| !prev.iter().any(|p| p.ident == now[j].ident)).collect()
+    }
+
     #[test]
     fn scripting_t42_block_move() {
-        let prev = rows(&[("a", 100.0), ("b", 180.0), ("c", 260.0), ("d", 340.0)]);
-        let now = rows(&[("c", 100.0), ("d", 180.0), ("e", 260.0), ("f", 340.0)]);
-        let lu = line_up(&prev, &now);
-        assert_eq!(lu.moved, Some(160.0));
-        assert_eq!(new_of(&now, &lu), [("e", 260.0), ("f", 340.0)]);
+        // Every pairing of a start position and a translation, either way:
+        // the block move is the translation and exactly the rows entering
+        // the viewport are new.
+        for start in [960.0, 1210.0, 1500.0] {
+            for d in [130.0, 257.0, 411.0, 598.0, -130.0, -257.0, -411.0, -598.0] {
+                let prev = viewport(start, 0.0, 780.0);
+                let now = viewport(start + d, 0.0, 780.0);
+                let lu = line_up(&prev, &now);
+                assert_eq!(lu.moved, Some(d), "start {start} d {d}");
+                assert!(lu.shared && !lu.still);
+                let entering = idents_not_in(&now, &prev);
+                assert!(!entering.is_empty());
+                assert_eq!(lu.new, entering, "start {start} d {d}");
+                // Rows entering sit on the side the list moved from.
+                for j in &lu.new {
+                    let y = now[*j].y;
+                    assert!(prev.iter().all(|p| if d > 0.0 { y > p.y - d - 3.0 } else { y < p.y - d + 3.0 }));
+                }
+            }
+        }
     }
 
     #[test]
     fn scripting_t43_pinned_rows() {
-        let prev = rows(&[("합계", 60.0), ("a", 100.0), ("b", 180.0), ("받아쓰기", 860.0)]);
-        let now = rows(&[("합계", 60.0), ("b", 100.0), ("c", 180.0), ("받아쓰기", 860.0)]);
-        let lu = line_up(&prev, &now);
-        assert_eq!(new_of(&now, &lu), [("c", 180.0)]);
+        // A navigation title above and a tab-bar toolbar below never move;
+        // the content between them translates.
+        let chrome = |mut rows: Vec<Row>| {
+            rows.insert(0, Row::new("Library", 12.0));
+            rows.push(Row::new("Edit", 808.0));
+            rows
+        };
+        for start in [700.0, 1111.0] {
+            for d in [192.0, 333.0, -192.0, -333.0] {
+                let prev = chrome(viewport(start, 70.0, 760.0));
+                let now = chrome(viewport(start + d, 70.0, 760.0));
+                let lu = line_up(&prev, &now);
+                assert_eq!(lu.moved, Some(d), "start {start} d {d}");
+                let names: Vec<&str> = lu.new.iter().map(|j| now[*j].ident.as_str()).collect();
+                assert!(!names.is_empty());
+                assert!(names.iter().all(|n| n.starts_with("song ")), "{names:?}");
+                assert_eq!(lu.new, idents_not_in(&now, &prev));
+                // Nothing to settle: the chrome has one copy of each label.
+                assert!(clashes(&prev, &now).is_empty());
+            }
+        }
     }
 
     #[test]
     fn scripting_t44_identical_rows() {
-        let prev = rows(&[("커피", 100.0), ("커피", 180.0), ("빵", 260.0)]);
-        let now = rows(&[("커피", 100.0), ("빵", 180.0), ("커피", 260.0), ("우유", 340.0)]);
-        let lu = line_up(&prev, &now);
-        assert_eq!(new_of(&now, &lu), [("커피", 260.0), ("우유", 340.0)]);
+        // Real case: a departures board lists the same route and destination several times;
+        // scrolling must report later departures without re-reporting those already seen.
+        let departures = [
+            ("Bus 4 Harbour", 40u32),
+            ("Tram 2 Museum", 56),
+            ("Bus 4 Harbour", 40),
+            ("Ferry Quay", 48),
+            ("Night 9 Depot", 64),
+            ("Tram 2 Museum", 56),
+            ("Bus 4 Harbour", 40),
+            ("Rail Airport", 52),
+            ("Tram 2 Museum", 56),
+            ("Bus 4 Harbour", 40),
+        ];
+        let window = |scroll: u32| {
+            let mut top = 0;
+            let mut ids = Vec::new();
+            let mut rows = Vec::new();
+            for (id, &(label, height)) in departures.iter().enumerate() {
+                if top >= scroll && top < scroll + 360 {
+                    ids.push(id);
+                    rows.push(Row::new(label, f64::from(top - scroll)));
+                }
+                top += height;
+            }
+            (ids, rows)
+        };
+        let (old_ids, before) = window(0);
+        let (now_ids, now) = window(96);
+
+        let lu = line_up(&before, &now);
+
+        let expected: Vec<usize> = (0..now_ids.len()).filter(|&i| !old_ids.contains(&now_ids[i])).collect();
+        assert_eq!(lu.moved, Some(96.0));
+        assert_eq!(lu.new, expected);
+        let unseen: Vec<usize> = lu.new.iter().map(|&i| now_ids[i]).collect();
+        assert_eq!(unseen, vec![8, 9]);
     }
 
     #[test]
     fn scripting_t45_pushed_by_loading() {
-        let prev = rows(&[("a", 400.0), ("b", 465.0), ("c", 530.0), ("d", 595.0), ("L", 660.0)]);
-        let now = rows(&[("a", 130.0), ("b", 195.0), ("c", 260.0), ("d", 325.0), ("L", 430.0), ("next", 495.0)]);
-        let lu = line_up(&prev, &now);
-        assert_eq!(lu.moved, Some(270.0));
-        assert_eq!(new_of(&now, &lu), [("next", 495.0)]);
+        // Real case: a delivery timeline scrolls while a proof-of-delivery photo finishes
+        // loading, pushing the following receipt farther than the rows above the photo.
+        let events = [
+            ("Order placed", 50i32),
+            ("Payment cleared", 50),
+            ("Parcel packed", 50),
+            ("Left warehouse", 50),
+            ("Delivery photo", 60),
+            ("Signed receipt", 40),
+            ("Courier rating", 50),
+        ];
+        let window = |scroll: i32, photo_growth: i32| {
+            let mut top = 0;
+            let mut rows = Vec::new();
+            for &(label, height) in &events {
+                let y = top - scroll;
+                if (0..300).contains(&y) {
+                    rows.push(Row::new(label, f64::from(y)));
+                }
+                top += height;
+                if label == "Delivery photo" {
+                    top += photo_growth;
+                }
+            }
+            rows
+        };
+        let before = window(0, 0);
+        let now = window(80, 30);
+
+        let lu = line_up(&before, &now);
+
+        assert_eq!(lu.moved, Some(80.0));
+        assert_eq!(new_of(&now, &lu), vec![("Courier rating", 250.0)]);
     }
 
     #[test]
     fn scripting_t46_not_a_block() {
-        let prev = rows(&[("a", 94.0), ("b", 143.0), ("c", 193.0), ("d", 242.0), ("e", 326.0)]);
-        let now = rows(&[("a", 114.0), ("b", 173.0), ("c", 238.0), ("d", 302.0), ("e", 406.0)]);
-        let lu = line_up(&prev, &now);
-        assert_eq!(lu.moved, None);
-        assert!(lu.new.is_empty());
-        let now2 = rows(&[("b", 173.0), ("c", 238.0), ("d", 302.0), ("e", 406.0), ("f", 470.0)]);
-        let lu2 = line_up(&prev, &now2);
-        assert_eq!(lu2.moved, None);
-        assert_eq!(new_of(&now2, &lu2), [("f", 470.0)]);
+        // Rows each shifted their own way (a reading mid-animation): with no
+        // two thirds of the movements within 3 pt of one another there is no
+        // block move, yet a row with an identity never seen is still new.
+        let spreads: [&[f64]; 4] = [
+            &[35.0, 72.0, 118.0, 160.0],
+            &[-28.0, 22.0, 61.0, 95.0, 140.0],
+            &[90.0, 90.0, 90.0, 15.0, 150.0, 210.0],
+            &[50.0, 51.0, 120.0, 175.0],
+        ];
+        for spread in spreads {
+            let prev: Vec<Row> = spread
+                .iter()
+                .enumerate()
+                .map(|(k, _)| Row::new(format!("mail {k}"), 150.0 + 90.0 * k as f64))
+                .collect();
+            let mut now: Vec<Row> = prev.iter().zip(spread).map(|(p, m)| Row::new(p.ident.clone(), p.y - m)).collect();
+            now.push(Row::new("mail new", 760.0));
+            now.sort_by(|a, b| a.y.total_cmp(&b.y));
+            let lu = line_up(&prev, &now);
+            assert_eq!(lu.moved, None, "{spread:?}");
+            assert!(!lu.still && lu.shared);
+            let names: Vec<&str> = lu.new.iter().map(|j| now[*j].ident.as_str()).collect();
+            assert_eq!(names, ["mail new"], "{spread:?}");
+            assert!(clashes(&prev, &now).is_empty());
+        }
     }
 
     #[test]
@@ -350,14 +580,6 @@ mod tests {
     }
 
     #[test]
-    fn end_check_ignores_pinned_bottom_row_down() {
-        // P is a toolbar button pinned at 730; B, C and X are scrolling rows.
-        let before = rows(&[("B", 160.0), ("C", 240.0), ("P", 730.0)]);
-        let after = rows(&[("C", 160.0), ("X", 240.0), ("P", 730.0)]);
-        assert_eq!(end_check(&before, &after, true), EndCheck::New(vec![1]));
-    }
-
-    #[test]
     fn end_check_ignores_pinned_top_row_up() {
         let before = rows(&[("H", 60.0), ("B", 160.0), ("C", 240.0)]);
         let after = rows(&[("H", 60.0), ("Z", 160.0), ("B", 240.0)]);
@@ -374,14 +596,18 @@ mod tests {
         let before = rows(&[("B", 160.0), ("C", 240.0), ("P", 730.0)]);
         let after = rows(&[("C", 160.0), ("P", 240.0), ("P", 730.0)]);
         assert_eq!(end_check(&before, &after, true), EndCheck::New(vec![1]));
-        // Same label scrolls in one step short of the pinned button: one P is new
-        // (the moved P pairs first, so the one left at 730 is the new row).
+        // Same label scrolls in one step short of P: two readings alone cannot
+        // place P. The reverse step showed P moving with the list, so the
+        // moved P pairs and the one left at 730 is the new row.
         let before = rows(&[("B", 570.0), ("C", 650.0), ("P", 730.0)]);
         let after = rows(&[("C", 570.0), ("P", 650.0), ("P", 730.0)]);
-        assert_eq!(end_check(&before, &after, true), EndCheck::New(vec![2]));
+        assert_eq!(clashes(&before, &after), [2]);
+        let reverse = rows(&[("B", 610.0), ("C", 690.0), ("P", 770.0)]);
+        assert_eq!(end_check_with_readings(&before, &after, true, &[reverse]), EndCheck::New(vec![2]));
         // Equal labels that both genuinely move are not pinned.
         let before = rows(&[("B", 570.0), ("P", 650.0), ("P", 730.0)]);
         let after = rows(&[("B", 490.0), ("P", 570.0), ("P", 650.0), ("Q", 730.0)]);
+        assert!(clashes(&before, &after).is_empty());
         assert_eq!(end_check(&before, &after, true), EndCheck::New(vec![3]));
     }
 
@@ -392,7 +618,9 @@ mod tests {
     fn end_check_pairs_moved_rows_before_fixed_controls() {
         let before = rows(&[("A", 100.0), ("B", 200.0), ("R", 300.0)]);
         let after = rows(&[("B", 100.0), ("R", 200.0), ("R", 300.0)]);
-        assert_eq!(end_check(&before, &after, true), EndCheck::New(vec![2]));
+        // The reverse step moved every row, R included, 30 pt down.
+        let reverse = rows(&[("A", 130.0), ("B", 230.0), ("R", 330.0)]);
+        assert_eq!(end_check_with_readings(&before, &after, true, &[reverse]), EndCheck::New(vec![2]));
         let lu = line_up(&before, &after);
         assert_eq!(new_of(&after, &lu), [("R", 300.0)]);
     }

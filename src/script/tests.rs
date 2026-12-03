@@ -32,11 +32,14 @@ impl Fake {
 #[async_trait]
 impl Calls for Fake {
     async fn call(&mut self, cmd: &str, args: Value) -> Value {
-        self.sent.push((cmd.to_string(), args));
-        if let Some(d) = self.delays.get(cmd) {
-            tokio::time::sleep(*d).await;
+        self.sent.push((cmd.to_owned(), args));
+        if let Some(&pause) = self.delays.get(cmd) {
+            tokio::time::sleep(pause).await;
         }
-        self.answers.get(cmd).cloned().unwrap_or_else(|| json!({"ok": true, "outcome": "done", "cmd": cmd}))
+        match self.answers.get(cmd) {
+            Some(scripted) => scripted.clone(),
+            None => json!({"ok": true, "outcome": "done", "cmd": cmd}),
+        }
     }
     async fn front_apps(&mut self) -> Result<(Vec<i64>, Vec<String>, Value), Value> {
         let (p, n) = self.front.clone().unwrap_or_default();
@@ -120,20 +123,27 @@ async fn scripting_t03_call_arguments_and_input_count() {
 
 #[tokio::test]
 async fn scripting_t04_launch_options_pass_unchanged() {
-    let mut fake =
-        Fake::default().answer("launch", json!({"ok": true, "outcome": "done", "foreground": true, "pid": 1}));
-    let code = r#"launch("a.b",{arguments:["-AppleLanguages","(ko)"],environment:{TZ:"UTC"}})"#;
-    go(&mut fake, code, json!({})).await.unwrap();
-    assert_eq!(
-        fake.sent[0].1,
-        json!({"arguments": ["-AppleLanguages", "(ko)"], "environment": {"TZ": "UTC"}, "app": "a.b"})
-    );
+    let options = json!({
+        "arguments": ["-AppleLanguages", "(ko)", "--title", "two words, \"quoted\"", "한글"],
+        "environment": {"TZ": "UTC", "EMPTY": "", "QUERY": "a=b&c=d"}
+    });
+    let script = format!(r#"launch("com.example.notes", {options})"#);
+    let launched = json!({"ok": true, "outcome": "done", "foreground": true, "pid": 41});
+    let mut host = Fake::default().answer("launch", launched);
+
+    go(&mut host, &script, json!({})).await.unwrap();
+
+    let mut expected = options;
+    expected["app"] = json!("com.example.notes");
+    let (command, arguments) = &host.sent[0];
+    assert_eq!(command, "launch");
+    assert_eq!(arguments, &expected);
 }
 
 fn not_found() -> Value {
-    json!({"ok": false, "outcome": "not_sent",
-           "error": {"code": "not_found", "message": "no element matches", "hint": "scroll"},
-           "screen_summary": {"labels": ["a", "b"]}})
+    let error = json!({"code": "not_found", "message": "no element matches", "hint": "scroll"});
+    let screen_summary = json!({"labels": ["a", "b"]});
+    json!({"ok": false, "outcome": "not_sent", "error": error, "screen_summary": screen_summary})
 }
 
 #[tokio::test]

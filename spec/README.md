@@ -67,5 +67,5 @@ stall longer than that, and the accessibility connection then died ("timed out a
 - `acceptance-data/mcp_tools_schema.json` — the 21 MCP tools: names and input schemas, descriptions removed.
 - `acceptance-data/step_kinds.txt` — batch step kind names, in order.
 - `acceptance-data/daemon_budget.txt` — command name → time budget, including the default for an unknown name.
-- `acceptance-data/calculator-initial.bin`, `calculator-additional.bin` — raw accessibility replies captured from an
-  iPhone's Calculator app. `accessibility.md` says what they must decode to.
+- `acceptance-data/calculator-initial.bin`, `calculator-additional.bin` — synthetic initial and additional replies
+  for the calculator practice screen in `accessibility.md`. Regenerate them with `python3 tests/fixtures/make_calculator.py`.

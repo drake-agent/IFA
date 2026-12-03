@@ -233,13 +233,17 @@ fn spawn_daemon(ep: &Endpoint) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // SAFETY: setsid is async-signal-safe and touches no memory of ours.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
+        /// Runs in the forked child just before exec: start a new session so the
+        /// daemon has no controlling terminal and is not hung up with the client's.
+        /// The result of `setsid` is ignored: should it fail, the daemon still
+        /// starts, only in the client's session.
+        fn new_session() -> std::io::Result<()> {
+            // SAFETY: setsid takes no arguments and touches no memory of ours.
+            unsafe { libc::setsid() };
+            Ok(())
         }
+        // SAFETY: `new_session` only calls setsid, which is async-signal-safe.
+        unsafe { cmd.pre_exec(new_session) };
     }
     #[cfg(windows)]
     {

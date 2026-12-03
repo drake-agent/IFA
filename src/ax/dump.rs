@@ -50,7 +50,7 @@ const NOT_RESPONSE: &str = "payload is not a translator response";
 pub(crate) fn get<'a>(d: &'a Decoded, name: &str) -> Option<&'a Decoded> {
     match d {
         Decoded::Object { .. } => d.field(name),
-        Decoded::Dict(pairs) => pairs.iter().find(|(k, _)| k.as_str() == Some(name)).map(|(_, v)| v),
+        Decoded::Dict(pairs) => pairs.iter().find_map(|(k, v)| (k.as_str() == Some(name)).then_some(v)),
         _ => None,
     }
 }
@@ -303,7 +303,7 @@ mod tests {
     use super::fixtures::*;
     use super::*;
 
-    const APP: (i64, u64) = (37894, 11947042753945729747);
+    const APP: (i64, u64) = (611, 9000);
 
     fn dump_of(name: &str) -> Dump {
         match parse_payload(&calculator(name)).unwrap() {

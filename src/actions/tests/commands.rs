@@ -299,26 +299,42 @@ async fn scripting_s4_5_swipe_paths_and_errors() {
 
 #[tokio::test(start_paused = true)]
 async fn scripting_t35_pinch_checks_before_any_phone_contact() {
-    let fake = Fake::showing(screen("지도", 402.0, 874.0, vec![]));
-    let mut c = ctx(&fake);
-    for bad in [
-        json!({}),
-        json!({"scale": 1}),
-        json!({"direction": "out", "scale": 2}),
-        json!({"direction": "sideways"}),
-        json!({"scale": 0.2}),
-        json!({"rotate": 181}),
-        json!({"direction": "in", "at": 7}),
-        json!({"zoom": 2}),
-    ] {
-        let e = actions::pinch(&mut c, bad.clone()).await.unwrap_err();
-        assert_eq!((e.code.as_str(), e.outcome), ("invalid_argument", Outcome::NotSent), "{bad}");
+    let phone = Fake::showing(screen("지도", 402.0, 874.0, vec![]));
+    let mut context = ctx(&phone);
+    let valid = json!({"direction": "out"});
+    let invalid_changes: [(&str, &[&str], Value); 8] = [
+        ("no transformation requested", &["direction"], json!({})),
+        ("scale that changes nothing", &["direction"], json!({"scale": 1})),
+        ("two ways of choosing the scale", &[], json!({"scale": 2})),
+        ("unknown direction", &[], json!({"direction": "sideways"})),
+        ("scale outside its range", &["direction"], json!({"scale": 0.2})),
+        ("rotation outside its range", &["direction"], json!({"rotate": 181})),
+        ("malformed location", &[], json!({"at": 7})),
+        ("unsupported option only", &["direction"], json!({"zoom": 2})),
+    ];
+
+    for (problem, removed, added) in invalid_changes {
+        let mut request = valid.clone();
+        let fields = request.as_object_mut().unwrap();
+        for key in removed {
+            fields.remove(*key);
+        }
+        fields.extend(added.as_object().unwrap().clone());
+
+        let error = actions::pinch(&mut context, request.clone()).await.unwrap_err();
+        assert_eq!(error.code.as_str(), "invalid_argument", "{problem}: {request}");
+        assert_eq!(error.outcome, Outcome::NotSent, "{problem}: {request}");
+        assert_eq!(phone.with(|state| state.phone_reads), 0, "{problem}: {request}");
+        assert!(phone.gestures().is_empty(), "{problem}: {request}");
     }
-    assert_eq!(fake.with(|s| s.phone_reads), 0);
-    let f = actions::pinch(&mut c, json!({"direction": "out", "rotate": -30})).await.unwrap();
-    assert_eq!(f["center"], json!([201.0, 437.0]));
-    assert_eq!((f["scale"].clone(), f["rotate"].clone()), (json!(2.0), json!(-30.0)));
-    assert!(matches!(fake.gestures()[0], Gesture::Pinch { .. }));
+
+    let mut request = valid;
+    request["rotate"] = json!(-30);
+    let reply = actions::pinch(&mut context, request).await.unwrap();
+    assert_eq!(reply["center"], json!([201.0, 437.0]));
+    assert_eq!(reply["scale"], json!(2.0));
+    assert_eq!(reply["rotate"], json!(-30.0));
+    assert!(matches!(&phone.gestures()[..], [Gesture::Pinch { .. }]));
 }
 
 fn list_screen(labels: &[&str]) -> Screen {

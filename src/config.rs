@@ -91,11 +91,13 @@ impl Config {
 
     /// Load from a file. Missing → defaults. Error text: `<path>: <reason>`.
     pub fn load_from(path: &Path) -> Result<Config, String> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Config::parse(&text).map_err(|e| format!("{}: {e}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
-            Err(e) => Err(format!("{}: {e}", path.display())),
-        }
+        let at_path = |reason: &dyn std::fmt::Display| format!("{}: {reason}", path.display());
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+            Err(e) => return Err(at_path(&e)),
+        };
+        Config::parse(&text).map_err(|reason| at_path(&reason))
     }
 
     pub fn path() -> PathBuf {

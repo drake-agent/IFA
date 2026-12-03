@@ -43,328 +43,291 @@ impl Cli {
     }
 }
 
-#[derive(Debug, Subcommand)]
-pub enum Command {
-    /// List connected phones and whether each is ready
-    Devices,
+// Declares the subcommands in one place. Each `Variant => "name"` entry becomes
+// a variant carrying `#[command(name = "name")]` and the matching arm of
+// `name()`. An optional `{ ... }` body makes it a struct variant; a field's
+// `=> (...)` is passed through unchanged as that field's `#[arg(...)]`.
+// Doc comments and other attributes on variants and fields are kept as written.
+macro_rules! commands {
+    (
+        $(#[$enum_meta:meta])*
+        $vis:vis enum $Enum:ident {
+            $(
+                $(#[$meta:meta])*
+                $Variant:ident => $name:literal $({
+                    $(
+                        $(#[$field_meta:meta])*
+                        $field:ident: $ty:ty $(=> ($($arg:tt)*))?
+                    ),* $(,)?
+                })?
+            ),* $(,)?
+        }
+    ) => {
+        $(#[$enum_meta])*
+        $vis enum $Enum {
+            $(
+                $(#[$meta])*
+                #[command(name = $name)]
+                $Variant $({
+                    $(
+                        $(#[$field_meta])*
+                        $(#[arg($($arg)*)])?
+                        $field: $ty,
+                    )*
+                })?,
+            )*
+        }
 
-    /// Check a paired phone at an IP address and remember the address
-    Connect {
-        /// The phone's IP address (link-local IPv6 needs %<interface number>)
-        #[arg(long, required = true, value_parser = parse_ip)]
-        ip: String,
-    },
-
-    /// Collect a diagnostics file to attach to an issue
-    Diagnose {
-        /// Where to write the report (default: a new file in this folder)
-        #[arg(short, long)]
-        output: Option<String>,
-        /// Also watch Wi-Fi discovery
-        #[arg(long)]
-        wifi: bool,
-        /// Seconds to watch Wi-Fi discovery
-        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=300))]
-        duration: u64,
-        /// Seconds the captured ifa command may run
-        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=900))]
-        command_timeout: u64,
-        /// An ifa command to run once and capture
-        #[arg(last = true)]
-        ifa_command: Vec<String>,
-    },
-
-    /// Walk through first-time setup until the phone is ready
-    Setup {
-        /// Turn on the phone's Wi-Fi connection flags over USB
-        #[arg(long)]
-        fix_wifi: bool,
-    },
-
-    /// Check everything ifa needs on the phone
-    Doctor {
-        /// Skip the check that scrolls Settings down and back
-        #[arg(long)]
-        no_touch_test: bool,
-        /// Turn on the phone's Wi-Fi connection flags over USB
-        #[arg(long)]
-        fix_wifi: bool,
-    },
-
-    /// Read the screen's accessibility tree
-    Read {
-        /// Only the front app
-        #[arg(long)]
-        app: bool,
-        /// Include elements that are off screen
-        #[arg(long)]
-        all: bool,
-        /// Wait for identifiers (a little slower)
-        #[arg(long)]
-        full: bool,
-        /// Add every raw attribute
-        #[arg(long)]
-        raw: bool,
-        /// Accept a cached reading at most this many ms old
-        #[arg(long)]
-        max_age: Option<u64>,
-    },
-
-    /// List the elements a selector matches
-    Find {
-        /// What to look for
-        selector: String,
-        /// Include elements that are off screen
-        #[arg(long)]
-        all: bool,
-    },
-
-    /// Tap an element or a point
-    Tap {
-        /// A selector, or a point as x,y
-        target: String,
-        /// Hold for this many ms
-        #[arg(long)]
-        long: Option<u64>,
-        /// Tap twice
-        #[arg(long)]
-        double: bool,
-        /// Do not wait for the screen to settle afterwards
-        #[arg(long)]
-        no_wait: bool,
-    },
-
-    /// Swipe in a direction or between two points
-    Swipe {
-        /// up, down, left, right, or x1,y1,x2,y2
-        direction: String,
-        /// Length of the swipe in ms
-        #[arg(long)]
-        duration: Option<u64>,
-        /// Ease to a stop instead of flicking
-        #[arg(long)]
-        drag: bool,
-    },
-
-    /// Pinch, spread or rotate with two fingers
-    Pinch {
-        /// in or out
-        direction: Option<String>,
-        /// Scale factor (0.25 to 4)
-        #[arg(long)]
-        scale: Option<f64>,
-        /// Rotation in degrees, clockwise (-180 to 180)
-        #[arg(long, allow_negative_numbers = true)]
-        rotate: Option<f64>,
-        /// Centre: a selector or x,y (default: middle of the screen)
-        #[arg(long)]
-        at: Option<String>,
-        /// Length of the gesture in ms
-        #[arg(long)]
-        duration: Option<u64>,
-    },
-
-    /// Scroll once, or until an element shows
-    Scroll {
-        /// up or down
-        direction: String,
-        /// Keep scrolling until this selector is on screen
-        #[arg(long)]
-        until: Option<String>,
-        /// Most scrolls when using --until
-        #[arg(long)]
-        max: Option<u32>,
-    },
-
-    /// Type text into the focused field
-    Type {
-        /// The text to paste
-        #[arg(allow_hyphen_values = true)]
-        text: String,
-        /// Empty the field first
-        #[arg(long)]
-        clear: bool,
-        /// Press Return afterwards
-        #[arg(long)]
-        submit: bool,
-    },
-
-    /// Press a key or a key combination
-    Key {
-        /// Key name or combo
-        key: String,
-    },
-
-    /// Press a hardware button
-    Button {
-        /// home, lock, volume_up or volume_down
-        button: String,
-    },
-
-    /// Launch an app and check it came to the front
-    Launch {
-        /// Bundle id or app name
-        app: String,
-        /// Quit the running app first
-        #[arg(long)]
-        restart: bool,
-        /// An environment variable for the new process (repeatable)
-        #[arg(long, value_name = "K=V")]
-        env: Vec<String>,
-        /// Launch arguments for the new process
-        #[arg(last = true)]
-        arguments: Vec<String>,
-    },
-
-    /// List installed apps
-    Apps,
-
-    /// Save a PNG of the screen
-    Screenshot {
-        /// File to write (default: a new file in this folder)
-        #[arg(short, long)]
-        output: Option<String>,
-    },
-
-    /// Record the screen to MP4
-    Record {
-        /// start, stop or status
-        action: String,
-        /// File to write
-        #[arg(short, long)]
-        output: Option<String>,
-        /// Which display to record
-        #[arg(long)]
-        display: Option<i64>,
-    },
-
-    /// Run a JSON list of steps
-    Batch {
-        /// A JSON file, or - for stdin
-        file: String,
-    },
-
-    /// Run a JavaScript file
-    Script {
-        /// A .js file, or - for stdin
-        file: String,
-        /// An argument for the script (repeatable)
-        #[arg(long = "arg", value_name = "K=V")]
-        arg: Vec<String>,
-    },
-
-    /// Run a saved script by name
-    Run {
-        /// The saved script's name
-        name: String,
-        /// An argument for the script (repeatable)
-        #[arg(long = "arg", value_name = "K=V")]
-        arg: Vec<String>,
-    },
-
-    /// List saved scripts
-    Scripts,
-
-    /// Serve the phone as MCP tools on stdio
-    Mcp {
-        /// Only these tools, comma separated
-        #[arg(long)]
-        tools: Option<String>,
-    },
-
-    /// Turn Do Not Disturb on or off
-    Dnd {
-        /// on, off or status
-        action: String,
-    },
-
-    /// Capture the phone's log in the background
-    Syslog {
-        /// start, read, stop or status
-        action: String,
-        /// Keep entries of this process (repeatable)
-        #[arg(long)]
-        process: Vec<String>,
-        /// Keep entries of this app (repeatable)
-        #[arg(long)]
-        app: Vec<String>,
-        /// Ask the phone for this pid only
-        #[arg(long)]
-        pid: Option<u32>,
-        /// Lowest level kept: debug, info, notice, error, fault
-        #[arg(long)]
-        level: Option<String>,
-        /// Also write entries to this JSON Lines file
-        #[arg(short, long)]
-        output: Option<String>,
-        /// Rotate the file at this many MB
-        #[arg(long)]
-        max_mb: Option<u64>,
-        /// Most entries kept in memory
-        #[arg(long)]
-        buffer_entries: Option<u64>,
-        /// Most MB kept in memory
-        #[arg(long)]
-        buffer_mb: Option<u64>,
-        /// Only entries after this cursor
-        #[arg(long)]
-        after: Option<u64>,
-        /// Only entries whose message matches this regex
-        #[arg(long)]
-        grep: Option<String>,
-        /// Most entries returned
-        #[arg(long)]
-        max: Option<u64>,
-    },
-
-    /// Stop the phone's background daemon
-    Stop,
-
-    /// Run the resident process for a phone
-    #[command(hide = true)]
-    Daemon,
-
-    /// Send a raw command to the daemon
-    #[command(hide = true)]
-    Debug {
-        /// Daemon command name
-        command: String,
-    },
+        impl $Enum {
+            /// The name the command is called by.
+            pub fn name(&self) -> &'static str {
+                match self {
+                    $(Self::$Variant { .. } => $name,)*
+                }
+            }
+        }
+    };
 }
 
-impl Command {
-    /// The name the command is called by.
-    pub fn name(&self) -> &'static str {
-        match self {
-            Command::Devices => "devices",
-            Command::Connect { .. } => "connect",
-            Command::Diagnose { .. } => "diagnose",
-            Command::Setup { .. } => "setup",
-            Command::Doctor { .. } => "doctor",
-            Command::Read { .. } => "read",
-            Command::Find { .. } => "find",
-            Command::Tap { .. } => "tap",
-            Command::Swipe { .. } => "swipe",
-            Command::Pinch { .. } => "pinch",
-            Command::Scroll { .. } => "scroll",
-            Command::Type { .. } => "type",
-            Command::Key { .. } => "key",
-            Command::Button { .. } => "button",
-            Command::Launch { .. } => "launch",
-            Command::Apps => "apps",
-            Command::Screenshot { .. } => "screenshot",
-            Command::Record { .. } => "record",
-            Command::Batch { .. } => "batch",
-            Command::Script { .. } => "script",
-            Command::Run { .. } => "run",
-            Command::Scripts => "scripts",
-            Command::Mcp { .. } => "mcp",
-            Command::Dnd { .. } => "dnd",
-            Command::Syslog { .. } => "syslog",
-            Command::Stop => "stop",
-            Command::Daemon => "daemon",
-            Command::Debug { .. } => "debug",
-        }
+commands! {
+    #[derive(Debug, Subcommand)]
+    pub enum Command {
+        /// List connected phones and whether each is ready
+        Devices => "devices",
+
+        /// Check a paired phone at an IP address and remember the address
+        Connect => "connect" {
+            /// The phone's IP address (link-local IPv6 needs %<interface number>)
+            ip: String => (long, required = true, value_parser = parse_ip),
+        },
+
+        /// Collect a diagnostics file to attach to an issue
+        Diagnose => "diagnose" {
+            /// Where to write the report (default: a new file in this folder)
+            output: Option<String> => (short, long),
+            /// Also watch Wi-Fi discovery
+            wifi: bool => (long),
+            /// Seconds to watch Wi-Fi discovery
+            duration: u64 => (long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=300)),
+            /// Seconds the captured ifa command may run
+            command_timeout: u64 => (long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=900)),
+            /// An ifa command to run once and capture
+            ifa_command: Vec<String> => (last = true),
+        },
+
+        /// Walk through first-time setup until the phone is ready
+        Setup => "setup" {
+            /// Turn on the phone's Wi-Fi connection flags over USB
+            fix_wifi: bool => (long),
+        },
+
+        /// Check everything ifa needs on the phone
+        Doctor => "doctor" {
+            /// Skip the check that scrolls Settings down and back
+            no_touch_test: bool => (long),
+            /// Turn on the phone's Wi-Fi connection flags over USB
+            fix_wifi: bool => (long),
+        },
+
+        /// Read the screen's accessibility tree
+        Read => "read" {
+            /// Only the front app
+            app: bool => (long),
+            /// Include elements that are off screen
+            all: bool => (long),
+            /// Wait for identifiers (a little slower)
+            full: bool => (long),
+            /// Add every raw attribute
+            raw: bool => (long),
+            /// Accept a cached reading at most this many ms old
+            max_age: Option<u64> => (long),
+        },
+
+        /// List the elements a selector matches
+        Find => "find" {
+            /// What to look for
+            selector: String,
+            /// Include elements that are off screen
+            all: bool => (long),
+        },
+
+        /// Tap an element or a point
+        Tap => "tap" {
+            /// A selector, or a point as x,y
+            target: String,
+            /// Hold for this many ms
+            long: Option<u64> => (long),
+            /// Tap twice
+            double: bool => (long),
+            /// Do not wait for the screen to settle afterwards
+            no_wait: bool => (long),
+        },
+
+        /// Swipe in a direction or between two points
+        Swipe => "swipe" {
+            /// up, down, left, right, or x1,y1,x2,y2
+            direction: String,
+            /// Length of the swipe in ms
+            duration: Option<u64> => (long),
+            /// Ease to a stop instead of flicking
+            drag: bool => (long),
+        },
+
+        /// Pinch, spread or rotate with two fingers
+        Pinch => "pinch" {
+            /// in or out
+            direction: Option<String>,
+            /// Scale factor (0.25 to 4)
+            scale: Option<f64> => (long),
+            /// Rotation in degrees, clockwise (-180 to 180)
+            rotate: Option<f64> => (long, allow_negative_numbers = true),
+            /// Centre: a selector or x,y (default: middle of the screen)
+            at: Option<String> => (long),
+            /// Length of the gesture in ms
+            duration: Option<u64> => (long),
+        },
+
+        /// Scroll once, or until an element shows
+        Scroll => "scroll" {
+            /// up or down
+            direction: String,
+            /// Keep scrolling until this selector is on screen
+            until: Option<String> => (long),
+            /// Most scrolls when using --until
+            max: Option<u32> => (long),
+        },
+
+        /// Type text into the focused field
+        Type => "type" {
+            /// The text to paste
+            text: String => (allow_hyphen_values = true),
+            /// Empty the field first
+            clear: bool => (long),
+            /// Press Return afterwards
+            submit: bool => (long),
+        },
+
+        /// Press a key or a key combination
+        Key => "key" {
+            /// Key name or combo
+            key: String,
+        },
+
+        /// Press a hardware button
+        Button => "button" {
+            /// home, lock, volume_up or volume_down
+            button: String,
+        },
+
+        /// Launch an app and check it came to the front
+        Launch => "launch" {
+            /// Bundle id or app name
+            app: String,
+            /// Quit the running app first
+            restart: bool => (long),
+            /// An environment variable for the new process (repeatable)
+            env: Vec<String> => (long, value_name = "K=V"),
+            /// Launch arguments for the new process
+            arguments: Vec<String> => (last = true),
+        },
+
+        /// List installed apps
+        Apps => "apps",
+
+        /// Save a PNG of the screen
+        Screenshot => "screenshot" {
+            /// File to write (default: a new file in this folder)
+            output: Option<String> => (short, long),
+        },
+
+        /// Record the screen to MP4
+        Record => "record" {
+            /// start, stop or status
+            action: String,
+            /// File to write
+            output: Option<String> => (short, long),
+            /// Which display to record
+            display: Option<i64> => (long),
+        },
+
+        /// Run a JSON list of steps
+        Batch => "batch" {
+            /// A JSON file, or - for stdin
+            file: String,
+        },
+
+        /// Run a JavaScript file
+        Script => "script" {
+            /// A .js file, or - for stdin
+            file: String,
+            /// An argument for the script (repeatable)
+            arg: Vec<String> => (long = "arg", value_name = "K=V"),
+        },
+
+        /// Run a saved script by name
+        Run => "run" {
+            /// The saved script's name
+            name: String,
+            /// An argument for the script (repeatable)
+            arg: Vec<String> => (long = "arg", value_name = "K=V"),
+        },
+
+        /// List saved scripts
+        Scripts => "scripts",
+
+        /// Serve the phone as MCP tools on stdio
+        Mcp => "mcp" {
+            /// Only these tools, comma separated
+            tools: Option<String> => (long),
+        },
+
+        /// Turn Do Not Disturb on or off
+        Dnd => "dnd" {
+            /// on, off or status
+            action: String,
+        },
+
+        /// Capture the phone's log in the background
+        Syslog => "syslog" {
+            /// start, read, stop or status
+            action: String,
+            /// Keep entries of this process (repeatable)
+            process: Vec<String> => (long),
+            /// Keep entries of this app (repeatable)
+            app: Vec<String> => (long),
+            /// Ask the phone for this pid only
+            pid: Option<u32> => (long),
+            /// Lowest level kept: debug, info, notice, error, fault
+            level: Option<String> => (long),
+            /// Also write entries to this JSON Lines file
+            output: Option<String> => (short, long),
+            /// Rotate the file at this many MB
+            max_mb: Option<u64> => (long),
+            /// Most entries kept in memory
+            buffer_entries: Option<u64> => (long),
+            /// Most MB kept in memory
+            buffer_mb: Option<u64> => (long),
+            /// Only entries after this cursor
+            after: Option<u64> => (long),
+            /// Only entries whose message matches this regex
+            grep: Option<String> => (long),
+            /// Most entries returned
+            max: Option<u64> => (long),
+        },
+
+        /// Stop the phone's background daemon
+        Stop => "stop",
+
+        /// Run the resident process for a phone
+        #[command(hide = true)]
+        Daemon => "daemon",
+
+        /// Send a raw command to the daemon
+        #[command(hide = true)]
+        Debug => "debug" {
+            /// Daemon command name
+            command: String,
+        },
     }
 }
 
@@ -395,5 +358,34 @@ mod tests {
     fn parser_is_consistent() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn macro_fields_parse_and_name_matches() {
+        let cli = Cli::try_parse_from(["ifa", "tap", "Send", "--double", "--long", "500"]).unwrap();
+        assert_eq!(cli.command.name(), "tap");
+        match cli.command {
+            Command::Tap { target, long, double, no_wait } => {
+                assert_eq!(target, "Send");
+                assert_eq!(long, Some(500));
+                assert!(double);
+                assert!(!no_wait);
+            }
+            other => panic!("parsed as {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["ifa", "diagnose"]).unwrap();
+        match cli.command {
+            Command::Diagnose { duration, command_timeout, wifi, .. } => {
+                assert_eq!(duration, 30);
+                assert_eq!(command_timeout, 120);
+                assert!(!wifi);
+            }
+            other => panic!("parsed as {other:?}"),
+        }
+
+        assert_eq!(Command::Devices.name(), "devices");
+        assert_eq!(Command::Daemon.name(), "daemon");
+        assert_eq!(Command::Key { key: "a".into() }.name(), "key");
     }
 }

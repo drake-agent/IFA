@@ -31,14 +31,11 @@ impl Level {
         }
     }
 
+    /// The lowercase name used in replies and files.
     pub fn name(self) -> &'static str {
-        match self {
-            Level::Debug => "debug",
-            Level::Info => "info",
-            Level::Notice => "notice",
-            Level::Error => "error",
-            Level::Fault => "fault",
-        }
+        // Indexed by declaration order, which is also the filter order.
+        const NAMES: [&str; 5] = ["debug", "info", "notice", "error", "fault"];
+        NAMES[self as usize]
     }
 }
 
