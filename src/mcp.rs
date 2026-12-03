@@ -44,11 +44,12 @@ pub async fn serve(udid: &str, filter: Option<&str>) -> Result<(), String> {
         if input.read_line(&mut line).await.map_err(|e| e.to_string())? == 0 {
             break;
         }
-        let message = line.trim();
-        if message.is_empty() {
+        // Trim only to recognise a blank line; the parser gets every byte of
+        // the rest, so whitespace JSON does not allow is a parse error.
+        if line.trim().is_empty() {
             continue;
         }
-        if let Some(reply) = server.handle_line(message).await {
+        if let Some(reply) = server.handle_line(&line).await {
             let text = format!("{reply}\n");
             stdout.write_all(text.as_bytes()).await.map_err(|e| e.to_string())?;
             stdout.flush().await.map_err(|e| e.to_string())?;

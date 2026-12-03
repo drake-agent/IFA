@@ -102,41 +102,33 @@ fn syslog_list(v: &[String]) -> Value {
     if v.is_empty() { Value::Null } else { json!(v) }
 }
 
-/// `--output`, else the default name when there is one, as an absolute path.
-fn output_path(output: Option<&str>, default: impl FnOnce() -> Option<String>) -> Value {
-    match output.map(str::to_string).or_else(default) {
-        Some(p) => json!(crate::paths::absolute(&p)),
-        None => Value::Null,
-    }
-}
-
 /// The request for a daemon command. `None` for a command that is not one.
 pub fn build(command: &Command, now: std::time::Duration) -> Option<Res<Request>> {
     use crate::paths::absolute;
     let r: Res<Request> = match command {
-        Command::Doctor { no_touch_test, repair } => {
-            Ok(("doctor".to_string(), json!({"no_touch_test": no_touch_test, "fix_wifi": repair.fix_wifi})))
+        Command::Doctor { no_touch_test, fix_wifi } => {
+            Ok(("doctor".to_string(), json!({"no_touch_test": no_touch_test, "fix_wifi": fix_wifi})))
         }
-        Command::Read { app, scope, full, raw, max_age } => Ok((
+        Command::Read { app, all, full, raw, max_age } => Ok((
             "read".to_string(),
-            json!({"app": app, "all": scope.all, "full": full, "raw": raw, "max_age_ms": opt(*max_age)}),
+            json!({"app": app, "all": all, "full": full, "raw": raw, "max_age_ms": opt(*max_age)}),
         )),
-        Command::Find { selector, scope } => Ok(("find".to_string(), json!({"selector": selector, "all": scope.all}))),
+        Command::Find { selector, all } => Ok(("find".to_string(), json!({"selector": selector, "all": all}))),
         Command::Tap { target, long, double, no_wait } => Ok((
             "tap".to_string(),
             json!({"target": target, "long_ms": opt(*long), "double": double, "no_wait": no_wait}),
         )),
-        Command::Swipe { direction, timing, drag } => {
-            swipe_args(direction, timing.duration, *drag).map(|a| ("swipe".to_string(), a))
+        Command::Swipe { direction, duration, drag } => {
+            swipe_args(direction, *duration, *drag).map(|a| ("swipe".to_string(), a))
         }
-        Command::Pinch { direction, scale, rotate, at, timing } => Ok((
+        Command::Pinch { direction, scale, rotate, at, duration } => Ok((
             "pinch".to_string(),
             json!({
                 "direction": opt(direction.clone()),
                 "scale": opt(*scale),
                 "rotate": opt(*rotate),
                 "at": opt(at.clone()),
-                "duration_ms": opt(timing.duration),
+                "duration_ms": opt(*duration),
             }),
         )),
         Command::Scroll { direction, until, max } => {
@@ -154,40 +146,55 @@ pub fn build(command: &Command, now: std::time::Duration) -> Option<Res<Request>
             )
         }),
         Command::Apps => Ok(("apps".to_string(), Value::Null)),
-        Command::Screenshot { file } => {
-            let path = output_path(file.output.as_deref(), || Some(default_screenshot_name(now)));
-            Ok(("screenshot".to_string(), json!({"path": path})))
+        Command::Screenshot { output } => {
+            let p = output.clone().unwrap_or_else(|| default_screenshot_name(now));
+            Ok(("screenshot".to_string(), json!({"path": absolute(&p)})))
         }
-        Command::Record { action, file, display } => {
-            let path = output_path(file.output.as_deref(), || (action == "start").then(|| default_record_name(now)));
+        Command::Record { action, output, display } => {
+            let path = match (output, action.as_str()) {
+                (Some(p), _) => json!(absolute(p)),
+                (None, "start") => json!(absolute(&default_record_name(now))),
+                (None, _) => Value::Null,
+            };
             Ok(("record".to_string(), json!({"action": action, "path": path, "display": opt(*display)})))
         }
         Command::Dnd { action } => Ok(("dnd".to_string(), json!({"action": action}))),
-        Command::Syslog { action, capture, query } => Ok((
+        Command::Syslog {
+            action,
+            process,
+            app,
+            pid,
+            level,
+            output,
+            max_mb,
+            buffer_entries,
+            buffer_mb,
+            after,
+            grep,
+            max,
+        } => Ok((
             "syslog".to_string(),
             json!({
                 "action": action,
-                "process": syslog_list(&capture.process),
-                "app": syslog_list(&capture.app),
-                "pid": opt(capture.pid),
-                "level": opt(capture.level.clone()),
-                "output": opt(capture.output.as_deref().map(absolute)),
-                "max_mb": opt(capture.max_mb),
-                "buffer_entries": opt(capture.buffer_entries),
-                "buffer_mb": opt(capture.buffer_mb),
-                "after": opt(query.after),
-                "grep": opt(query.grep.clone()),
-                "max": opt(query.max),
+                "process": syslog_list(process),
+                "app": syslog_list(app),
+                "pid": opt(*pid),
+                "level": opt(level.clone()),
+                "output": opt(output.as_deref().map(absolute)),
+                "max_mb": opt(*max_mb),
+                "buffer_entries": opt(*buffer_entries),
+                "buffer_mb": opt(*buffer_mb),
+                "after": opt(*after),
+                "grep": opt(grep.clone()),
+                "max": opt(*max),
             }),
         )),
         Command::Batch { file } => {
             read_source(file).and_then(|t| batch_steps(file, &t)).map(|a| ("batch".to_string(), a))
         }
-        Command::Script { file, script_args } => arg_pairs(&script_args.arg)
+        Command::Script { file, arg } => arg_pairs(arg)
             .and_then(|args| read_source(file).map(|code| ("script".to_string(), json!({"code": code, "args": args})))),
-        Command::Run { name, script_args } => {
-            arg_pairs(&script_args.arg).and_then(|args| crate::scripts::run_request(name, args))
-        }
+        Command::Run { name, arg } => arg_pairs(arg).and_then(|args| crate::scripts::run_request(name, args)),
         Command::Debug { command } => Ok((command.clone(), Value::Null)),
         _ => return None,
     };
