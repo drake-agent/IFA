@@ -385,58 +385,24 @@ main thing users read.
 
 ## Acceptance tests
 
-Data: `acceptance-data/calculator-initial.bin` (first pass) and `acceptance-data/calculator-additional.bin` (second
-pass), one real reading of Calculator showing 408 (iOS 27.0.1, Korean UI). Each file is the raw byte array from one
-`processDataFromRemoteDevice:` message.
+Data: the committed initial and additional replies describe a synthetic 390 × 844 calculator practice screen.
+The [fixture generator](../tests/fixtures/make_calculator.py) writes both files without a device. The test
+oracle checks the decoded fields from each pass. Device compatibility is exercised separately on an iPhone.
 
-1. Initial file → a dump of kind initial pass with exactly one application `(37894, 11947042753945729747)` and 25
-   elements. Additional file → kind second pass, same 25 keys (`same elements` true).
-2. Building the initial pass (default options) → screen 430 × 932, `apps[0].name` `계산기`, 25 elements, the first
-   `application`, and no element has an identifier.
-3. The full expected list (initial pass merged with the second pass; `id` by §5.5; every non-application element has
-   `depth` 1 and `parent` `b005ab59`; every element `enabled: true`, `on_screen: true`, `pid` 37894). Identifiers
-   appear only after merging; hints are already in the initial pass.
-
-| id | role | label | identifier | frame x, y, w, h | traits |
-|---|---|---|---|---|---|
-| b005ab59 | application | 계산기 | — | 0, 0, 430, 932 | [] |
-| 808012d5 | button | 기록 | SidebarButton | 24, 63, 36, 36 | button |
-| 8e205a7e | button | 모드 변경 | Mode: basic; unitConversion: false | 370, 63, 36, 36 | button |
-| f523cd12 | other | — | StandardResultView | 16, 251.3, 398, 42 | [] |
-| 7380a6d4 | other | — | StandardInputView;value:408 | 16, 289, 398, 97 | [] |
-| 935beddd | key | 삭제 | Delete | 16, 388, 93.7, 90 | keyboard_key |
-| e12d794e | key | 모두 지우기 | AllClear | 117.7, 388, 93.7, 90 | keyboard_key |
-| 0fed5f6c | key | 퍼센트 | Percent | 219, 388, 93.7, 90 | keyboard_key |
-| 68e24886 | key | 나누기 | Divide | 320.7, 388, 93.7, 90 | keyboard_key |
-| d4947228 | key | 7 | Seven | 16, 486, 93.7, 90 | keyboard_key |
-| 64cdf285 | key | 8 | Eight | 117.7, 486, 93.7, 90 | keyboard_key |
-| d4c9f4ab | key | 9 | Nine | 219, 486, 93.7, 90 | keyboard_key |
-| 7c7dd816 | key | 곱하기 | Multiply | 320.7, 486, 93.7, 90 | keyboard_key |
-| 0da33e56 | key | 4 | Four | 16, 584, 93.7, 90 | keyboard_key |
-| 5100ca0b | key | 5 | Five | 117.7, 584, 93.7, 90 | keyboard_key |
-| a040794c | key | 6 | Six | 219, 584, 93.7, 90 | keyboard_key |
-| a5072594 | key | 빼기 | Subtract | 320.7, 584, 93.7, 90 | keyboard_key |
-| 620b91b4 | key | 1 | One | 16, 682, 93.7, 90 | keyboard_key |
-| 5ce0272b | key | 2 | Two | 117.7, 682, 93.7, 90 | keyboard_key |
-| ccfb884d | key | 3 | Three | 219, 682, 93.7, 90 | keyboard_key |
-| 79530a8c | key | 더하기 | Add | 320.7, 682, 93.7, 90 | keyboard_key |
-| 1fd05a3b | key | 부호 변경 | Negate | 16, 780, 93.7, 90 | keyboard_key |
-| b0d6bdd9 | key | 0 | Zero | 117.7, 780, 93.7, 90 | keyboard_key |
-| 71520f29 | key | 점 | Decimal | 219, 780, 93.7, 90 | keyboard_key |
-| 6d274eaa | key | 등호 | Equals | 320.7, 780, 93.7, 90 | keyboard_key |
-
-   Hints: `삭제` → `마지막 자리 또는 마지막에 입력된 연산을 삭제합니다(또는 길게 눌러서 모두 삭제합니다).`;
-   `부호 변경` → `특정 값의 부호를 변경합니다.`; all others none. No element has a `value`. Role numbers: application 1,
-   the two views 4, all others 2.
-4. Selector `7` (`scripting.md`) on the initial pass → one element, role `key`, frame (16, 486, 93.7, 90), enabled,
-   parent = the application's `id`, depth 1. Selector `부호 변경` → hint as above.
-5. Merged: `id=Equals` → one element labelled `등호`; `id/^StandardInputView/` → one element, identifier
-   `StandardInputView;value:408`, no label.
-6. Handles are identical in the initial and merged builds, unique, and `id=<handle of element 5>` finds that element
-   with the same label. The hex values in item 3 come from the §5.5 formula; keep the formula so handles stay
-   comparable across versions.
-7. `--raw` on the initial pass: element 1's `raw` has keys `"21"` and `"77"`.
-8. Point (367, 825) → the element labelled `등호`; point (215, 20) → none (only the application covers it).
+1. The initial pass has one application with key (611, 9000) and 24 children. The additional pass describes the same
+   keys and supplies an identifier for every child. Merging replies from different trees must fail.
+2. With default options, the first element is the application, the screen is 390 × 844, and no initial element
+   has an identifier.
+3. Check every element's ID, screen position, role, label, hint, traits, depth, parent, and enabled and selected
+   states. The scene has two toolbar buttons, two unlabelled views, and a five-row keypad. The upper-left memory
+   key and the sign key have distinct Korean hints.
+4. Looking up the initial key labelled `7` returns one element with frame (18, 376, 78, 70).
+5. After merging, the bottom-right key has identifier `pad.19` and label `=`. The input view has identifier
+   `line.input:73` and no label.
+6. The 25 element handles are distinct and stable across passes and follow the formula in §5.5. The root handle
+   is `59c4feef`.
+7. Raw mode exposes attributes 21 and 77; default output omits the raw map.
+8. Hit testing at (327, 699) selects `=`. At (195, 20) the application alone covers the point and no child matches.
 9. `""`, `b"bplist00"` and the first half of `calculator-initial.bin` → parse errors, no panic.
 10. Archive unit cases: an NSDictionary `{3: "설정", 21: NSValue{NS.rectval: "{{0, 0}, {430, 932}}"}}` decodes to
     ordered pairs with integer key 3 → `설정` and key 21 → object of class `NSValue` with that rect string; an object

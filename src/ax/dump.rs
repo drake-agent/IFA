@@ -303,7 +303,7 @@ mod tests {
     use super::fixtures::*;
     use super::*;
 
-    const APP: (i64, u64) = (37894, 11947042753945729747);
+    const APP: (i64, u64) = (611, 9000);
 
     fn dump_of(name: &str) -> Dump {
         match parse_payload(&calculator(name)).unwrap() {
