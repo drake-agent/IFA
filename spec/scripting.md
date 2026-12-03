@@ -195,6 +195,7 @@ A person shows a flow once on the phone; ifa saves it as a saved script (§1.6) 
   the daemon from exiting for idleness. A recording left running longer is no longer read. A recording still running
   when the daemon stops (`ifa stop`, idle exit, a newer build) is saved without asking the phone, under its name or a
   generated one when that is taken, and the daemon log names the file; a later `stop` then answers `no_recording`.
+  When that save fails before an idle exit, the daemon does not exit and keeps the recording for `stop`.
 - A screen's **title** is the topmost labelled `header` element (role or trait) of the front app (the first listed
   app). Two readings differ when the front app, the title, or the value of a switch, text field, search field or
   secure text field present on both differs; scrolling, focus, the keyboard and other text do not count. A different
@@ -207,9 +208,11 @@ A person shows a flow once on the phone; ifa saves it as a saved script (§1.6) 
      new title (a row, or a back button); when several carry it, the one button, link, tab, cell or other. None, or
      still several → unknown.
   3. The same title: a secret field's value changed → the comment `// secure field skipped`. A field is secret when it
-     is a secure text field, has the `secure_text` trait, its label, identifier or hint holds `password`, `passcode`,
-     `passwd`, `암호`, `비밀번호` or `패스워드` (any case), or a field of its label or identifier was secret in any
-     earlier reading of the recording (a password the app shows as text). One switch's value
+     is a secure text field, has the `secure_text` trait, its value is only mask characters (`•●*∙·`), its label,
+     identifier or hint holds (any case) `pass`, `pwd`, `pin`, `secret` or a word for password in a common phone
+     language (Spanish, Portuguese, Dutch, Swedish, Finnish, Polish, Czech, Italian, Russian, Japanese, Chinese,
+     Korean), or a field of its label or identifier was secret in any earlier reading of the recording (a password the
+     app shows as text). A false match only keeps that field's text out of the script. One switch's value
      changed → `tap({label, role: "switch"})`; one text or search field's value changed →
      `tap({label, role})` then `type(<the field's new value>, { clear: true })`. Several changed → unknown.
   
@@ -905,3 +908,5 @@ Actions, keys, typing, geometry:
     `invalid_argument`.
 58. A recording still running when the daemon stops is saved without a phone reading, under its name, or a generated
     one when its name was taken meanwhile (the other file unchanged).
+59. Fields labelled Passwort, Mot de passe, Contraseña, パスワード, identified `user_pass`, or holding `••••` are
+    secret; a search field holding 제주 is not. A save that fails on exit keeps the recording, and `stop` saves it.

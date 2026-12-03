@@ -77,6 +77,13 @@ impl Ctx {
         self.after_reset().await;
     }
 
+    /// Save a running script recording before an idle exit; whether none
+    /// is left (when saving fails the daemon stays, so `stop` can save it).
+    pub async fn save_script_recording(&mut self) -> bool {
+        self.script_recorder.save_on_exit(&mut self.session, &crate::paths::scripts_dir()).await;
+        !self.script_recorder.live()
+    }
+
     /// Whether a script recording wants the phone read.
     pub fn script_recording(&self) -> bool {
         let max = std::time::Duration::from_secs(self.config.daemon.record_max_secs);

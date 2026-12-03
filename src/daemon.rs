@@ -419,6 +419,12 @@ async fn housekeeping(daemon: Arc<Daemon>) {
         }
         let held = state.ctx.as_ref().is_some_and(Ctx::holds_daemon);
         if idle_exit_due(daemon.since_last(), daemon.config.daemon.idle_exit_secs, held) {
+            // A script recording that cannot be saved keeps the daemon.
+            if let Some(ctx) = state.ctx.as_mut()
+                && !ctx.save_script_recording().await
+            {
+                continue;
+            }
             if let Some(ctx) = state.ctx.as_mut() {
                 ctx.shutdown(IDLE_REASON).await;
             }

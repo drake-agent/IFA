@@ -482,3 +482,39 @@ async fn a_recording_left_running_is_saved_when_the_daemon_stops() {
     assert_eq!(std::fs::read_to_string(dir.path().join("again.js")).unwrap(), "// theirs");
     assert!(crate::scripts::list_in(dir.path()).iter().any(|s| s.name.starts_with("recorded-")));
 }
+
+#[test]
+fn localized_and_masked_password_fields_are_secret() {
+    let field = |label: &str, id: Option<&str>, value: &str| {
+        let mut f = el("f", "text_field", Some(label), (0.0, 250.0, 400.0, 44.0));
+        f.identifier = id.map(String::from);
+        f.value = Some(value.into());
+        f
+    };
+    for f in [
+        field("Passwort", None, ""),
+        field("Mot de passe", None, ""),
+        field("Contraseña", None, ""),
+        field("パスワード", None, ""),
+        field("Kennwort", Some("user_pass"), ""),
+        field("코드", None, "••••"),
+    ] {
+        assert!(infer::secret_like(&f), "{:?}", f.label);
+    }
+    assert!(!infer::secret_like(&field("검색", None, "제주")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_save_on_exit_keeps_the_recording() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = phone(settings_home(), &[general()]);
+    let mut c = ctx(&fake);
+    command(&mut c, dir.path(), json!({"action": "start", "name": "kept"})).await.unwrap();
+    // The scripts folder cannot be made: a file stands where it should be.
+    let blocked = dir.path().join("not-a-folder");
+    std::fs::write(&blocked, "").unwrap();
+    c.script_recorder.save_on_exit(&mut c.session, &blocked).await;
+    assert!(c.script_recorder.live(), "the only copy was dropped");
+    let r = command(&mut c, dir.path(), json!({"action": "stop"})).await.unwrap();
+    assert_eq!(r["name"], "kept");
+}

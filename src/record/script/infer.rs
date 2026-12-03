@@ -115,14 +115,47 @@ pub fn screen_name(s: &Screen) -> String {
     header_text(s).or_else(|| front(s).and_then(|a| text_of(a.name.as_deref()))).unwrap_or_else(|| "?".into())
 }
 
-/// Words that name a password field in a label, identifier or hint.
-const SECRET_WORDS: &[&str] = &["password", "passcode", "passwd", "암호", "비밀번호", "패스워드"];
+/// Words that name a password field in a label, identifier or hint, in
+/// the languages phones commonly use. `pass` also covers password,
+/// passcode, Passwort and mot de passe; a word that only looks like one
+/// (passport) just keeps that field's text out of the script.
+const SECRET_WORDS: &[&str] = &[
+    "pass",
+    "pwd",
+    "pin",
+    "secret",
+    "contraseña",
+    "senha",
+    "wachtwoord",
+    "lösenord",
+    "salasana",
+    "hasło",
+    "heslo",
+    "parola",
+    "пароль",
+    "パスワード",
+    "暗証",
+    "密码",
+    "密碼",
+    "口令",
+    "암호",
+    "비밀번호",
+    "패스워드",
+];
 
-/// Whether a field holds a secret: a secure text field, or one whose label,
-/// identifier or hint names a password (a secure field shown in plain text).
+/// Characters a masked value is made of.
+fn masked(v: &str) -> bool {
+    let v = v.trim();
+    !v.is_empty() && v.chars().all(|c| matches!(c, '•' | '●' | '*' | '∙' | '·'))
+}
+
+/// Whether a field holds a secret: a secure text field, one whose value is
+/// masked, or one whose label, identifier or hint names a password (a secure
+/// field the app shows in plain text).
 pub fn secret_like(e: &Element) -> bool {
     e.role == SECURE_ROLE
         || e.traits.iter().any(|t| t == "secure_text")
+        || e.value.as_deref().is_some_and(masked)
         || [&e.label, &e.identifier, &e.hint]
             .into_iter()
             .flatten()
