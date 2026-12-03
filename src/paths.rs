@@ -32,6 +32,11 @@ pub fn config_dir() -> PathBuf {
     }
 }
 
+/// The personal saved-scripts folder, `<config dir>/scripts`.
+pub fn scripts_dir() -> PathBuf {
+    config_dir().join("scripts")
+}
+
 /// `<state dir>/<udid><suffix>`, e.g. `.sock`, `.pid`, `.log`.
 pub fn state_file(udid: &str, suffix: &str) -> PathBuf {
     state_dir().join(format!("{udid}{suffix}"))

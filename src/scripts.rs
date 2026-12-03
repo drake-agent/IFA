@@ -25,7 +25,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
 
 /// The folder personal scripts live in.
 pub fn personal_dir() -> PathBuf {
-    crate::paths::config_dir().join("scripts")
+    crate::paths::scripts_dir()
 }
 
 pub fn list() -> Vec<Saved> {
@@ -184,64 +184,13 @@ fn new_name(name: &str) -> Res<String> {
     Ok(name.to_string())
 }
 
-fn script_path(dir: &Path, name: &str) -> PathBuf {
-    dir.join(format!("{name}.js"))
-}
-
-fn taken(dir: &Path, name: &str) -> Fail {
-    let path = script_path(dir, name);
-    Fail::not_sent(
-        crate::codes::WRITE_FAILED,
-        format!("{}: a saved script of this name already exists", path.display()),
-    )
-    .hint(t(
-        "기존 파일은 그대로 둡니다. `--name`으로 다른 이름을 주세요.",
-        "The existing file is left as it is. Give another name with `--name`.",
-    ))
-    .with("path", path.to_string_lossy().to_string())
-}
-
-fn exists(dir: &Path, name: &str) -> bool {
-    std::fs::symlink_metadata(script_path(dir, name)).is_ok()
-}
-
-/// `recorded-<UTC stamp>`, with `-2`, `-3`… when that is taken.
-fn free_name(dir: &Path) -> String {
-    let base = format!("recorded-{}", crate::clock::stamp_utc_ms(crate::clock::unix_now()));
-    let mut name = base.clone();
-    let mut n = 1;
-    while exists(dir, &name) {
-        n += 1;
-        name = format!("{base}-{n}");
-    }
-    name
-}
-
-/// Write `<dir>/<name>.js` as a new private file; never over an existing one.
-fn save_new(dir: &Path, name: &str, text: &str) -> Res<PathBuf> {
-    use std::io::Write;
-    let path = script_path(dir, name);
-    let fail = |e: std::io::Error| Fail::not_sent(crate::codes::WRITE_FAILED, format!("{}: {e}", path.display()));
-    std::fs::create_dir_all(dir).map_err(fail)?;
-    let mut file = match crate::paths::create_private_new(&path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(taken(dir, name)),
-        Err(e) => return Err(fail(e)),
-    };
-    if let Err(e) = file.write_all(text.as_bytes()).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ = std::fs::remove_file(&path);
-        return Err(fail(e));
-    }
-    Ok(path)
-}
-
 /// The `record_script` command: its script goes to the personal folder.
 pub async fn record(ctx: &mut Ctx, args: Value) -> Res<Fields> {
     record_in(ctx, args, &personal_dir()).await
 }
 
 pub(crate) async fn record_in(ctx: &mut Ctx, args: Value, dir: &Path) -> Res<Fields> {
+    use crate::record::script::{exists, taken};
     let rec = &mut ctx.script_recorder;
     match record_parse(&args)? {
         RecordReq::Start(name) => {
@@ -261,22 +210,13 @@ pub(crate) async fn record_in(ctx: &mut Ctx, args: Value, dir: &Path) -> Res<Fie
             Ok(f)
         }
         RecordReq::Stop(name) => {
-            // A taken name is refused before anything is written; the
-            // recording keeps running so `stop --name` can save it.
-            let name = match name.or(rec.asked_name()?) {
-                Some(n) if exists(dir, &n) => return Err(taken(dir, &n)),
-                Some(n) => n,
-                None => free_name(dir),
-            };
-            let done = rec.script(&mut ctx.session).await?;
-            let path = save_new(dir, &name, &done.text)?;
-            rec.clear();
+            let saved = rec.save(&mut ctx.session, name, dir, true).await?;
             let mut f = Fields::new();
-            f.insert("path".into(), json!(path.to_string_lossy()));
-            f.insert("name".into(), json!(name));
-            f.insert("known_steps".into(), json!(done.known));
-            f.insert("unknown_steps".into(), json!(done.unknown));
-            f.insert("skipped_steps".into(), json!(done.skipped));
+            f.insert("path".into(), json!(saved.path.to_string_lossy()));
+            f.insert("name".into(), json!(saved.name));
+            f.insert("known_steps".into(), json!(saved.known));
+            f.insert("unknown_steps".into(), json!(saved.unknown));
+            f.insert("skipped_steps".into(), json!(saved.skipped));
             Ok(f)
         }
     }

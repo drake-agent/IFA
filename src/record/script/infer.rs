@@ -50,14 +50,18 @@ pub enum Step {
         restart: bool,
         wait: Option<Sel>,
     },
+    /// `scroll`: scroll down until the target shows first (it was not on
+    /// screen when its screen came up, or the app was launched fresh).
     Tap {
         target: Sel,
         wait: Option<Sel>,
+        scroll: bool,
     },
     /// Put the field's whole value in place.
     Type {
         field: Sel,
         text: String,
+        scroll: bool,
     },
     /// Something was typed into a secure field; nothing of it is kept.
     SecureSkipped {
@@ -111,6 +115,26 @@ pub fn screen_name(s: &Screen) -> String {
     header_text(s).or_else(|| front(s).and_then(|a| text_of(a.name.as_deref()))).unwrap_or_else(|| "?".into())
 }
 
+/// Words that name a password field in a label, identifier or hint.
+const SECRET_WORDS: &[&str] = &["password", "passcode", "passwd", "암호", "비밀번호", "패스워드"];
+
+/// Whether a field holds a secret: a secure text field, or one whose label,
+/// identifier or hint names a password (a secure field shown in plain text).
+pub fn secret_like(e: &Element) -> bool {
+    e.role == SECURE_ROLE
+        || e.traits.iter().any(|t| t == "secure_text")
+        || [&e.label, &e.identifier, &e.hint]
+            .into_iter()
+            .flatten()
+            .any(|t| SECRET_WORDS.iter().any(|w| t.to_lowercase().contains(w)))
+}
+
+/// The (label, identifier) of every secret field on a screen, so the same
+/// field stays secret after the app shows its text.
+pub fn secret_names(s: &Screen) -> Vec<(Option<String>, Option<String>)> {
+    own(s).filter(|e| secret_like(e)).map(|e| (text_of(e.label.as_deref()), text_of(e.identifier.as_deref()))).collect()
+}
+
 fn is_control(e: &Element) -> bool {
     e.role == SWITCH_ROLE || e.role == SECURE_ROLE || FIELD_ROLES.contains(&e.role.as_str())
 }
@@ -144,6 +168,24 @@ fn same_app(a: Option<&AppInfo>, b: Option<&AppInfo>) -> bool {
         (None, None) => true,
         _ => false,
     }
+}
+
+/// Whether both readings show the same app and title.
+pub fn same_view(a: &Screen, b: &Screen) -> bool {
+    same_app(front(a), front(b)) && header_text(a) == header_text(b)
+}
+
+/// Whether an element `sel` picks is on screen.
+pub fn visible(sel: &Sel, s: &Screen) -> bool {
+    s.elements.iter().any(|x| {
+        x.on_screen
+            && x.role == sel.role
+            && match (&sel.label, &sel.identifier) {
+                (Some(l), _) => text_of(x.label.as_deref()).as_ref() == Some(l),
+                (None, Some(i)) => text_of(x.identifier.as_deref()).as_ref() == Some(i),
+                _ => false,
+            }
+    })
 }
 
 /// Whether `after` is another screen than `before`: another front app,
@@ -183,7 +225,13 @@ pub fn wait_on(s: &Screen) -> Option<Sel> {
 /// The step that most likely took `before` to `after` (both settled and
 /// different). `seen_apps`: the app names already in front during this
 /// recording (a new one is launched fresh, one seen before is resumed).
-pub fn infer(before: &Screen, after: &Screen, seen_apps: &[String]) -> Step {
+/// `secret`: the (label, identifier) of fields seen secret earlier.
+pub fn infer(
+    before: &Screen,
+    after: &Screen,
+    seen_apps: &[String],
+    secret: &[(Option<String>, Option<String>)],
+) -> Step {
     let unknown = || Step::Unknown { before: screen_name(before), after: screen_name(after) };
     // A new front app wins over anything else that changed with it.
     if !same_app(front(before), front(after)) {
@@ -215,21 +263,25 @@ pub fn infer(before: &Screen, after: &Screen, seen_apps: &[String]) -> Step {
             }
         };
         return match pick.and_then(|e| selector(e, before)) {
-            Some(target) => Step::Tap { target, wait: wait_on(after) },
+            Some(target) => Step::Tap { target, wait: wait_on(after), scroll: false },
             None => unknown(),
         };
     }
     let changed = changed_controls(before, after);
-    if let Some(secure) = changed.iter().find(|e| e.role == SECURE_ROLE) {
+    let was_secret = |e: &Element| {
+        let name = (text_of(e.label.as_deref()), text_of(e.identifier.as_deref()));
+        secret.iter().any(|(l, i)| (l.is_some() && *l == name.0) || (i.is_some() && *i == name.1))
+    };
+    if let Some(secure) = changed.iter().find(|e| e.role != SWITCH_ROLE && (secret_like(e) || was_secret(e))) {
         return Step::SecureSkipped { field: (secure.role.clone(), text_of(secure.label.as_deref())) };
     }
     match changed.as_slice() {
         [one] if one.role == SWITCH_ROLE => match selector(one, after) {
-            Some(target) => Step::Tap { target, wait: None },
+            Some(target) => Step::Tap { target, wait: None, scroll: false },
             None => unknown(),
         },
         [one] => match selector(one, after) {
-            Some(field) => Step::Type { field, text: one.value.clone().unwrap_or_default() },
+            Some(field) => Step::Type { field, text: one.value.clone().unwrap_or_default(), scroll: false },
             None => unknown(),
         },
         _ => unknown(),
@@ -240,7 +292,7 @@ pub fn infer(before: &Screen, after: &Screen, seen_apps: &[String]) -> Step {
 /// the final text, and one secure field gives one comment.
 pub fn push(steps: &mut Vec<Step>, step: Step) {
     match (steps.last_mut(), &step) {
-        (Some(Step::Type { field: f0, text: t0 }), Step::Type { field, text }) if f0 == field => {
+        (Some(Step::Type { field: f0, text: t0, .. }), Step::Type { field, text, .. }) if f0 == field => {
             *t0 = text.clone();
         }
         (Some(Step::SecureSkipped { field: f0 }), Step::SecureSkipped { field }) if f0 == field => {}
@@ -282,11 +334,17 @@ pub fn script(description: &str, steps: &[Step]) -> String {
                 }
                 wait(&mut out, w);
             }
-            Step::Tap { target, wait: w } => {
+            Step::Tap { target, wait: w, scroll } => {
+                if *scroll {
+                    out.push_str(&format!("scroll(\"down\", {{ until: {} }});\n", js(&target.to_json())));
+                }
                 out.push_str(&format!("tap({});\n", js(&target.to_json())));
                 wait(&mut out, w);
             }
-            Step::Type { field, text } => {
+            Step::Type { field, text, scroll } => {
+                if *scroll {
+                    out.push_str(&format!("scroll(\"down\", {{ until: {} }});\n", js(&field.to_json())));
+                }
                 out.push_str(&format!("tap({});\n", js(&field.to_json())));
                 out.push_str(&format!("type({}, {{ clear: true }});\n", js(&json!(text))));
             }

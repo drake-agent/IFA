@@ -1,13 +1,16 @@
 //! The daemon's one script recording (scripting.md §1.7). `start` takes a
 //! first reading; while it runs the daemon reads the phone every [`POLL`]
 //! (`poll`), and each settled screen change becomes one step (`infer`).
-//! `script` turns the steps into script text; saving it under a name is the
-//! `record_script` command's (`crate::scripts`).
+//! `save` writes the steps as a new saved script; the `record_script`
+//! command (`crate::scripts`) checks the names people give. A recording
+//! still running when the daemon stops is saved too (`save_on_exit`).
 
 pub mod infer;
 #[cfg(test)]
 mod tests;
 
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::codes;
@@ -28,11 +31,18 @@ struct Live {
     started: Instant,
     /// The last settled screen.
     settled: Screen,
+    /// The settled screen as it first came up (before any scrolling).
+    entered: Screen,
+    /// The current screen came up by launching its app fresh: its scroll
+    /// position on replay is the app's first one, whatever it was here.
+    fresh: bool,
     /// A different screen seen once, waiting for a second look.
     candidate: Option<Screen>,
     /// Every settled screen's title, for the description.
     trail: Vec<String>,
     seen_apps: Vec<String>,
+    /// Fields seen secret in any reading (label, identifier).
+    secret: Vec<(Option<String>, Option<String>)>,
     steps: Vec<Step>,
 }
 
@@ -42,22 +52,36 @@ impl Live {
             name,
             started: Instant::now(),
             settled: first.clone(),
+            entered: first.clone(),
+            fresh: false,
             candidate: None,
             trail: vec![infer::screen_name(&first)],
             seen_apps: Vec::new(),
+            secret: Vec::new(),
             steps: Vec::new(),
         };
+        live.note_secrets(&first);
         // The app in front at the start is launched fresh on replay.
         if let Some(app) = infer::front(&first).and_then(|a| a.name.as_deref()).map(clean).filter(|n| !n.is_empty()) {
             live.seen_apps.push(app.clone());
+            live.fresh = true;
             live.steps.push(Step::Launch { app, restart: true, wait: infer::wait_on(&first) });
         }
         live
     }
 
+    fn note_secrets(&mut self, s: &Screen) {
+        for name in infer::secret_names(s) {
+            if !self.secret.contains(&name) {
+                self.secret.push(name);
+            }
+        }
+    }
+
     /// Take one reading: the same screen refreshes the settled one; a
     /// different one counts once it is seen twice in a row.
     fn see(&mut self, now: Screen) {
+        self.note_secrets(&now);
         if !infer::changed(&self.settled, &now) {
             self.settled = now;
             self.candidate = None;
@@ -70,7 +94,16 @@ impl Live {
     }
 
     fn settle(&mut self, now: Screen) {
-        let step = infer::infer(&self.settled, &now, &self.seen_apps);
+        let mut step = infer::infer(&self.settled, &now, &self.seen_apps, &self.secret);
+        // A target that was not on screen when its screen came up is
+        // scrolled to first; so is any target right after a fresh launch.
+        match &mut step {
+            Step::Tap { target: sel, scroll, .. } | Step::Type { field: sel, scroll, .. } => {
+                *scroll = self.fresh || !infer::visible(sel, &self.entered);
+            }
+            _ => {}
+        }
+        let launched_fresh = matches!(step, Step::Launch { restart: true, .. });
         if let Step::Launch { app, .. } = &step
             && !self.seen_apps.contains(app)
         {
@@ -81,14 +114,19 @@ impl Live {
         if self.trail.last() != Some(&name) {
             self.trail.push(name);
         }
+        if !infer::same_view(&self.settled, &now) {
+            self.entered = now.clone();
+            self.fresh = launched_fresh;
+        }
         self.settled = now;
         self.candidate = None;
     }
 }
 
-/// A finished recording as script text, with its step counts.
-pub struct Recorded {
-    pub text: String,
+/// A saved recording: where, under which name, and its step counts.
+pub struct Saved {
+    pub path: PathBuf,
+    pub name: String,
     pub known: usize,
     pub unknown: usize,
     pub skipped: usize,
@@ -107,8 +145,8 @@ impl Slot {
     }
 
     /// While a recording runs, up to `max` after its start: the daemon
-    /// stays and keeps reading. A recording left running longer stops
-    /// being read and no longer holds the daemon; it can still be saved.
+    /// stays and keeps reading. A recording left running longer is no longer
+    /// read and lets the daemon exit, which saves it (`save_on_exit`).
     pub fn holds_daemon(&self, max: Duration) -> bool {
         self.live.as_ref().is_some_and(|l| l.started.elapsed() < max)
     }
@@ -156,34 +194,49 @@ impl Slot {
         }
     }
 
-    /// The recording so far as a script, after one last look at the phone
-    /// (where the person ended). The recording keeps running until `clear`.
-    pub async fn script(&mut self, phone: &mut Session) -> Res<Recorded> {
-        self.asked_name()?;
-        let last = phone.reading(Fresh::Force, false, Default::default()).await.ok();
-        let apps = phone.list_apps(false).await.unwrap_or_default();
+    /// Save the recording as `<dir>/<name>.js` (`name`: else the one asked
+    /// at `start`, else a generated one) and end it. With `look`, one last
+    /// reading first (where the person ended) and launches by bundle id.
+    /// A taken name is refused before anything is written, and the
+    /// recording keeps running.
+    pub async fn save(&mut self, phone: &mut Session, name: Option<String>, dir: &Path, look: bool) -> Res<Saved> {
+        let name = match name.or(self.asked_name()?) {
+            Some(n) if exists(dir, &n) => return Err(taken(dir, &n)),
+            Some(n) => n,
+            None => free_name(dir),
+        };
+        let (last, apps) = if look {
+            let last = phone.reading(Fresh::Force, false, Default::default()).await.ok();
+            (last, phone.list_apps(false).await.unwrap_or_default())
+        } else {
+            (None, Vec::new())
+        };
         let live = self.live.as_mut().expect("a live recording");
-        if let Some(r) = last
-            && infer::changed(&live.settled, &r.screen)
-        {
-            live.settle(r.screen);
+        if let Some(r) = last {
+            live.note_secrets(&r.screen);
+            if infer::changed(&live.settled, &r.screen) {
+                live.settle(r.screen);
+            }
         }
         let steps: Vec<Step> = live.steps.iter().cloned().map(|s| resolve(s, &apps)).collect();
         let trail = live.trail.join(" › ");
         let description = t(&format!("기록한 흐름: {trail}"), &format!("Recorded flow: {trail}"));
+        let path = save_new(dir, &name, &infer::script(&description, &steps))?;
+        self.live = None;
         let known = steps.iter().filter(|s| s.known()).count();
         let skipped = steps.iter().filter(|s| matches!(s, Step::SecureSkipped { .. })).count();
-        Ok(Recorded {
-            text: infer::script(&description, &steps),
-            known,
-            unknown: steps.len() - known - skipped,
-            skipped,
-        })
+        Ok(Saved { path, name, known, unknown: steps.len() - known - skipped, skipped })
     }
 
-    /// End the recording (after its script was saved).
-    pub fn clear(&mut self) {
-        self.live = None;
+    /// The daemon is stopping: save a running recording without asking the
+    /// phone (under its name, or a generated one when that is taken).
+    pub async fn save_on_exit(&mut self, phone: &mut Session, dir: &Path) {
+        let Some(live) = &self.live else { return };
+        let name = live.name.clone().filter(|n| !exists(dir, n)).unwrap_or_else(|| free_name(dir));
+        match self.save(phone, Some(name), dir, false).await {
+            Ok(s) => crate::log::line(&format!("the script recording was saved on exit: {}", s.path.display())),
+            Err(f) => crate::log::line(&format!("the script recording could not be saved on exit: {}", f.message)),
+        }
     }
 }
 
@@ -200,4 +253,54 @@ fn resolve(step: Step, apps: &[AppEntry]) -> Step {
         }
         other => other,
     }
+}
+
+fn script_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.js"))
+}
+
+/// The refusal for a name a file already has.
+pub fn taken(dir: &Path, name: &str) -> Fail {
+    let path = script_path(dir, name);
+    Fail::not_sent(codes::WRITE_FAILED, format!("{}: a saved script of this name already exists", path.display()))
+        .hint(t(
+            "기존 파일은 그대로 둡니다. `--name`으로 다른 이름을 주세요.",
+            "The existing file is left as it is. Give another name with `--name`.",
+        ))
+        .with("path", path.to_string_lossy().to_string())
+}
+
+/// Whether anything is at `<dir>/<name>.js`.
+pub fn exists(dir: &Path, name: &str) -> bool {
+    std::fs::symlink_metadata(script_path(dir, name)).is_ok()
+}
+
+/// `recorded-<UTC stamp>`, with `-2`, `-3`… when that is taken.
+fn free_name(dir: &Path) -> String {
+    let base = format!("recorded-{}", crate::clock::stamp_utc_ms(crate::clock::unix_now()));
+    let mut name = base.clone();
+    let mut n = 1;
+    while exists(dir, &name) {
+        n += 1;
+        name = format!("{base}-{n}");
+    }
+    name
+}
+
+/// Write `<dir>/<name>.js` as a new private file; never over an existing one.
+fn save_new(dir: &Path, name: &str, text: &str) -> Res<PathBuf> {
+    let path = script_path(dir, name);
+    let fail = |e: std::io::Error| Fail::not_sent(codes::WRITE_FAILED, format!("{}: {e}", path.display()));
+    std::fs::create_dir_all(dir).map_err(fail)?;
+    let mut file = match crate::paths::create_private_new(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(taken(dir, name)),
+        Err(e) => return Err(fail(e)),
+    };
+    if let Err(e) = file.write_all(text.as_bytes()).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(fail(e));
+    }
+    Ok(path)
 }

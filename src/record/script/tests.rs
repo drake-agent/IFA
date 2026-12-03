@@ -119,6 +119,7 @@ async fn records_settings_general_about() {
         concat!(
             "launch(\"com.apple.Preferences\", { restart: true });\n",
             "waitFor({\"label\":\"설정\",\"role\":\"header\"});\n",
+            "scroll(\"down\", { until: {\"label\":\"일반\",\"role\":\"button\"} });\n",
             "tap({\"label\":\"일반\",\"role\":\"button\"});\n",
             "waitFor({\"label\":\"일반\",\"role\":\"header\"});\n",
             "tap({\"label\":\"정보\",\"role\":\"button\"});\n",
@@ -177,7 +178,8 @@ async fn replaying_the_recording_ends_on_about() {
     let request = json!({"code": script.code, "args": {}, "script": script.name, "source": script.source});
     let out = crate::script::run_with(request, Duration::from_secs(60), 64, &mut OnCtx(&mut c)).await;
     let out = out.unwrap_or_else(|f| panic!("replay failed: {}", f.to_json(0)));
-    assert_eq!(out["inputs_sent"], 3, "{out:?}");
+    // launch, the scroll to 일반 (found at once, still counted: §1.4) and two taps.
+    assert_eq!(out["inputs_sent"], 4, "{out:?}");
     assert_eq!(
         replay.with(|s| s.launches.iter().map(|l| (l.bundle_id.clone(), l.restart)).collect::<Vec<_>>()),
         [(SETTINGS.to_string(), true)]
@@ -197,6 +199,7 @@ async fn opening_an_app_from_the_home_screen_is_a_launch() {
         [
             "launch(\"com.apple.Preferences\", { restart: true });",
             "waitFor({\"label\":\"설정\",\"role\":\"header\"});",
+            "scroll(\"down\", { until: {\"label\":\"일반\",\"role\":\"button\"} });",
             "tap({\"label\":\"일반\",\"role\":\"button\"});",
             "waitFor({\"label\":\"일반\",\"role\":\"header\"});",
         ]
@@ -258,8 +261,10 @@ async fn typing_keeps_the_final_text_and_a_switch_is_a_tap() {
     assert_eq!(
         lines,
         [
+            "scroll(\"down\", { until: {\"label\":\"아이디\",\"role\":\"text_field\"} });",
             "tap({\"label\":\"아이디\",\"role\":\"text_field\"});",
             "type(\"drake \\\"q\\\"\", { clear: true });",
+            "scroll(\"down\", { until: {\"label\":\"비행기 모드\",\"role\":\"switch\"} });",
             "tap({\"label\":\"비행기 모드\",\"role\":\"switch\"});",
         ]
     );
@@ -299,8 +304,9 @@ async fn phone_text_stays_data() {
             continue;
         }
         let (call, rest) = line.split_once('(').unwrap();
-        assert!(["launch", "waitFor", "tap", "type"].contains(&call), "{line}");
+        assert!(["launch", "waitFor", "scroll", "tap", "type"].contains(&call), "{line}");
         let arg = rest.strip_suffix(");").unwrap();
+        let arg = arg.strip_prefix("\"down\", { until: ").and_then(|a| a.strip_suffix(" }")).unwrap_or(arg);
         let arg = arg.strip_suffix(", { restart: true }").unwrap_or(arg);
         let v: Value = serde_json::from_str(arg).unwrap_or_else(|e| panic!("{line}: {e}"));
         if call == "tap" {
@@ -308,7 +314,7 @@ async fn phone_text_stays_data() {
         }
     }
     assert!(!text.contains('\u{2028}'));
-    assert_eq!(text.lines().count(), 5, "{text}");
+    assert_eq!(text.lines().count(), 6, "{text}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -373,9 +379,106 @@ async fn bad_arguments() {
 fn ambiguous_rows_are_unknown() {
     let mut home = settings_home();
     home.elements.push(row("r8", "일반", 300.0));
-    assert!(matches!(infer::infer(&home, &general(), &[]), Step::Unknown { .. }));
+    assert!(matches!(infer::infer(&home, &general(), &[], &[]), Step::Unknown { .. }));
     // A text and a button of that label: the button.
     let mut home = settings_home();
     home.elements.push(el("t", "text", Some("일반"), (10.0, 250.0, 100.0, 20.0)));
-    assert!(matches!(infer::infer(&home, &general(), &[]), Step::Tap { .. }));
+    assert!(matches!(infer::infer(&home, &general(), &[], &[]), Step::Tap { .. }));
+}
+
+/// 일반 as it first comes up, 정보 below the fold; then scrolled.
+fn general_top() -> Screen {
+    let mut about_row = row("r3", "정보", 900.0);
+    about_row.on_screen = false;
+    screen("설정", 400.0, 800.0, vec![back("설정"), header("일반"), about_row])
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_row_below_the_fold_is_scrolled_to() {
+    let dir = tempfile::tempdir().unwrap();
+    // Not fresh: 일반 is opened by a tap, so it comes up at its top on replay too.
+    let fake = phone(home_screen(), &[settings_home(), general_top(), general(), about()]);
+    let text = saved(&record(&fake, dir.path(), "below").await);
+    assert!(
+        text.contains(concat!(
+            "waitFor({\"label\":\"일반\",\"role\":\"header\"});\n",
+            "scroll(\"down\", { until: {\"label\":\"정보\",\"role\":\"button\"} });\n",
+            "tap({\"label\":\"정보\",\"role\":\"button\"});\n"
+        )),
+        "{text}"
+    );
+    // A row already on screen when its screen came up is tapped at once.
+    let fake = phone(home_screen(), &[settings_home(), general(), about()]);
+    let text = saved(&record(&fake, dir.path(), "visible").await);
+    assert!(text.contains("일반\",\"role\":\"header\"});\ntap({\"label\":\"정보\""), "{text}");
+}
+
+#[tokio::test]
+async fn replaying_a_scroll_to_a_row_below_the_fold() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = phone(home_screen(), &[settings_home(), general_top(), general(), about()]);
+    record(&fake, dir.path(), "below").await;
+    // The replay scrolls on the fake phone, then taps, and ends on 정보.
+    let script = crate::scripts::load_in(dir.path(), "below").ok().unwrap();
+    let replay = Fake::new();
+    replay.with(|s| {
+        s.read_cost = Duration::from_millis(5);
+        s.apps = vec![settings_app()];
+        s.launch_result = Ok(1);
+        s.current = Some(home_screen());
+        s.on_input = [settings_home(), general_top(), general(), about()].into_iter().map(Some).collect();
+    });
+    let mut c = ctx(&replay);
+    let out =
+        crate::script::run_with(json!({"code": script.code}), Duration::from_secs(60), 64, &mut OnCtx(&mut c)).await;
+    out.unwrap_or_else(|f| panic!("replay failed: {}", f.to_json(0)));
+    assert_eq!(infer::screen_name(&replay.with(|s| s.current.clone()).unwrap()), "정보");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_secure_field_shown_as_text_stays_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let field = |role: &str, v: &str| {
+        let mut f = el("k", role, Some("열쇠"), (0.0, 250.0, 400.0, 44.0));
+        f.value = Some(v.into());
+        screen("Safari", 400.0, 800.0, vec![header("로그인"), f])
+    };
+    // "Show password": the same field comes back as a plain text field.
+    let fake = phone(field("secure_text_field", ""), &[field("text_field", ""), field("text_field", "s3cr3t-열쇠값")]);
+    let r = record(&fake, dir.path(), "shown").await;
+    let text = saved(&r);
+    assert!(!text.contains("s3cr3t"), "{text}");
+    assert_eq!(text.matches("// secure field skipped").count(), 1, "{text}");
+    // A field named as a password is secret even if never seen secure.
+    let mut pw = el("p", "text_field", Some("Password"), (0.0, 250.0, 400.0, 44.0));
+    assert!(infer::secret_like(&pw));
+    pw.label = Some("이메일".into());
+    pw.hint = Some("비밀번호를 입력하세요".into());
+    assert!(infer::secret_like(&pw));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recording_left_running_is_saved_when_the_daemon_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = phone(settings_home(), &[general()]);
+    let mut c = ctx(&fake);
+    command(&mut c, dir.path(), json!({"action": "start", "name": "left"})).await.unwrap();
+    while fake.with(|s| !s.reads.is_empty()) {
+        c.script_recorder.poll(&mut c.session, Duration::from_secs(60)).await;
+    }
+    // Past its reading time it no longer holds the daemon, which then stops.
+    assert!(!c.script_recorder.holds_daemon(Duration::ZERO));
+    let reads = fake.with(|s| s.phone_reads);
+    c.script_recorder.save_on_exit(&mut c.session, dir.path()).await;
+    assert_eq!(fake.with(|s| s.phone_reads), reads, "the phone is not asked on exit");
+    let text = std::fs::read_to_string(dir.path().join("left.js")).unwrap();
+    assert!(text.contains("tap({\"label\":\"일반\""), "{text}");
+    assert!(!c.script_recorder.live());
+
+    // Its name taken meanwhile: saved under a generated one, the old file kept.
+    command(&mut c, dir.path(), json!({"action": "start", "name": "again"})).await.unwrap();
+    std::fs::write(dir.path().join("again.js"), "// theirs").unwrap();
+    c.script_recorder.save_on_exit(&mut c.session, dir.path()).await;
+    assert_eq!(std::fs::read_to_string(dir.path().join("again.js")).unwrap(), "// theirs");
+    assert!(crate::scripts::list_in(dir.path()).iter().any(|s| s.name.starts_with("recorded-")));
 }

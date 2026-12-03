@@ -375,6 +375,9 @@ const PLAIN_KEYS: &[(&str, bool)] = &[
     ("clipboard_restored", false),
     ("path", false),
     ("state", false),
+    ("known_steps", false),
+    ("unknown_steps", false),
+    ("skipped_steps", false),
     ("duration_s", false),
     ("frames", false),
     ("lost_packets", false),
@@ -411,6 +414,16 @@ fn plain(cmd: &str, v: &Value, out: &mut Vec<String>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn record_script_counts() {
+        let v = json!({"ok": true, "path": "/c/scripts/a.js", "name": "a", "known_steps": 3, "unknown_steps": 1,
+            "skipped_steps": 0, "elapsed_ms": 9});
+        assert_eq!(
+            render("record_script", &v),
+            "✓  path=/c/scripts/a.js  known_steps=3  unknown_steps=1  skipped_steps=0  9 ms"
+        );
+    }
 
     #[test]
     fn tap_with_element() {

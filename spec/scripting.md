@@ -192,7 +192,9 @@ A person shows a flow once on the phone; ifa saves it as a saved script (§1.6) 
   characters, or a built-in example's name → `invalid_argument`. Other keys or actions → `invalid_argument`.
 - While recording, the daemon reads the phone every 500 ms between commands (a command in flight is never waited for;
   a failed reading is skipped), for at most `record_max_secs` (config, default 1800 s); until then the recording keeps
-  the daemon from exiting for idleness. A recording left running longer is no longer read; `stop` still saves it.
+  the daemon from exiting for idleness. A recording left running longer is no longer read. A recording still running
+  when the daemon stops (`ifa stop`, idle exit, a newer build) is saved without asking the phone, under its name or a
+  generated one when that is taken, and the daemon log names the file; a later `stop` then answers `no_recording`.
 - A screen's **title** is the topmost labelled `header` element (role or trait) of the front app (the first listed
   app). Two readings differ when the front app, the title, or the value of a switch, text field, search field or
   secure text field present on both differs; scrolling, focus, the keyboard and other text do not count. A different
@@ -204,12 +206,17 @@ A person shows a flow once on the phone; ifa saves it as a saved script (§1.6) 
   2. A new title → `tap({"label": <title>, "role": <role>})` on the one element of the screen before whose label is the
      new title (a row, or a back button); when several carry it, the one button, link, tab, cell or other. None, or
      still several → unknown.
-  3. The same title: a secure text field's value changed → the comment `// secure field skipped`; one switch's value
+  3. The same title: a secret field's value changed → the comment `// secure field skipped`. A field is secret when it
+     is a secure text field, has the `secure_text` trait, its label, identifier or hint holds `password`, `passcode`,
+     `passwd`, `암호`, `비밀번호` or `패스워드` (any case), or a field of its label or identifier was secret in any
+     earlier reading of the recording (a password the app shows as text). One switch's value
      changed → `tap({label, role: "switch"})`; one text or search field's value changed →
      `tap({label, role})` then `type(<the field's new value>, { clear: true })`. Several changed → unknown.
   
   A step needs a selector that picks one element on its screen (by label, else identifier, with the role); otherwise
-  it is unknown. After a `launch` or a title `tap`, `waitFor({label, role})` on the new screen's title follows (none when
+  it is unknown. A `tap` (and the `tap` before a `type`) is preceded by `scroll("down", { until: <its selector> })`
+  when its element was not on screen in the first settled reading of that screen (the person scrolled to it), and
+  always on the screen an app was launched fresh on (its scroll position at the start is not the replay's). After a `launch` or a title `tap`, `waitFor({label, role})` on the new screen's title follows (none when
   it has no title). More typing into the same field keeps only the final text; repeated secure input in the same field
   gives one comment. The app in front at `start` is the first step: `launch(<app>, { restart: true })` and a wait for
   its title.
@@ -220,7 +227,8 @@ A person shows a flow once on the phone; ifa saves it as a saved script (§1.6) 
   one call or comment per line. Phone strings are written as JSON string and object literals (U+2028/U+2029 escaped),
   so they stay data when the script runs; comment text is kept on one line (control characters become spaces). Nothing
   from a secure text field — value or typed text — is written anywhere in the file. `known_steps` counts `launch`, `tap`
-  and `type` steps, `skipped_steps` the secure-field comments, `unknown_steps` the unknown comments.
+  and `type` steps, `skipped_steps` the secure-field comments, `unknown_steps` the unknown comments. With `--human`
+  the `stop` line shows `path` and the three counts.
 - Not recorded: coordinate taps, swipes, pinches, scrolls, keys and buttons as steps; several phones; editing a
   recorded script.
 
@@ -882,11 +890,12 @@ Actions, keys, typing, geometry:
 53. Record script, against the fake phone: Settings home → 일반 → 정보 (each settled) gives
     `launch("com.apple.Preferences", { restart: true })`, taps on 일반 and 정보 each followed by a wait on that title,
     saved as `<dir>/<name>.js` (0600) with a `기록한 흐름`/`Recorded flow` description; 3 known, 0 unknown.
-54. Replaying that saved script on the fake phone, whose screens follow the replay's own launch and taps, ends on 정보
-    with no error and 3 inputs sent.
+54. Replaying that saved script on the fake phone, whose screens follow the replay's own launch, scroll and taps, ends
+    on 정보 with no error and 4 inputs sent (the `scroll` to 일반 counts though it finds it at once). A row below the
+    fold when its screen came up gets a `scroll("down", { until })` before its tap, and the replay scrolls to it.
 55. A title change no element explains gives exactly one `// unknown step: 설정 → 개인정보` line; a back button labelled
     with the next title is a tap. A secure text field's changed value gives one `// secure field skipped` and the typed
-    text appears nowhere in the file. More typing into one field keeps only the final text (`type(…, { clear: true })`
+    text appears nowhere in the file, also when the app then shows the same field as plain text. More typing into one field keeps only the final text (`type(…, { clear: true })`
     after a tap on the field); a flipped switch is a tap on it. A screen seen in one reading only is no step.
 56. A label holding quotes, `);`, `//`, a newline and U+2028 stays one JSON string in each line; the file has no raw
     U+2028.
@@ -894,3 +903,5 @@ Actions, keys, typing, geometry:
     with `write_failed`, leaves the old file unchanged and keeps the recording; `stop --name <other>` then saves it;
     a generated name loads with `ifa run`. Path-like, built-in or space-padded names and unknown actions or keys →
     `invalid_argument`.
+58. A recording still running when the daemon stops is saved without a phone reading, under its name, or a generated
+    one when its name was taken meanwhile (the other file unchanged).

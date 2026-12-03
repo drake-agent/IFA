@@ -93,11 +93,13 @@ impl Ctx {
         self.recorder.holds_daemon() || self.script_recording()
     }
 
-    /// End capture and recording before the daemon exits.
+    /// End capture and recordings before the daemon exits (a script
+    /// recording is saved).
     pub async fn shutdown(&mut self, reason: &str) {
         self.capture.end(reason).await;
         self.capture.wait_reset().await;
         self.recorder.end(&mut self.session, reason).await;
+        self.script_recorder.save_on_exit(&mut self.session, &crate::paths::scripts_dir()).await;
         self.session.shutdown().await;
     }
 }
