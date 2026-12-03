@@ -139,6 +139,11 @@ pub fn norm(v: f64, extent: f64) -> u16 {
     (v / extent * 65535.0).round().clamp(0.0, 65535.0) as u16
 }
 
+/// Rounded to 0.1.
+pub fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
 /// A number in its shortest form: `500`, `402.5`.
 pub fn num(v: f64) -> String {
     if v.fract() == 0.0 && v.abs() < 1e15 { format!("{}", v as i64) } else { format!("{v}") }

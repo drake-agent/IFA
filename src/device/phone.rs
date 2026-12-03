@@ -292,7 +292,7 @@ impl Phone {
     }
 
     fn note_reading(&mut self, r: &Reading) {
-        let system = r.screen.apps.first().is_some_and(|a| a.name.is_none());
+        let system = r.screen.system_front();
         self.system_ui = system;
         if let Some(s) = &mut self.input_session
             && system

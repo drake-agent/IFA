@@ -145,7 +145,7 @@ impl Session {
 
     /// Remember a system panel in front (Control Center, a system sheet).
     fn note(&mut self, r: &Reading) {
-        let system = r.screen.apps.first().is_some_and(|a| a.name.is_none());
+        let system = r.screen.system_front();
         let after_input = self.changed_at.is_none_or(|t| r.at > t);
         if system && after_input {
             self.guard_system_seen = Some(r.at);

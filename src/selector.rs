@@ -62,7 +62,7 @@ pub struct Selector {
 
 /// NFC-normalized and trimmed.
 pub fn clean(s: &str) -> String {
-    s.nfc().collect::<String>().trim().to_string()
+    s.trim().nfc().collect()
 }
 
 fn compile(pattern: &str) -> Res<Regex> {
@@ -515,22 +515,24 @@ impl Target {
 /// label after the first `", "`. Then the regex: the first group if it has
 /// one, else the whole match; no match gives none.
 pub fn take_text(el: &Element, take: &str, regex: Option<&Regex>) -> Option<String> {
-    let nonempty = |s: &Option<String>| s.clone().filter(|v| !v.is_empty());
+    fn nonempty(s: &Option<String>) -> Option<&str> {
+        s.as_deref().filter(|v| !v.is_empty())
+    }
     let text = match take {
         "label" => nonempty(&el.label),
         "identifier" => nonempty(&el.identifier),
         "text" => nonempty(&el.value).or_else(|| nonempty(&el.label)),
-        _ => nonempty(&el.value)
-            .or_else(|| el.label.as_deref().and_then(|l| l.split_once(", ")).map(|(_, rest)| rest.to_string())),
+        _ => nonempty(&el.value).or_else(|| el.label.as_deref().and_then(|l| l.split_once(", ")).map(|(_, rest)| rest)),
     }?;
-    match regex {
-        None => Some(text),
+    let taken = match regex {
+        None => text,
         Some(r) => {
-            let caps = r.captures(&text)?;
+            let caps = r.captures(text)?;
             let m = if caps.len() > 1 { caps.get(1) } else { caps.get(0) };
-            m.map(|m| m.as_str().to_string())
+            m?.as_str()
         }
-    }
+    };
+    Some(taken.to_string())
 }
 
 /// `bad regex: <reason>` for take regexes (read_field, read_list columns).
