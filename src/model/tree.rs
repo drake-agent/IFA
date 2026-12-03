@@ -217,8 +217,7 @@ impl Screen {
         self.elements
             .iter()
             .map(|e| {
-                let f =
-                    e.frame.map(|f| [f.x.round() as i64, f.y.round() as i64, f.w.round() as i64, f.h.round() as i64]);
+                let f = e.frame.map(|f| [f.x, f.y, f.w, f.h].map(|v| v.round() as i64));
                 (e.role.clone(), e.label.clone(), e.value.clone(), f)
             })
             .collect()
