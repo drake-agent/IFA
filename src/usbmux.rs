@@ -322,15 +322,15 @@ pub async fn read_pair_record_at(addr: &UsbmuxdAddr, udid: &str, limit: Duration
 /// English and Korean hints for `no_device`.
 pub fn no_device_hint() -> String {
     t(
-        "폰을 USB로 연결하거나 컴퓨터와 같은 LAN에 두고 화면을 켜 주세요. USB로 신뢰한 폰이 검색되지 않으면 `ifa --udid <UDID> connect --ip <폰 IP>`로 주소를 검증·저장하세요. 처음이라면 `ifa setup`을 실행하세요.",
-        "Plug the phone in, or put it on the same LAN and wake it. For a USB-paired phone missing from discovery, verify and save its address with `ifa --udid <UDID> connect --ip <phone IP>`. First time? Run `ifa setup`.",
+        "폰을 USB로 연결하거나, 무선 검색이 되도록 컴퓨터와 같은 LAN에 두고 화면을 켜세요. USB로 페어링한 폰이 검색에 나타나지 않으면 `ifa --udid <UDID> connect --ip <폰 IP>` 명령으로 주소를 검증해 저장할 수 있습니다. 처음 설정할 때 쓰는 명령은 `ifa setup`입니다.",
+        "Connect the phone over USB, or keep it on the same LAN as the computer and wake its screen for wireless discovery. If a USB-paired phone is missing from the results, you can verify and save its address with `ifa --udid <UDID> connect --ip <phone IP>`. For first-time setup, run `ifa setup`.",
     )
 }
 
 pub fn multiple_devices_hint() -> String {
     t(
-        "`--udid <UDID>`로 하나를 고르거나 ~/.config/ifa/config.toml에 `udid = \"…\"`를 적으세요.",
-        "Pick one with `--udid <UDID>` or put `udid = \"…\"` in ~/.config/ifa/config.toml.",
+        "`--udid <UDID>` 옵션으로 폰 하나를 지정하거나 ~/.config/ifa/config.toml에 `udid = \"…\"` 설정을 추가하세요.",
+        "Select one phone with `--udid <UDID>`, or add `udid = \"…\"` to ~/.config/ifa/config.toml.",
     )
 }
 

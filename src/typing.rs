@@ -30,16 +30,16 @@ fn with_cmd(usage: u8) -> KeyCombo {
 /// The hint every failure after input carries.
 fn already_sent() -> String {
     t(
-        "입력은 이미 보냈습니다. 자동으로 다시 입력하거나 제출하지 말고, 먼저 `ifa read`나 스크린샷으로 확인하세요.",
-        "Input has already been sent. Do not automatically retype or submit; check with `ifa read` or a screenshot first.",
+        "입력은 이미 전송되었습니다. 자동으로 다시 보내거나 다시 입력하거나 제출하지 마세요. 먼저 `ifa read` 또는 스크린샷으로 화면을 확인하세요.",
+        "The input has already been sent. Do not automatically resend, retype, or submit it. First check the screen with `ifa read` or a screenshot.",
     )
 }
 
 /// The clipboard note when something copied in an app could not be put back.
 fn clipboard_note() -> String {
     t(
-        "폰 클립보드에 앱에서 복사한 내용이 있었는데, 여기서는 읽을 수 없어(읽으면 폰 클립보드가 1분쯤 멈춥니다) 되돌려 놓지 못했습니다. 입력한 텍스트는 클립보드에서 지웠습니다.",
-        "The phone's clipboard held something copied in an app, which cannot be read from here (reading it stalls the phone's clipboard for about a minute), so it could not be put back. The typed text was cleared from the clipboard.",
+        "앱 안에서 복사하신 클립보드 내용은 복원하지 못했습니다. 그 내용을 읽으면 폰 클립보드가 약 1분 동안 멈추기 때문에 읽지 않았습니다. 입력한 텍스트는 클립보드에서 제거했습니다.",
+        "Content you copied inside an app could not be restored. ifa avoided reading it because that would stall the phone's clipboard for about a minute. The typed text has been removed from the clipboard.",
     )
 }
 
@@ -71,8 +71,8 @@ fn focused(screen: &Screen) -> Res<Element> {
         [one] => Ok((*one).clone()),
         _ => Err(Fail::not_sent(crate::codes::NO_FOCUSED_FIELD, "no text field has the keyboard right now")
             .hint(t(
-                "먼저 입력할 칸을 `ifa tap`으로 눌러 키보드를 띄우세요.",
-                "Tap the field first with `ifa tap` so the keyboard comes up.",
+                "키보드가 나타나도록 먼저 `ifa tap`으로 입력란을 누르세요.",
+                "First tap the input field using `ifa tap` to bring up the keyboard.",
             ))
             .with("screen_summary", screen.summary(12))),
     }

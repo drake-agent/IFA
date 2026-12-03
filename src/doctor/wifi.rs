@@ -49,7 +49,7 @@ pub(super) fn wifi_check(f: &WifiFacts, ko: bool) -> Check {
     if f.listing.is_err() {
         return warn(pick(
             ko,
-            "usbmuxd에서 무선 연결 정보를 가져오지 못했습니다. 컴퓨터의 Apple 기기 서비스와 USB 연결을 확인한 뒤 `ifa doctor`를 다시 실행하세요.",
+            "usbmuxd에서 무선 연결 정보를 읽어 오지 못했어요. 컴퓨터의 Apple 기기 서비스와 USB 연결 상태를 점검한 다음 `ifa doctor`를 다시 실행하세요.",
             "Could not query wireless connections from usbmuxd. Check the computer's Apple device service and USB connection, then run `ifa doctor` again.",
         ));
     }
@@ -62,7 +62,7 @@ pub(super) fn wifi_check(f: &WifiFacts, ko: bool) -> Check {
     if flag(report, "SupportsWifi") == Some(false) && flag(report, "SupportsWifiSyncing") == Some(false) {
         return warn(pick(
             ko,
-            "기기가 SupportsWifi=false, SupportsWifiSyncing=false를 보고합니다. 무선 설정은 자동으로 바꾸지 않았습니다. USB를 사용하세요.",
+            "기기에서 SupportsWifi=false, SupportsWifiSyncing=false로 보고하고 있어요. 무선 설정은 자동으로 변경하지 않았어요. USB로 연결해서 사용하세요.",
             "The device reports SupportsWifi=false and SupportsWifiSyncing=false. Wireless settings were not changed automatically. Use USB.",
         ));
     }
@@ -74,7 +74,7 @@ pub(super) fn wifi_check(f: &WifiFacts, ko: bool) -> Check {
         let keys = off.join(" / ");
         return warn(if ko {
             format!(
-                "기기의 무선 디버깅/Wi-Fi 연결 플래그({keys})가 꺼져 있습니다. USB를 연결한 채 `ifa setup --fix-wifi` 또는 `ifa doctor --fix-wifi`를 실행하세요. 직접 설정하려면 Finder의 \"Wi-Fi 연결 시 이 iPhone 보기\"(Windows는 Apple Devices)와 Xcode의 \"Connect via network\"를 확인하세요. 자동 설정이 실패했다면 detail에 있습니다."
+                "기기의 무선 디버깅/Wi-Fi 연결 플래그({keys})가 꺼져 있어요. USB 연결을 유지한 상태에서 `ifa setup --fix-wifi` 또는 `ifa doctor --fix-wifi`를 실행하세요. 직접 설정하려면 Finder의 \"Wi-Fi 연결 시 이 iPhone 보기\"(Windows에서는 Apple Devices)와 Xcode의 \"Connect via network\"를 확인하세요. 자동 설정에 실패한 경우에는 detail에서 내용을 확인하세요."
             )
         } else {
             format!(
@@ -85,13 +85,13 @@ pub(super) fn wifi_check(f: &WifiFacts, ko: bool) -> Check {
     if flag(report, "EnableWifiConnections") == Some(true) && flag(report, "EnableWifiDebugging") == Some(true) {
         return warn(pick(
             ko,
-            "EnableWifiConnections와 EnableWifiDebugging이 모두 켜져 있지만 usbmuxd에 Network 연결이 없습니다. 같은 LAN인지, AP/클라이언트 격리가 있는지, mDNS/Bonjour(_apple-mobdev2._tcp.local.)가 막혔는지 확인하세요. 폰 IP를 안다면 `ifa --udid <UDID> connect --ip <폰 IP>`로 등록하세요. 방금 켰다면 잠시 뒤 `ifa doctor`를 다시 실행하세요.",
+            "EnableWifiConnections와 EnableWifiDebugging이 모두 켜져 있는데 usbmuxd에 Network 연결이 보이지 않아요. 같은 LAN에 연결되어 있는지, AP/클라이언트 격리가 설정되어 있는지, mDNS/Bonjour(_apple-mobdev2._tcp.local.)가 차단되어 있는지 확인하세요. 폰 IP를 알고 있다면 `ifa --udid <UDID> connect --ip <폰 IP>`로 등록하세요. 설정을 방금 켰다면 잠시 기다린 뒤 `ifa doctor`를 다시 실행하세요.",
             "EnableWifiConnections and EnableWifiDebugging are both on, but usbmuxd has no Network connection. Check the same LAN, AP/client isolation, and whether mDNS/Bonjour (_apple-mobdev2._tcp.local.) is blocked. If the phone IP is known, register it with `ifa --udid <UDID> connect --ip <phone IP>`. If just enabled, run `ifa doctor` again shortly.",
         ));
     }
     warn(pick(
         ko,
-        "기기의 무선 플래그를 확인하지 못했습니다(detail 참고). USB로 연결하고 잠금을 푼 뒤 이 컴퓨터를 신뢰하고 `ifa doctor`를 다시 실행하세요. 무선 설정은 Finder/Apple Devices와 Xcode의 \"Connect via network\"에서도 확인할 수 있습니다.",
+        "기기의 무선 플래그를 확인할 수 없었어요(detail 참고). USB로 연결하고 기기 잠금을 해제한 뒤, 이 컴퓨터를 신뢰하도록 설정하고 `ifa doctor`를 다시 실행하세요. 무선 설정은 Finder/Apple Devices와 Xcode의 \"Connect via network\"에서도 확인하세요.",
         "Could not confirm the device's wireless flags (see detail). Connect by USB, unlock and trust this computer, then run `ifa doctor` again. Wireless settings can also be checked in Finder/Apple Devices and Xcode's \"Connect via network\".",
     ))
 }

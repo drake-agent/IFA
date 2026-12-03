@@ -36,15 +36,15 @@ impl Probe for DirectProbe {
 
 pub fn identity_hint() -> String {
     t(
-        "아이폰을 깨워 잠금을 풀고 IP 주소를 확인하세요. 처음 연결한다면 USB로 연결해 이 컴퓨터를 신뢰해야 합니다.",
-        "Wake and unlock the iPhone, confirm its IP address, and pair by USB first if needed.",
+        "아이폰을 깨워 잠금을 해제하고 IP 주소가 맞는지 확인하세요. 처음 페어링한다면 USB로 연결한 뒤 폰에서 '이 컴퓨터 신뢰'를 탭하세요.",
+        "Wake and unlock the iPhone, then check its IP address. For first-time pairing, connect over USB and tap Trust This Computer on the phone.",
     )
 }
 
 pub fn success_hint() -> String {
     t(
-        "주소를 저장했습니다. 이후 같은 UDID로 read·doctor·MCP·스크립트를 실행할 수 있습니다. 개발자 서비스 준비 상태는 doctor로 확인하세요.",
-        "Address saved. Use the same UDID for read, doctor, MCP and scripts. Check developer-service readiness with doctor.",
+        "주소가 저장되었습니다. 같은 UDID를 read, doctor, MCP, 스크립트에 사용해 주세요. 개발자 서비스가 준비되었는지는 doctor로 확인해 주세요.",
+        "The address has been saved. Use the same UDID with read, doctor, MCP and scripts. Use doctor to check whether developer services are ready.",
     )
 }
 

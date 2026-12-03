@@ -37,8 +37,8 @@ pub(super) struct LockFacts {
 fn unreadable_action(ko: bool) -> String {
     pick(
         ko,
-        "폰의 화면 읽기 서비스(axauditd)가 응답하지 않습니다. ifa가 그 서비스를 다시 띄웠거나 2분 안에 다시 띄웁니다. 잠시 뒤 `ifa doctor`를 다시 실행하고, 계속 실패하면 폰을 재시동하세요.",
-        "No answer from the phone's screen reading (its axauditd service). ifa has restarted it or will within 2 minutes. Run `ifa doctor` again shortly; if it keeps failing, restart the phone.",
+        "폰의 화면 읽기 서비스(axauditd)가 응답하지 않습니다. ifa가 이 서비스의 재시작을 이미 시도했거나 2분 안에 시도합니다. 잠시 후 `ifa doctor`를 다시 실행하고, 문제가 계속되면 폰을 재시동하세요.",
+        "The phone's screen-reading service (axauditd) is not responding. ifa has already attempted to restart it, or will attempt that within 2 minutes. Run `ifa doctor` again shortly; if the problem persists, restart the phone.",
     )
 }
 
@@ -77,16 +77,16 @@ pub(super) fn lock_checks(f: &LockFacts, ko: bool) -> (Vec<Check>, bool) {
     let settings = match (launched, reading) {
         (Some(Err(e)), _) => Check::new("settings_in_front", true, Status::Fail).detail(e.clone()).action(pick(
             ko,
-            "설정 앱을 열지 못했습니다. 폰 화면을 확인하고 다시 시도하세요.",
-            "Settings could not be opened. Check the phone's screen and try again.",
+            "설정 앱을 열 수 없어요. 폰 화면을 확인한 뒤 다시 시도하세요.",
+            "Couldn't open Settings. Check the phone screen, then retry.",
         )),
         _ if in_front => Check::new("settings_in_front", true, Status::Ok),
         (_, Some(Ok(_))) => Check::new("settings_in_front", true, Status::Fail)
             .detail("Settings was launched but another screen is in front")
             .action(pick(
                 ko,
-                "설정 앱이 앞으로 오지 않았습니다. 폰 화면에 가리는 창이나 알림이 있는지 확인하세요.",
-                "Settings did not come to the front. Check the phone's screen for a window or alert in the way.",
+                "설정 앱이 화면 맨 앞에 표시되지 않았어요. 폰에서 창이나 알림이 가리고 있는지 확인하세요.",
+                "Settings didn't come to the foreground. Check the phone screen for a window or alert blocking it.",
             )),
         _ => Check::new("settings_in_front", true, Status::Skipped).detail("the screen cannot be read"),
     };
@@ -101,8 +101,8 @@ pub(super) fn lock_checks(f: &LockFacts, ko: bool) -> (Vec<Check>, bool) {
         }
         _ => Check::new("accessibility_tree", true, Status::Fail).action(pick(
             ko,
-            "폰 화면이 켜져 있는지 확인하고 다시 시도하세요.",
-            "Make sure the phone's screen is on and try again.",
+            "폰 화면이 켜져 있는지 확인한 뒤 다시 시도하세요.",
+            "Check that the phone's screen is on, then try again.",
         )),
     };
     let tree_ok = tree.status == Status::Ok;
@@ -159,8 +159,8 @@ async fn scroll(ctx: &mut Ctx, direction: &str) -> Result<(), String> {
 pub(super) async fn touch_test(ctx: &mut Ctx, before: &Screen, ko: bool) -> Check {
     let fail_action = pick(
         ko,
-        "설정 → 개발자 → 'UI 자동화 활성화'를 켜고 다시 시도하세요. 그래도 안 되면 폰을 재시동하세요.",
-        "Turn on Settings → Developer → Enable UI Automation and try again. If it still fails, restart the phone.",
+        "설정 → 개발자 → 'UI 자동화 활성화'를 켠 뒤 다시 시도하세요. 계속 실패하면 폰을 재시동하세요.",
+        "Switch on Settings → Developer → Enable UI Automation, then give it another try. If that still fails, restart the phone.",
     );
     let fail = |d: String| Check::new("touch_input", true, Status::Fail).detail(d).action(fail_action.clone());
     let start = before.signature();
