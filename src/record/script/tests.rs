@@ -231,20 +231,7 @@ fn login(user: &str, password: &str) -> Screen {
 }
 
 #[tokio::test(start_paused = true)]
-async fn secure_text_is_never_written() {
-    let dir = tempfile::tempdir().unwrap();
-    let secret = "hunter2-비밀";
-    let fake = phone(login("", ""), &[login("", "hunt"), login("", secret)]);
-    let r = record(&fake, dir.path(), "secure").await;
-    let text = saved(&r);
-    assert_eq!(text.matches("// secure field skipped").count(), 1, "{text}");
-    assert!(!text.contains("hunt"), "{text}");
-    assert!(!text.contains("비밀"), "{text}");
-    assert_eq!((&r["known_steps"], &r["unknown_steps"], &r["skipped_steps"]), (&json!(1), &json!(0), &json!(1)));
-}
-
-#[tokio::test(start_paused = true)]
-async fn typing_keeps_the_final_text_and_a_switch_is_a_tap() {
+async fn typing_is_one_comment_and_a_switch_is_a_tap() {
     let dir = tempfile::tempdir().unwrap();
     let mut on = el("s", "switch", Some("비행기 모드"), (0.0, 300.0, 400.0, 44.0));
     on.value = Some("0".into());
@@ -256,14 +243,15 @@ async fn typing_keeps_the_final_text_and_a_switch_is_a_tap() {
         sc
     };
     let fake = phone(with("", "0"), &[with("dr", "0"), with("drake \"q\"", "0"), with("drake \"q\"", "1")]);
-    let text = saved(&record(&fake, dir.path(), "typing").await);
+    let r = record(&fake, dir.path(), "typing").await;
+    let text = saved(&r);
+    assert!(!text.contains("drake") && !text.contains("type("), "{text}");
+    counts_match(&r, &text);
     let lines: Vec<&str> = text.lines().skip(3).collect();
     assert_eq!(
         lines,
         [
-            "scroll(\"down\", { until: {\"label\":\"아이디\",\"role\":\"text_field\"} });",
-            "tap({\"label\":\"아이디\",\"role\":\"text_field\"});",
-            "type(\"drake \\\"q\\\"\", { clear: true });",
+            "// typed text not recorded: 아이디",
             "scroll(\"down\", { until: {\"label\":\"비행기 모드\",\"role\":\"switch\"} });",
             "tap({\"label\":\"비행기 모드\",\"role\":\"switch\"});",
         ]
@@ -304,7 +292,7 @@ async fn phone_text_stays_data() {
             continue;
         }
         let (call, rest) = line.split_once('(').unwrap();
-        assert!(["launch", "waitFor", "scroll", "tap", "type"].contains(&call), "{line}");
+        assert!(["launch", "waitFor", "scroll", "tap"].contains(&call), "{line}");
         let arg = rest.strip_suffix(");").unwrap();
         let arg = arg.strip_prefix("\"down\", { until: ").and_then(|a| a.strip_suffix(" }")).unwrap_or(arg);
         let arg = arg.strip_suffix(", { restart: true }").unwrap_or(arg);
@@ -379,11 +367,11 @@ async fn bad_arguments() {
 fn ambiguous_rows_are_unknown() {
     let mut home = settings_home();
     home.elements.push(row("r8", "일반", 300.0));
-    assert!(matches!(infer::infer(&home, &general(), &[], &[]), Step::Unknown { .. }));
+    assert!(matches!(infer::infer(&home, &general(), &[]), Step::Unknown { .. }));
     // A text and a button of that label: the button.
     let mut home = settings_home();
     home.elements.push(el("t", "text", Some("일반"), (10.0, 250.0, 100.0, 20.0)));
-    assert!(matches!(infer::infer(&home, &general(), &[], &[]), Step::Tap { .. }));
+    assert!(matches!(infer::infer(&home, &general(), &[]), Step::Tap { .. }));
 }
 
 /// 일반 as it first comes up, 정보 below the fold; then scrolled.
@@ -436,28 +424,6 @@ async fn replaying_a_scroll_to_a_row_below_the_fold() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_secure_field_shown_as_text_stays_secret() {
-    let dir = tempfile::tempdir().unwrap();
-    let field = |role: &str, v: &str| {
-        let mut f = el("k", role, Some("열쇠"), (0.0, 250.0, 400.0, 44.0));
-        f.value = Some(v.into());
-        screen("Safari", 400.0, 800.0, vec![header("로그인"), f])
-    };
-    // "Show password": the same field comes back as a plain text field.
-    let fake = phone(field("secure_text_field", ""), &[field("text_field", ""), field("text_field", "s3cr3t-열쇠값")]);
-    let r = record(&fake, dir.path(), "shown").await;
-    let text = saved(&r);
-    assert!(!text.contains("s3cr3t"), "{text}");
-    assert_eq!(text.matches("// secure field skipped").count(), 1, "{text}");
-    // A field named as a password is secret even if never seen secure.
-    let mut pw = el("p", "text_field", Some("Password"), (0.0, 250.0, 400.0, 44.0));
-    assert!(infer::secret_like(&pw));
-    pw.label = Some("이메일".into());
-    pw.hint = Some("비밀번호를 입력하세요".into());
-    assert!(infer::secret_like(&pw));
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_recording_left_running_is_saved_when_the_daemon_stops() {
     let dir = tempfile::tempdir().unwrap();
     let fake = phone(settings_home(), &[general()]);
@@ -483,27 +449,6 @@ async fn a_recording_left_running_is_saved_when_the_daemon_stops() {
     assert!(crate::scripts::list_in(dir.path()).iter().any(|s| s.name.starts_with("recorded-")));
 }
 
-#[test]
-fn localized_and_masked_password_fields_are_secret() {
-    let field = |label: &str, id: Option<&str>, value: &str| {
-        let mut f = el("f", "text_field", Some(label), (0.0, 250.0, 400.0, 44.0));
-        f.identifier = id.map(String::from);
-        f.value = Some(value.into());
-        f
-    };
-    for f in [
-        field("Passwort", None, ""),
-        field("Mot de passe", None, ""),
-        field("Contraseña", None, ""),
-        field("パスワード", None, ""),
-        field("Kennwort", Some("user_pass"), ""),
-        field("코드", None, "••••"),
-    ] {
-        assert!(infer::secret_like(&f), "{:?}", f.label);
-    }
-    assert!(!infer::secret_like(&field("검색", None, "제주")));
-}
-
 #[tokio::test(start_paused = true)]
 async fn a_failed_save_on_exit_keeps_the_recording() {
     let dir = tempfile::tempdir().unwrap();
@@ -517,4 +462,132 @@ async fn a_failed_save_on_exit_keeps_the_recording() {
     assert!(c.script_recorder.live(), "the only copy was dropped");
     let r = command(&mut c, dir.path(), json!({"action": "stop"})).await.unwrap();
     assert_eq!(r["name"], "kept");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_save_on_ifa_stop_keeps_the_recording() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = phone(settings_home(), &[general()]);
+    let mut c = ctx(&fake);
+    command(&mut c, dir.path(), json!({"action": "start", "name": "kept"})).await.unwrap();
+    let blocked = dir.path().join("not-a-folder");
+    std::fs::write(&blocked, "").unwrap();
+    // `ifa stop`, a newer build or a signal: refused, nothing ended.
+    let e = c.stop_in("stopped", &blocked).await.unwrap_err();
+    assert_eq!(e.code, "recording_running");
+    assert!(!e.message.contains("설정") && !e.message.contains("일반"), "{}", e.message);
+    assert!(c.script_recorder.live(), "the only copy was dropped");
+    // With a writable folder the next stop saves it and goes ahead.
+    c.stop_in("stopped", dir.path()).await.unwrap();
+    assert!(!c.script_recorder.live());
+    assert!(dir.path().join("kept.js").exists());
+}
+
+/// `skipped_steps` is the number of typed-text and hidden comments,
+/// `known_steps` the `launch` and `tap` calls.
+fn counts_match(r: &Fields, text: &str) {
+    let skipped = text.matches("// typed text not recorded: ").count()
+        + text.matches("// step hidden: it showed typed text\n").count();
+    let known = text.lines().filter(|l| l.starts_with("launch(") || l.starts_with("tap(")).count();
+    assert_eq!(r["skipped_steps"], json!(skipped), "{text}");
+    assert_eq!(r["known_steps"], json!(known), "{text}");
+}
+
+/// A screen titled `title` with one field (`label`, `identifier`) holding `value`.
+fn form(title: &str, role: &str, label: Option<&str>, identifier: Option<&str>, value: &str) -> Screen {
+    let mut f = el("f", role, label, (0.0, 250.0, 400.0, 44.0));
+    f.identifier = identifier.map(String::from);
+    f.value = Some(value.into());
+    screen("메모", 400.0, 800.0, vec![header(title), f])
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unnamed_field_is_one_comment_without_its_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |v: &str| form("새 메모", "text_field", None, None, v);
+    let fake = phone(at(""), &[at("Zq8"), at("Zq81-mp")]);
+    let r = record(&fake, dir.path(), "unnamed").await;
+    let text = saved(&r);
+    assert_eq!(text.matches("// typed text not recorded: field\n").count(), 1, "{text}");
+    assert!(!text.contains("type("), "{text}");
+    assert!(!text.contains("Zq8"), "{text}");
+    counts_match(&r, &text);
+    assert_eq!((&r["known_steps"], &r["skipped_steps"]), (&json!(1), &json!(1)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_password_field_no_guess_finds_keeps_its_text_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |v: &str| form("Anmelden", "text_field", Some("Kennwort"), Some("user_login"), v);
+    let fake = phone(at(""), &[at("geh"), at("geheim-Wx42")]);
+    let r = record(&fake, dir.path(), "kennwort").await;
+    let text = saved(&r);
+    assert!(!text.contains("geheim-Wx42") && !text.contains("geh\""), "{text}");
+    assert!(text.contains("// typed text not recorded: Kennwort\n"), "{text}");
+    counts_match(&r, &text);
+}
+
+#[tokio::test(start_paused = true)]
+async fn typed_text_shown_again_hides_that_step() {
+    // A title that shows the typed text: an unknown step naming it.
+    let dir = tempfile::tempdir().unwrap();
+    let at = |v: &str| form("새 메모", "text_field", Some("제목"), None, v);
+    let shown = screen("메모", 400.0, 800.0, vec![back("메모"), header("echo-Pt73")]);
+    let fake = phone(at(""), &[at("echo-Pt73"), shown]);
+    let r = record(&fake, dir.path(), "echo").await;
+    let text = saved(&r);
+    assert!(!text.contains("echo-Pt73"), "{text}");
+    assert!(text.contains("// step hidden: it showed typed text\n"), "{text}");
+    assert!(text.lines().next().unwrap().ends_with("새 메모 › ?"), "{text}");
+    counts_match(&r, &text);
+
+    // A row that shows the typed text, tapped to open its screen.
+    let dir = tempfile::tempdir().unwrap();
+    let mut listed = at("echo-Pt73");
+    listed.elements.push(row("r", "echo-Pt73 메모", 400.0));
+    let opened = screen("메모", 400.0, 800.0, vec![back("메모"), header("echo-Pt73 메모")]);
+    let fake = phone(at(""), &[at("echo-Pt73"), listed, opened]);
+    let r = record(&fake, dir.path(), "echo-row").await;
+    let text = saved(&r);
+    assert!(!text.contains("echo-Pt73"), "{text}");
+    assert_eq!(text.matches("// step hidden: it showed typed text\n").count(), 1, "{text}");
+    assert_eq!(text.lines().filter(|l| l.starts_with("tap(")).count(), 0, "{text}");
+    counts_match(&r, &text);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_value_already_there_at_start_is_watched() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |v: &str| form("받는 사람", "search_field", Some("검색"), None, v);
+    let shown = screen("메모", 400.0, 800.0, vec![back("받는 사람"), header("pre-Kv55")]);
+    let fake = phone(at("pre-Kv55"), &[shown]);
+    let r = record(&fake, dir.path(), "pre").await;
+    let text = saved(&r);
+    assert!(!text.contains("pre-Kv55"), "{text}");
+    assert!(text.contains("// step hidden: it showed typed text\n"), "{text}");
+    counts_match(&r, &text);
+    // A placeholder (the value is the field's label) is not watched.
+    assert!(infer::watched_values(&form("t", "search_field", Some("검색"), None, "검색"), true).is_empty());
+    assert_eq!(infer::watched_values(&form("t", "search_field", Some("검색"), None, "검색"), false), ["검색"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_short_value_hides_every_step_it_is_in() {
+    let dir = tempfile::tempdir().unwrap();
+    // `일` typed in a field of the Settings home screen; 일반 then holds it.
+    let with = |v: &str| {
+        let mut s = settings_home();
+        let mut f = el("f", "search_field", Some("검색"), (0.0, 150.0, 400.0, 44.0));
+        f.value = Some(v.into());
+        s.elements.push(f);
+        s
+    };
+    let fake = phone(with(""), &[with("일"), general()]);
+    let r = record(&fake, dir.path(), "short").await;
+    let text = saved(&r);
+    assert!(text.contains("// typed text not recorded: 검색\n"), "{text}");
+    assert!(text.contains("// step hidden: it showed typed text\n"), "{text}");
+    assert!(!text.contains("일반"), "{text}");
+    counts_match(&r, &text);
+    assert_eq!((&r["known_steps"], &r["unknown_steps"], &r["skipped_steps"]), (&json!(1), &json!(0), &json!(2)));
 }

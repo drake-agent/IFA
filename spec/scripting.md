@@ -193,9 +193,13 @@ A person shows a flow once on the phone; ifa saves it as a saved script (§1.6) 
 - While recording, the daemon reads the phone every 500 ms between commands (a command in flight is never waited for;
   a failed reading is skipped), for at most `record_max_secs` (config, default 1800 s); until then the recording keeps
   the daemon from exiting for idleness. A recording left running longer is no longer read. A recording still running
-  when the daemon stops (`ifa stop`, idle exit, a newer build) is saved without asking the phone, under its name or a
-  generated one when that is taken, and the daemon log names the file; a later `stop` then answers `no_recording`.
-  When that save fails before an idle exit, the daemon does not exit and keeps the recording for `stop`.
+  when the daemon is to stop (`ifa stop`, idle exit, a newer build taking over, SIGTERM or SIGINT) is saved without
+  asking the phone, under its name or a generated one when that is taken, and the daemon log names the file; a later
+  `stop` then answers `no_recording`. No exit drops a recording the daemon could keep: when that save fails, the
+  daemon does not exit and keeps the recording live for `ifa record-script stop`. `ifa stop` and the client of a newer
+  build then get `not_sent` `recording_running` (`a script recording could not be saved, so the daemon keeps
+  running`, no recording contents); on a signal the daemon logs the same and stays up, and each later signal tries the
+  save again. Only SIGKILL, which no process can catch, can drop an unsaved recording.
 - A screen's **title** is the topmost labelled `header` element (role or trait) of the front app (the first listed
   app). Two readings differ when the front app, the title, or the value of a switch, text field, search field or
   secure text field present on both differs; scrolling, focus, the keyboard and other text do not count. A different
@@ -207,31 +211,34 @@ A person shows a flow once on the phone; ifa saves it as a saved script (§1.6) 
   2. A new title → `tap({"label": <title>, "role": <role>})` on the one element of the screen before whose label is the
      new title (a row, or a back button); when several carry it, the one button, link, tab, cell or other. None, or
      still several → unknown.
-  3. The same title: a secret field's value changed → the comment `// secure field skipped`. A field is secret when it
-     is a secure text field, has the `secure_text` trait, its value is only mask characters (`•●*∙·`), its label,
-     identifier or hint holds (any case) `pass`, `pwd`, `pin`, `secret` or a word for password in a common phone
-     language (Spanish, Portuguese, Dutch, Swedish, Finnish, Polish, Czech, Italian, Russian, Japanese, Chinese,
-     Korean), or a field of its label or identifier was secret in any earlier reading of the recording (a password the
-     app shows as text). A false match only keeps that field's text out of the script. One switch's value
-     changed → `tap({label, role: "switch"})`; one text or search field's value changed →
-     `tap({label, role})` then `type(<the field's new value>, { clear: true })`. Several changed → unknown.
+  3. The same title: one switch's value changed → `tap({label, role: "switch"})`. One text, search or secure text
+     field's value changed → the comment `// typed text not recorded: <field>` (`<field>` = its label, else its
+     identifier, else `field`); typed text is never written, and the person fills it in by hand. Several changed →
+     unknown.
   
-  A step needs a selector that picks one element on its screen (by label, else identifier, with the role); otherwise
-  it is unknown. A `tap` (and the `tap` before a `type`) is preceded by `scroll("down", { until: <its selector> })`
+  A `tap` needs a selector that picks one element on its screen (by label, else identifier, with the role); otherwise
+  it is unknown. A `tap` is preceded by `scroll("down", { until: <its selector> })`
   when its element was not on screen in the first settled reading of that screen (the person scrolled to it), and
   always on the screen an app was launched fresh on (its scroll position at the start is not the replay's). After a `launch` or a title `tap`, `waitFor({label, role})` on the new screen's title follows (none when
-  it has no title). More typing into the same field keeps only the final text; repeated secure input in the same field
-  gives one comment. The app in front at `start` is the first step: `launch(<app>, { restart: true })` and a wait for
+  it has no title). More typing into the same field gives one comment. The app in front at `start` is the first step: `launch(<app>, { restart: true })` and a wait for
   its title.
 - An unexplained change is the comment `// unknown step: <title before> → <title after>` (the app's name when a screen
   has no title, `?` when neither), never a coordinate tap. A script with unknown or skipped steps is still saved; the
   comments tell the person what to fill in, and replaying it past them is not promised.
+- **Typed text stays out.** The **watch list** is every non-empty value any text, search or secure text field showed in
+  any reading the recorder took (settled or not), plus each field's value at `start` unless it equals that field's
+  label (a placeholder). A **phone string** is any string copied from a reading into the file: app names and bundle
+  ids, selector labels, identifiers and roles, `waitFor`/`scroll` targets, description-line titles, `// unknown step:`
+  titles and `<field>`. A phone string containing a watch-list value as a substring (compared after the selector NFC
+  and trim, before escaping) is never written: its step (with its `scroll` and `waitFor`) becomes
+  `// step hidden: it showed typed text`, and a description-line title becomes `?`. Short values are not exempt: a
+  one-letter value hides every step whose phone strings contain it. The generator's own text (call names, comment
+  words such as `field`) is not a phone string. Values the recorder never read are outside the rule.
 - The file: the first line is the description `// 기록한 흐름: <title> › <title> …` (English: `Recorded flow: …`), then
   one call or comment per line. Phone strings are written as JSON string and object literals (U+2028/U+2029 escaped),
-  so they stay data when the script runs; comment text is kept on one line (control characters become spaces). Nothing
-  from a secure text field — value or typed text — is written anywhere in the file. `known_steps` counts `launch`, `tap`
-  and `type` steps, `skipped_steps` the secure-field comments, `unknown_steps` the unknown comments. With `--human`
-  the `stop` line shows `path` and the three counts.
+  so they stay data when the script runs; comment text is kept on one line (control characters become spaces).
+  `known_steps` counts `launch` and `tap` steps, `skipped_steps` the `typed text not recorded` and `step hidden`
+  comments, `unknown_steps` the unknown comments. With `--human` the `stop` line shows `path` and the three counts.
 - Not recorded: coordinate taps, swipes, pinches, scrolls, keys and buttons as steps; several phones; editing a
   recorded script.
 
@@ -897,9 +904,8 @@ Actions, keys, typing, geometry:
     on 정보 with no error and 4 inputs sent (the `scroll` to 일반 counts though it finds it at once). A row below the
     fold when its screen came up gets a `scroll("down", { until })` before its tap, and the replay scrolls to it.
 55. A title change no element explains gives exactly one `// unknown step: 설정 → 개인정보` line; a back button labelled
-    with the next title is a tap. A secure text field's changed value gives one `// secure field skipped` and the typed
-    text appears nowhere in the file, also when the app then shows the same field as plain text. More typing into one field keeps only the final text (`type(…, { clear: true })`
-    after a tap on the field); a flipped switch is a tap on it. A screen seen in one reading only is no step.
+    with the next title is a tap. Typing into one field gives one `// typed text not recorded: <field>` and no `type(`;
+    a flipped switch is a tap on it. A screen seen in one reading only is no step.
 56. A label holding quotes, `);`, `//`, a newline and U+2028 stays one JSON string in each line; the file has no raw
     U+2028.
 57. `stop` with no recording → `no_recording` `no script recording to stop`; a taken name refuses `start` and `stop`
@@ -908,5 +914,10 @@ Actions, keys, typing, geometry:
     `invalid_argument`.
 58. A recording still running when the daemon stops is saved without a phone reading, under its name, or a generated
     one when its name was taken meanwhile (the other file unchanged).
-59. Fields labelled Passwort, Mot de passe, Contraseña, パスワード, identified `user_pass`, or holding `••••` are
-    secret; a search field holding 제주 is not. A save that fails on exit keeps the recording, and `stop` saves it.
+59. Typed text never reaches the file: an unlabelled, unidentified field typed `Zq8` then `Zq81-mp` gives one
+    `// typed text not recorded: field`; `geheim-Wx42` in a plain field labelled Kennwort is absent; `echo-Pt73` typed
+    and then shown as the next title, or as the label of the row tapped next, hides that step as
+    `// step hidden: it showed typed text` (the description shows `?`); a field holding `pre-Kv55` at `start` hides
+    a later title showing it; a one-letter value hides the tap whose label holds it. `skipped_steps` equals those
+    comments and `known_steps` the `launch` and `tap` calls. A save that fails at idle exit or on `ifa stop` keeps the
+    recording (`ifa stop` → `recording_running`), and a later `stop` with a writable folder saves it.

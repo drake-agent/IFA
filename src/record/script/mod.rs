@@ -41,8 +41,9 @@ struct Live {
     /// Every settled screen's title, for the description.
     trail: Vec<String>,
     seen_apps: Vec<String>,
-    /// Fields seen secret in any reading (label, identifier).
-    secret: Vec<(Option<String>, Option<String>)>,
+    /// The watch list: field values seen in any reading (§1.7). A phone
+    /// string holding one is never written.
+    watch: Vec<String>,
     steps: Vec<Step>,
 }
 
@@ -57,10 +58,10 @@ impl Live {
             candidate: None,
             trail: vec![infer::screen_name(&first)],
             seen_apps: Vec::new(),
-            secret: Vec::new(),
+            watch: Vec::new(),
             steps: Vec::new(),
         };
-        live.note_secrets(&first);
+        live.note(&first, true);
         // The app in front at the start is launched fresh on replay.
         if let Some(app) = infer::front(&first).and_then(|a| a.name.as_deref()).map(clean).filter(|n| !n.is_empty()) {
             live.seen_apps.push(app.clone());
@@ -70,10 +71,11 @@ impl Live {
         live
     }
 
-    fn note_secrets(&mut self, s: &Screen) {
-        for name in infer::secret_names(s) {
-            if !self.secret.contains(&name) {
-                self.secret.push(name);
+    /// Add a reading's field values to the watch list.
+    fn note(&mut self, s: &Screen, start: bool) {
+        for v in infer::watched_values(s, start) {
+            if !self.watch.contains(&v) {
+                self.watch.push(v);
             }
         }
     }
@@ -81,7 +83,7 @@ impl Live {
     /// Take one reading: the same screen refreshes the settled one; a
     /// different one counts once it is seen twice in a row.
     fn see(&mut self, now: Screen) {
-        self.note_secrets(&now);
+        self.note(&now, false);
         if !infer::changed(&self.settled, &now) {
             self.settled = now;
             self.candidate = None;
@@ -94,14 +96,11 @@ impl Live {
     }
 
     fn settle(&mut self, now: Screen) {
-        let mut step = infer::infer(&self.settled, &now, &self.seen_apps, &self.secret);
+        let mut step = infer::infer(&self.settled, &now, &self.seen_apps);
         // A target that was not on screen when its screen came up is
         // scrolled to first; so is any target right after a fresh launch.
-        match &mut step {
-            Step::Tap { target: sel, scroll, .. } | Step::Type { field: sel, scroll, .. } => {
-                *scroll = self.fresh || !infer::visible(sel, &self.entered);
-            }
-            _ => {}
+        if let Step::Tap { target: sel, scroll, .. } = &mut step {
+            *scroll = self.fresh || !infer::visible(sel, &self.entered);
         }
         let launched_fresh = matches!(step, Step::Launch { restart: true, .. });
         if let Step::Launch { app, .. } = &step
@@ -213,18 +212,21 @@ impl Slot {
         };
         let live = self.live.as_mut().expect("a live recording");
         if let Some(r) = last {
-            live.note_secrets(&r.screen);
+            live.note(&r.screen, false);
             if infer::changed(&live.settled, &r.screen) {
                 live.settle(r.screen);
             }
         }
-        let steps: Vec<Step> = live.steps.iter().cloned().map(|s| resolve(s, &apps)).collect();
-        let trail = live.trail.join(" › ");
+        let watch = &live.watch;
+        let steps: Vec<Step> = live.steps.iter().cloned().map(|s| infer::hide(resolve(s, &apps), watch)).collect();
+        let trail: Vec<&str> =
+            live.trail.iter().map(|n| if infer::shows(n, watch) { "?" } else { n.as_str() }).collect();
+        let trail = trail.join(" › ");
         let description = t(&format!("기록한 흐름: {trail}"), &format!("Recorded flow: {trail}"));
         let path = save_new(dir, &name, &infer::script(&description, &steps))?;
         self.live = None;
         let known = steps.iter().filter(|s| s.known()).count();
-        let skipped = steps.iter().filter(|s| matches!(s, Step::SecureSkipped { .. })).count();
+        let skipped = steps.iter().filter(|s| s.skipped()).count();
         Ok(Saved { path, name, known, unknown: steps.len() - known - skipped, skipped })
     }
 

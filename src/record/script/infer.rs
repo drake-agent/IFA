@@ -14,7 +14,7 @@ use crate::selector::clean;
 
 /// Roles a person changes by typing.
 const FIELD_ROLES: &[&str] = &["text_field", "search_field"];
-/// A field whose value is never written anywhere.
+/// A secure text field.
 const SECURE_ROLE: &str = "secure_text_field";
 const SWITCH_ROLE: &str = "switch";
 /// Roles preferred when several elements carry the new header's label.
@@ -57,27 +57,64 @@ pub enum Step {
         wait: Option<Sel>,
         scroll: bool,
     },
-    /// Put the field's whole value in place.
-    Type {
-        field: Sel,
-        text: String,
-        scroll: bool,
-    },
-    /// Something was typed into a secure field; nothing of it is kept.
-    SecureSkipped {
-        field: (String, Option<String>),
+    /// Text was typed into a field (its label, else identifier); the text is
+    /// never kept.
+    Typed {
+        field: Option<String>,
     },
     Unknown {
         before: String,
         after: String,
     },
+    /// A step whose phone strings showed typed text.
+    Hidden,
 }
 
 impl Step {
     /// Whether replaying this step does what the person did.
     pub fn known(&self) -> bool {
-        matches!(self, Step::Launch { .. } | Step::Tap { .. } | Step::Type { .. })
+        matches!(self, Step::Launch { .. } | Step::Tap { .. })
     }
+
+    /// Whether this step is a comment the person fills in by hand.
+    pub fn skipped(&self) -> bool {
+        matches!(self, Step::Typed { .. } | Step::Hidden)
+    }
+
+    /// Every phone string this step would write.
+    fn phone_strings(&self) -> Vec<&str> {
+        fn sel(s: &Sel) -> Vec<&str> {
+            [s.label.as_deref(), s.identifier.as_deref(), Some(s.role.as_str())].into_iter().flatten().collect()
+        }
+        match self {
+            Step::Launch { app, wait, .. } => {
+                let mut out = vec![app.as_str()];
+                out.extend(wait.iter().flat_map(sel));
+                out
+            }
+            Step::Tap { target, wait, .. } => {
+                let mut out = sel(target);
+                out.extend(wait.iter().flat_map(sel));
+                out
+            }
+            Step::Typed { field } => field.iter().map(String::as_str).collect(),
+            Step::Unknown { before, after } => vec![before.as_str(), after.as_str()],
+            Step::Hidden => Vec::new(),
+        }
+    }
+}
+
+/// Whether a phone string holds a watched value (scripting.md §1.7),
+/// compared as cleaned and as it would be written in a comment.
+pub fn shows(text: &str, watch: &[String]) -> bool {
+    let (plain, one_line) = (clean(text), comment_text(text));
+    watch.iter().filter(|w| !w.is_empty()).any(|w| plain.contains(w.as_str()) || one_line.contains(w.as_str()))
+}
+
+/// The step as written: hidden when one of its phone strings shows a
+/// watched value.
+pub fn hide(step: Step, watch: &[String]) -> Step {
+    if step.phone_strings().iter().any(|s| shows(s, watch)) { Step::Hidden } else { step }
 }
 
 /// The front app of a reading.
@@ -115,61 +152,29 @@ pub fn screen_name(s: &Screen) -> String {
     header_text(s).or_else(|| front(s).and_then(|a| text_of(a.name.as_deref()))).unwrap_or_else(|| "?".into())
 }
 
-/// Words that name a password field in a label, identifier or hint, in
-/// the languages phones commonly use. `pass` also covers password,
-/// passcode, Passwort and mot de passe; a word that only looks like one
-/// (passport) just keeps that field's text out of the script.
-const SECRET_WORDS: &[&str] = &[
-    "pass",
-    "pwd",
-    "pin",
-    "secret",
-    "contraseña",
-    "senha",
-    "wachtwoord",
-    "lösenord",
-    "salasana",
-    "hasło",
-    "heslo",
-    "parola",
-    "пароль",
-    "パスワード",
-    "暗証",
-    "密码",
-    "密碼",
-    "口令",
-    "암호",
-    "비밀번호",
-    "패스워드",
-];
-
-/// Characters a masked value is made of.
-fn masked(v: &str) -> bool {
-    let v = v.trim();
-    !v.is_empty() && v.chars().all(|c| matches!(c, '•' | '●' | '*' | '∙' | '·'))
+/// Whether an element is a field a person types into (its value is typed
+/// text, never written).
+pub fn is_field(e: &Element) -> bool {
+    e.role == SECURE_ROLE || FIELD_ROLES.contains(&e.role.as_str())
 }
 
-/// Whether a field holds a secret: a secure text field, one whose value is
-/// masked, or one whose label, identifier or hint names a password (a secure
-/// field the app shows in plain text).
-pub fn secret_like(e: &Element) -> bool {
-    e.role == SECURE_ROLE
-        || e.traits.iter().any(|t| t == "secure_text")
-        || e.value.as_deref().is_some_and(masked)
-        || [&e.label, &e.identifier, &e.hint]
-            .into_iter()
-            .flatten()
-            .any(|t| SECRET_WORDS.iter().any(|w| t.to_lowercase().contains(w)))
-}
-
-/// The (label, identifier) of every secret field on a screen, so the same
-/// field stays secret after the app shows its text.
-pub fn secret_names(s: &Screen) -> Vec<(Option<String>, Option<String>)> {
-    own(s).filter(|e| secret_like(e)).map(|e| (text_of(e.label.as_deref()), text_of(e.identifier.as_deref()))).collect()
+/// The watch list's values a reading adds (scripting.md §1.7): every
+/// non-empty field value of any app, cleaned like a selector. `start`: the
+/// first reading, where a value equal to its field's label is a placeholder
+/// and not watched.
+pub fn watched_values(s: &Screen, start: bool) -> Vec<String> {
+    s.elements
+        .iter()
+        .filter(|e| is_field(e))
+        .filter_map(|e| {
+            let v = text_of(e.value.as_deref())?;
+            (!(start && text_of(e.label.as_deref()).as_ref() == Some(&v))).then_some(v)
+        })
+        .collect()
 }
 
 fn is_control(e: &Element) -> bool {
-    e.role == SWITCH_ROLE || e.role == SECURE_ROLE || FIELD_ROLES.contains(&e.role.as_str())
+    e.role == SWITCH_ROLE || is_field(e)
 }
 
 /// Controls by (role, label, identifier, n-th of that key), with their value.
@@ -258,13 +263,7 @@ pub fn wait_on(s: &Screen) -> Option<Sel> {
 /// The step that most likely took `before` to `after` (both settled and
 /// different). `seen_apps`: the app names already in front during this
 /// recording (a new one is launched fresh, one seen before is resumed).
-/// `secret`: the (label, identifier) of fields seen secret earlier.
-pub fn infer(
-    before: &Screen,
-    after: &Screen,
-    seen_apps: &[String],
-    secret: &[(Option<String>, Option<String>)],
-) -> Step {
+pub fn infer(before: &Screen, after: &Screen, seen_apps: &[String]) -> Step {
     let unknown = || Step::Unknown { before: screen_name(before), after: screen_name(after) };
     // A new front app wins over anything else that changed with it.
     if !same_app(front(before), front(after)) {
@@ -281,7 +280,7 @@ pub fn infer(
     if was != now {
         let Some(title) = now else { return unknown() };
         let rows: Vec<&Element> = own(before)
-            .filter(|e| e.on_screen && e.role != "header" && e.role != SECURE_ROLE)
+            .filter(|e| e.on_screen && e.role != "header" && !is_field(e))
             .filter(|e| text_of(e.label.as_deref()).as_ref() == Some(&title))
             .collect();
         let pick = match rows.as_slice() {
@@ -301,34 +300,22 @@ pub fn infer(
         };
     }
     let changed = changed_controls(before, after);
-    let was_secret = |e: &Element| {
-        let name = (text_of(e.label.as_deref()), text_of(e.identifier.as_deref()));
-        secret.iter().any(|(l, i)| (l.is_some() && *l == name.0) || (i.is_some() && *i == name.1))
-    };
-    if let Some(secure) = changed.iter().find(|e| e.role != SWITCH_ROLE && (secret_like(e) || was_secret(e))) {
-        return Step::SecureSkipped { field: (secure.role.clone(), text_of(secure.label.as_deref())) };
-    }
     match changed.as_slice() {
         [one] if one.role == SWITCH_ROLE => match selector(one, after) {
             Some(target) => Step::Tap { target, wait: None, scroll: false },
             None => unknown(),
         },
-        [one] => match selector(one, after) {
-            Some(field) => Step::Type { field, text: one.value.clone().unwrap_or_default(), scroll: false },
-            None => unknown(),
-        },
+        // Typed text is never written: the person fills it in.
+        [one] => Step::Typed { field: text_of(one.label.as_deref()).or_else(|| text_of(one.identifier.as_deref())) },
         _ => unknown(),
     }
 }
 
-/// Add a step, folding repeats: more typing into the same field keeps only
-/// the final text, and one secure field gives one comment.
+/// Add a step, folding repeats: more typing into the same field gives one
+/// comment.
 pub fn push(steps: &mut Vec<Step>, step: Step) {
-    match (steps.last_mut(), &step) {
-        (Some(Step::Type { field: f0, text: t0, .. }), Step::Type { field, text, .. }) if f0 == field => {
-            *t0 = text.clone();
-        }
-        (Some(Step::SecureSkipped { field: f0 }), Step::SecureSkipped { field }) if f0 == field => {}
+    match (steps.last(), &step) {
+        (Some(Step::Typed { field: f0 }), Step::Typed { field }) if f0 == field => {}
         _ => steps.push(step),
     }
 }
@@ -340,7 +327,7 @@ fn js(v: &Value) -> String {
 }
 
 /// Phone text for a `//` comment: one line, no control characters.
-fn comment_text(s: &str) -> String {
+pub fn comment_text(s: &str) -> String {
     let one: String = s
         .chars()
         .map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{85}') { ' ' } else { c })
@@ -349,7 +336,7 @@ fn comment_text(s: &str) -> String {
 }
 
 /// The script text: a description line, then one statement or comment per
-/// line. Nothing from a secure field is in it.
+/// line. No typed text is in it: steps come here already through [`hide`].
 pub fn script(description: &str, steps: &[Step]) -> String {
     let mut out = format!("// {}\n", comment_text(description));
     let wait = |out: &mut String, w: &Option<Sel>| {
@@ -374,14 +361,11 @@ pub fn script(description: &str, steps: &[Step]) -> String {
                 out.push_str(&format!("tap({});\n", js(&target.to_json())));
                 wait(&mut out, w);
             }
-            Step::Type { field, text, scroll } => {
-                if *scroll {
-                    out.push_str(&format!("scroll(\"down\", {{ until: {} }});\n", js(&field.to_json())));
-                }
-                out.push_str(&format!("tap({});\n", js(&field.to_json())));
-                out.push_str(&format!("type({}, {{ clear: true }});\n", js(&json!(text))));
+            Step::Typed { field } => {
+                let field = field.as_deref().map_or("field".to_string(), comment_text);
+                out.push_str(&format!("// typed text not recorded: {field}\n"));
             }
-            Step::SecureSkipped { .. } => out.push_str("// secure field skipped\n"),
+            Step::Hidden => out.push_str("// step hidden: it showed typed text\n"),
             Step::Unknown { before, after } => {
                 out.push_str(&format!("// unknown step: {} → {}\n", comment_text(before), comment_text(after)));
             }

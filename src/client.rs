@@ -137,10 +137,11 @@ pub async fn forward(udid: &str, cmd: &str, args: Value, since: Instant) -> Valu
 }
 
 /// `connect`: probe and save the address, then stop the phone's daemon so
-/// the next command connects afresh.
+/// the next command connects afresh (a daemon that cannot save its script
+/// recording stays, and its refusal is the answer).
 pub async fn connect_wifi(udid: &str, ip: &str) -> Res<crate::reply::Fields> {
     let mut fields = crate::connect::run(udid, ip).await?;
-    let stopped = stop(udid).await;
+    let stopped = stop(udid).await?;
     fields.insert("daemon_stopped".into(), json!(stopped));
     Ok(fields)
 }
@@ -185,7 +186,8 @@ pub async fn request_at(ep: &Endpoint, cmd: &str, args: Value, opts: &Opts) -> R
             return Ok(reply);
         }
         if attempt < BUILD_ATTEMPTS {
-            stop_at(ep).await;
+            // An older daemon that cannot save its script recording stays.
+            stop_at(ep).await?;
         }
     }
     Err(unreachable("the daemon keeps reporting an older build"))
@@ -261,23 +263,27 @@ fn spawn_daemon(ep: &Endpoint) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Ask the phone's daemon to exit. `true` when one was running.
-pub async fn stop(udid: &str) -> bool {
+/// Ask the phone's daemon to exit. `true` when one was running; the
+/// daemon's refusal when it stays (a script recording it could not save).
+pub async fn stop(udid: &str) -> Res<bool> {
     stop_at(&Endpoint::for_udid(udid)).await
 }
 
-pub async fn stop_at(ep: &Endpoint) -> bool {
+pub async fn stop_at(ep: &Endpoint) -> Res<bool> {
     stop_with(ep, crate::registry::budget("shutdown")).await
 }
 
-pub async fn stop_with(ep: &Endpoint, wait: Duration) -> bool {
-    let Ok(mut conn) = connect(ep).await else { return false };
+pub async fn stop_with(ep: &Endpoint, wait: Duration) -> Res<bool> {
+    let Ok(mut conn) = connect(ep).await else { return Ok(false) };
     let line = request_line(&crate::build::stamp(), "shutdown", &Value::Null);
     let sent = conn.write_all(line.as_bytes()).await.is_ok();
-    let replied = sent && matches!(tokio::time::timeout(wait, read_reply(conn)).await, Ok(Some(_)));
-    if !replied {
+    let reply = if sent { tokio::time::timeout(wait, read_reply(conn)).await.ok().flatten() } else { None };
+    let Some(reply) = reply else {
         kill_stuck(ep);
-        return true;
+        return Ok(true);
+    };
+    if let Some(f) = Fail::from_json(&reply) {
+        return Err(f);
     }
     let until = Instant::now() + Duration::from_secs(5);
     while Instant::now() < until {
@@ -286,7 +292,7 @@ pub async fn stop_with(ep: &Endpoint, wait: Duration) -> bool {
         }
         tokio::time::sleep(POLL_EVERY).await;
     }
-    true
+    Ok(true)
 }
 
 /// Kill the daemon named in the pid file, only when that pid is this same

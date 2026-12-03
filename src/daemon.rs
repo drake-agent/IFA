@@ -127,6 +127,7 @@ async fn run(udid: &str) -> Result<(), String> {
     });
 
     let housekeeping = tokio::spawn(housekeeping(daemon.clone()));
+    let signals = tokio::spawn(on_signals(daemon.clone()));
     let watching = tokio::spawn(watch_script_recording(daemon.clone()));
     let accept = accept_loop(listener, daemon.clone());
     tokio::select! {
@@ -135,6 +136,7 @@ async fn run(udid: &str) -> Result<(), String> {
     }
     housekeeping.abort();
     watching.abort();
+    signals.abort();
     daemon.cleanup_files();
     Ok(())
 }
@@ -398,8 +400,14 @@ async fn shutdown(daemon: &Daemon, conn: &mut Conn) {
     log::line("shutdown requested");
     // Wait for the command in flight; nothing runs after this.
     let mut state = daemon.state.lock().await;
-    if let Some(ctx) = state.ctx.as_mut() {
-        ctx.shutdown(STOPPED_REASON).await;
+    if let Some(ctx) = state.ctx.as_mut()
+        && let Err(f) = ctx.stop(STOPPED_REASON).await
+    {
+        // An unsaved script recording keeps the daemon up.
+        log::line("shutdown refused: a script recording could not be saved");
+        drop(state);
+        reply(conn, &f.to_json(0)).await;
+        return;
     }
     reply(conn, &json!({"ok": true})).await;
     daemon.cleanup_files();
@@ -434,6 +442,70 @@ async fn housekeeping(daemon: Arc<Daemon>) {
             std::mem::forget(state);
             return;
         }
+    }
+}
+
+/// SIGTERM and SIGINT (Ctrl-C on Windows) stop the daemon like `ifa stop`,
+/// except while a script recording cannot be saved: then the daemon logs it
+/// and stays up with the recording, and the next signal tries again.
+async fn on_signals(daemon: Arc<Daemon>) {
+    let mut signals = match Signals::new() {
+        Ok(s) => s,
+        Err(e) => {
+            log::line(&format!("signals are not handled: {e}"));
+            return;
+        }
+    };
+    loop {
+        signals.next().await;
+        let mut state = daemon.state.lock().await;
+        if let Some(ctx) = state.ctx.as_mut()
+            && ctx.stop(STOPPED_REASON).await.is_err()
+        {
+            log::line("a stop signal was ignored: a script recording could not be saved");
+            continue;
+        }
+        log::line("stopped by a signal");
+        daemon.cleanup_files();
+        daemon.exit.notify_one();
+        // Keep the lock: no other command may start on a closing daemon.
+        std::mem::forget(state);
+        return;
+    }
+}
+
+#[cfg(unix)]
+struct Signals {
+    term: tokio::signal::unix::Signal,
+    int: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl Signals {
+    fn new() -> std::io::Result<Signals> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Signals { term: signal(SignalKind::terminate())?, int: signal(SignalKind::interrupt())? })
+    }
+
+    async fn next(&mut self) {
+        tokio::select! {
+            _ = self.term.recv() => {}
+            _ = self.int.recv() => {}
+        }
+    }
+}
+
+#[cfg(windows)]
+struct Signals;
+
+#[cfg(windows)]
+impl Signals {
+    fn new() -> std::io::Result<Signals> {
+        Ok(Signals)
+    }
+
+    async fn next(&mut self) {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 
