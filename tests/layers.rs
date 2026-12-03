@@ -128,7 +128,10 @@ fn only_the_env_module_reads_the_environment() {
 #[test]
 fn error_codes_are_named_by_constants() {
     // Words that are spelled like a code but are not one: `(file, text)`.
-    const NOT_CODES: &[(&str, &str)] = &[("src/record/report.rs", r#""state": "failed""#)];
+    const NOT_CODES: &[(&str, &str)] = &[
+        ("src/record/report.rs", r#""state": "failed""#),
+        ("src/client/phones.rs", r#"const STATUS_FAILED: &str = "failed";"#),
+    ];
     let literal = regex::Regex::new(r#""([a-z][a-z_]*)""#).unwrap();
     let mut found = Vec::new();
     for file in library() {

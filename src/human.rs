@@ -5,6 +5,10 @@ use serde_json::Value;
 /// Render a command's result. No trailing newline.
 pub fn render(cmd: &str, v: &Value) -> String {
     let mut out = Vec::new();
+    if matches!(cmd, "script" | "run") && v.get("phones").is_some_and(Value::is_array) {
+        phone_rows(v, &mut out);
+        return out.join("\n");
+    }
     if v.get("ok") != Some(&Value::Bool(true)) {
         failure(v, &mut out);
         return out.join("\n");
@@ -275,6 +279,52 @@ fn diagnose(v: &Value, out: &mut Vec<String>) {
     }
     if let Some(h) = s(v, "hint") {
         out.push(h.to_string());
+    }
+}
+
+/// A run on several phones: one line per phone, then the counts.
+fn phone_rows(v: &Value, out: &mut Vec<String>) {
+    for r in v.get("phones").and_then(Value::as_array).into_iter().flatten() {
+        let udid = s(r, "udid").unwrap_or("?");
+        let device = match (s(r, "model"), s(r, "ios_version")) {
+            (Some(m), Some(ios)) => format!("{m}, iOS {ios}"),
+            (Some(m), None) => m.to_string(),
+            (None, Some(ios)) => format!("iOS {ios}"),
+            (None, None) => "-".to_string(),
+        };
+        let line = match s(r, "status").unwrap_or("?") {
+            "passed" => {
+                format!("✓ passed   {udid}  ({device})  {} ms", r.get("elapsed_ms").map(bare).unwrap_or_default())
+            }
+            "skipped" => format!(
+                "- skipped  {udid}  ({device})  {}: {}",
+                s(r, "state").unwrap_or("?"),
+                s(r, "reason").unwrap_or("")
+            ),
+            other => {
+                let err = r.get("error").cloned().unwrap_or(Value::Null);
+                let at =
+                    r.get("line").filter(|l| !l.is_null()).map(|l| format!(" (line {})", bare(l))).unwrap_or_default();
+                format!(
+                    "✗ {other:<8} {udid}  ({device})  {}: {}{at}",
+                    s(&err, "code").unwrap_or(crate::codes::FAILED),
+                    s(&err, "message").unwrap_or("")
+                )
+            }
+        };
+        out.push(line);
+    }
+    match v.get("error").filter(|e| e.is_object()) {
+        Some(err) => {
+            out.push(format!("✗ {} ({})", s(err, "message").unwrap_or(""), s(v, "outcome").unwrap_or("unknown")));
+            if let Some(h) = s(err, "hint") {
+                out.push(format!("  → {h}"));
+            }
+        }
+        None => out.push(format!("✓ all {} phones passed", v.get("count").map(bare).unwrap_or_default())),
+    }
+    if let Some(e) = elapsed(v) {
+        out.push(e);
     }
 }
 

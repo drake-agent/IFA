@@ -37,6 +37,17 @@ fn str_list_p(d: &str) -> Value {
     with(prop(json!("array"), d), "items", json!({"type": "string"}))
 }
 
+fn phones_p() -> Value {
+    with(
+        prop(
+            json!(["string", "array"]),
+            "Run on several phones at once: \"all\" (every connected phone) or a list of udids; one result with a row per phone.",
+        ),
+        "items",
+        json!({"type": "string"}),
+    )
+}
+
 fn schema(props: Vec<(&str, Value)>, required: &[&str]) -> Value {
     let properties: Map<String, Value> = props.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
     json!({
@@ -240,6 +251,7 @@ pub fn tool(name: &str) -> Option<(&'static str, Value)> {
                 vec![
                     ("code", str_p("The body of a function of `args`; `return` sets the outputs.")),
                     ("args", prop(json!("object"), "Values the script reads as `args`.")),
+                    ("phones", phones_p()),
                 ],
                 &["code"],
             ),
@@ -250,6 +262,7 @@ pub fn tool(name: &str) -> Option<(&'static str, Value)> {
                 vec![
                     ("name", str_p("The saved script's name (see ifa_scripts).")),
                     ("args", prop(json!("object"), "Values the script reads as `args`.")),
+                    ("phones", phones_p()),
                 ],
                 &["name"],
             ),
@@ -271,6 +284,15 @@ pub fn tool(name: &str) -> Option<(&'static str, Value)> {
         _ => return None,
     };
     Some(t)
+}
+
+/// Arguments a tool takes that the MCP server handles itself and never sends
+/// to the daemon: `phones` of `ifa_script` and `ifa_run` (cli.md §5.1).
+pub fn server_args(name: &str) -> &'static [&'static str] {
+    match name {
+        "ifa_script" | "ifa_run" => &["phones"],
+        _ => &[],
+    }
 }
 
 /// `{name, description, inputSchema}` for each named tool.

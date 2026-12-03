@@ -78,6 +78,7 @@ The result object is the common envelope (`cli.md`): `{ok, outcome, elapsed_ms, 
 | `ifa_script` | `code` (string) required; `args` must be an object, `null` or absent | ``ifa_script needs `code` ``; `` `args` takes an object `` |
 | `ifa_run` | `name` (string) required; `args` as above; the saved script must exist | ``ifa_run needs `name` ``; see `scripting.md` for saved-script errors (`script_not_found` etc.) |
 | `ifa_apps` | any arguments are dropped | — |
+| `ifa_script`, `ifa_run` | `phones`, when not absent or `null`: `"all"`, a comma-separated string, or an array of udid strings | `` phones takes `all` or a comma-separated list of udids ``; `` phones takes `all` or udids, not both `` |
 
 `ifa_script` also accepts the code under the key `script` instead of `code`, but only when `code` is absent (models
 that guess the key from the tool name send that). With both present, `code` is used.
@@ -85,6 +86,12 @@ that guess the key from the tool name send that). With both present, `code` is u
 `ifa_script` and `ifa_run` send the daemon a script request `{code, args}`; `ifa_run` adds `script` (the name) and
 `source` (where it was loaded from: the personal file's path, or `builtin:<name>`). The saved script is read by the MCP
 server process, not by the daemon. The result then carries `script` and `source` as well (see `scripting.md`).
+
+With `phones`, `ifa_script` and `ifa_run` run that same request on every named phone at once, whatever phone the
+server was started for, and answer with the combined result of `cli.md` §5.1 (ready check, skipped rows, one row per
+phone, `phones_failed` unless every phone passed). `isError` is true unless every phone passed; the rows are in the
+result either way. The daemon request carries no `phones`. Starting `ifa mcp` itself still needs one phone (several
+phones and no choice keep `multiple_devices`).
 
 ## Tools
 
@@ -118,8 +125,8 @@ launch and dnd. The argument parsing of syslog, record and doctor is specified i
 | `ifa_screenshot` | `path` | `path` (made absolute by the server) | PNG to a file on the computer. | `path`, `bytes` (see `media.md`) |
 | `ifa_record` | `action` | `action` start/stop/status; start: `path` absolute (default: in ifa's state directory), `display` int | Screen recording to MP4. | `media.md` (stop: `path`, `duration_s`, `frames`, `lost_packets`, `first_loss_s`?, `packets_lost` warning?) |
 | `ifa_batch` | `steps` | `steps` array of step objects | Run steps in order; stop at the first failure (`scripting.md` "Batch steps"). | `steps`, `outputs` |
-| `ifa_script` | `code` | `code` string (function body), `args` object | Run JavaScript (`scripting.md`). | `outputs`, `logs`, `calls`, `inputs_sent`, `recording`? |
-| `ifa_run` | `name` | `name`, `args` object | Run a saved script by name. Same result as `ifa_script` plus `script`, `source`. | as `ifa_script` |
+| `ifa_script` | `code` | `code` string (function body), `args` object, `phones` (`"all"`, or udids as a string or an array) | Run JavaScript (`scripting.md`); with `phones`, on those phones at once (`cli.md` §5.1). | `outputs`, `logs`, `calls`, `inputs_sent`, `recording`?; with `phones`: `count`, `counts`, `phones` |
+| `ifa_run` | `name` | `name`, `args` object, `phones` as `ifa_script` | Run a saved script by name. Same result as `ifa_script` plus `script`, `source`. | as `ifa_script` |
 | `ifa_scripts` | — | none | List saved scripts (answered by the MCP process, no phone). | `count`, `scripts: [{name, description, source}]` |
 | `ifa_doctor` | — | `no_touch_test` bool (omit the Settings scroll test), `fix_wifi` bool (enable the wireless connection and debugging flags over USB, then check network discovery) | Readiness checks. | `cli.md` (`ifa doctor`) |
 

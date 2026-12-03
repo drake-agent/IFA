@@ -103,6 +103,7 @@ async fn run(cli: Cli) -> i32 {
             Err(f) => fail_json(&f),
         },
         Command::Daemon => unreachable!("handled before the runtime runs"),
+        other if other.phones().is_some() => send_to_phones(flag, other).await,
         other => send(flag, other).await,
     };
     print_result(name, &v, human)
@@ -145,6 +146,24 @@ async fn send(flag: Option<&str>, command: &Command) -> Value {
         None => return fail_json(&Fail::invalid(format!("`{}` is not a phone command", command.name()))),
     };
     crate::client::forward(&udid, &cmd, args, process_start()).await
+}
+
+/// `run` / `script` with `--phones`: the same request on every named phone
+/// at once, one combined result. `--udid` names one phone, so not both.
+async fn send_to_phones(flag: Option<&str>, command: &Command) -> Value {
+    if flag.is_some() {
+        return fail_json(&Fail::invalid("--phones and --udid cannot be used together"));
+    }
+    let phones = match crate::client::phones::parse(command.phones().unwrap_or_default()) {
+        Ok(p) => p,
+        Err(f) => return fail_json(&f),
+    };
+    let (cmd, args) = match request::build(command, crate::clock::unix_now()) {
+        Some(Ok(r)) => r,
+        Some(Err(f)) => return fail_json(&f),
+        None => return fail_json(&Fail::invalid(format!("`{}` is not a phone command", command.name()))),
+    };
+    crate::client::phones::run(&phones, &cmd, args, process_start()).await
 }
 
 async fn mcp(flag: Option<&str>, tools: Option<&str>) -> i32 {

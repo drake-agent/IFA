@@ -185,9 +185,9 @@ pub fn build(command: &Command, now: std::time::Duration) -> Option<Res<Request>
         Command::Batch { file } => {
             read_source(file).and_then(|t| batch_steps(file, &t)).map(|a| ("batch".to_string(), a))
         }
-        Command::Script { file, arg } => arg_pairs(arg)
+        Command::Script { file, arg, .. } => arg_pairs(arg)
             .and_then(|args| read_source(file).map(|code| ("script".to_string(), json!({"code": code, "args": args})))),
-        Command::Run { name, arg } => arg_pairs(arg).and_then(|args| crate::scripts::run_request(name, args)),
+        Command::Run { name, arg, .. } => arg_pairs(arg).and_then(|args| crate::scripts::run_request(name, args)),
         Command::Debug { command } => Ok((command.clone(), Value::Null)),
         _ => return None,
     };

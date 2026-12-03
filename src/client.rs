@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
+pub mod phones;
+
 use crate::i18n::t;
 use crate::reply::{Fail, Res};
 
@@ -106,8 +108,12 @@ fn connection_lost() -> Fail {
 /// Send one request to the phone's daemon (starting it when needed) and
 /// return its reply as it came (an envelope, or the raw `ping` reply).
 pub async fn request(udid: &str, cmd: &str, args: Value) -> Res<Value> {
+    request_within(udid, cmd, args, patience(cmd)).await
+}
+
+async fn request_within(udid: &str, cmd: &str, args: Value, patience: Duration) -> Res<Value> {
     let ep = Endpoint::for_udid(udid);
-    let opts = Opts { stamp: crate::build::stamp(), patience: patience(cmd), spawn: true };
+    let opts = Opts { stamp: crate::build::stamp(), patience, spawn: true };
     request_at(&ep, cmd, args, &opts).await
 }
 
@@ -115,9 +121,14 @@ pub async fn request(udid: &str, cmd: &str, args: Value) -> Res<Value> {
 /// noting it in the event log. `since` is when the caller's work began (its
 /// failures' `elapsed_ms`). The CLI and the MCP server both send this way.
 pub async fn forward(udid: &str, cmd: &str, args: Value, since: Instant) -> Value {
+    forward_within(udid, cmd, args, since, patience(cmd)).await
+}
+
+/// `forward` with the client's wait given (`patience(cmd)` outside tests).
+async fn forward_within(udid: &str, cmd: &str, args: Value, since: Instant, patience: Duration) -> Value {
     let started = Instant::now();
     crate::events::record("request", "started", 0, json!({"udid": udid, "command": cmd}));
-    let v = match request(udid, cmd, args).await {
+    let v = match request_within(udid, cmd, args, patience).await {
         Ok(v) => v,
         Err(f) => f.to_json(since.elapsed().as_millis() as u64),
     };

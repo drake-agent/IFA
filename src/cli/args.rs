@@ -262,6 +262,8 @@ commands! {
             file: String,
             /// An argument for the script (repeatable)
             arg: Vec<String> => (long = "arg", value_name = "K=V"),
+            /// Run on these phones at once: all, or udids separated by commas
+            phones: Option<String> => (long, value_name = "all|UDID,..."),
         },
 
         /// Run a saved script by name
@@ -270,6 +272,8 @@ commands! {
             name: String,
             /// An argument for the script (repeatable)
             arg: Vec<String> => (long = "arg", value_name = "K=V"),
+            /// Run on these phones at once: all, or udids separated by commas
+            phones: Option<String> => (long, value_name = "all|UDID,..."),
         },
 
         /// List saved scripts
@@ -328,6 +332,16 @@ commands! {
             /// Daemon command name
             command: String,
         },
+    }
+}
+
+impl Command {
+    /// `--phones` of `run` and `script`, when given.
+    pub fn phones(&self) -> Option<&str> {
+        match self {
+            Self::Run { phones, .. } | Self::Script { phones, .. } => phones.as_deref(),
+            _ => None,
+        }
     }
 }
 

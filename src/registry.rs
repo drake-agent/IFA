@@ -584,13 +584,21 @@ mod tests {
     }
 
     /// The MCP schema of every forwarded tool offers exactly the command's
-    /// argument keys (less the ones kept from MCP).
+    /// argument keys (less the ones kept from MCP), besides the ones the MCP
+    /// server takes itself and never forwards.
     #[test]
     fn mcp_schemas_offer_the_command_arguments() {
         for c in COMMANDS.iter().filter(|c| c.tool) {
             let tool = format!("ifa_{}", c.name);
             let (_, schema) = crate::mcp::tools::tool(&tool).unwrap();
-            let props: BTreeSet<&str> = schema["properties"].as_object().unwrap().keys().map(String::as_str).collect();
+            let own = crate::mcp::tools::server_args(&tool);
+            let props: BTreeSet<&str> = schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .filter(|k| !own.contains(k))
+                .collect();
             let args: BTreeSet<&str> = c.args.iter().filter(|a| !c.not_in_mcp.contains(a)).copied().collect();
             assert_eq!(props, args, "{tool}");
         }

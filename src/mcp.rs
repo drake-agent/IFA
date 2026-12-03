@@ -137,6 +137,17 @@ impl Server {
                 Ok(ip) => local(crate::client::connect_wifi(&self.udid, &ip).await),
                 Err(f) => local(Err(f)),
             },
+            "ifa_run" | "ifa_script" if args.get("phones").is_some_and(|p| !p.is_null()) => {
+                let phones = match crate::client::phones::from_value(args.get("phones")) {
+                    Ok(Some(p)) => p,
+                    Ok(None) => unreachable!("phones is set"),
+                    Err(f) => return local(Err(f)),
+                };
+                match forward_request(name, args) {
+                    Ok((cmd, a)) => crate::client::phones::run(&phones, &cmd, a, started).await,
+                    Err(f) => local(Err(f)),
+                }
+            }
             _ => match forward_request(name, args) {
                 Ok((cmd, a)) => crate::client::forward(&self.udid, &cmd, a, started).await,
                 Err(f) => local(Err(f)),

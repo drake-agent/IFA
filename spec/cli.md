@@ -59,8 +59,8 @@ Phone column: **no** = runs without selecting a phone; **CLI** = selects a phone
 | `screenshot` | — | `-o, --output <OUTPUT>` (path, none) | daemon |
 | `record` | `<ACTION>` (`start`/`stop`/`status`) | `-o, --output <OUTPUT>` (path, none); `--display <DISPLAY>` (i64, none) | daemon |
 | `batch` | `<FILE>` (path or `-` for stdin) | — | daemon |
-| `script` | `<FILE>` (path or `-` for stdin) | `--arg <K=V>` (repeatable string) | daemon |
-| `run` | `<NAME>` | `--arg <K=V>` (repeatable string) | daemon (request kind `script`) |
+| `script` | `<FILE>` (path or `-` for stdin) | `--arg <K=V>` (repeatable string); `--phones <all\|UDID,...>` (string, none; §5.1) | daemon |
+| `run` | `<NAME>` | `--arg <K=V>` (repeatable string); `--phones <all\|UDID,...>` (string, none; §5.1) | daemon (request kind `script`) |
 | `scripts` | — | — | no |
 | `mcp` | — | `--tools <TOOLS>` (comma separated list, none = all) | CLI (stdio server, `mcp.md`) |
 | `dnd` | `<ACTION>` (`on`/`off`/`status`) | — | daemon |
@@ -234,6 +234,42 @@ Used by every command marked CLI or daemon in section 3. First match wins:
 All are `not_sent`, exit 1. Selection writes a `device_selection` event (`config-env.md` §4) when it had to list.
 A UDID given by flag, env or config is used as is; it need not be connected (the request may then fail on the phone
 side). Selection does not consult saved Wi-Fi addresses; the connection layer does (`device-protocol.md`).
+
+### 5.1 Several phones at once (`--phones`)
+
+`run` and `script` take `--phones all` or `--phones <udid>,<udid>,...`: the same script request goes to every named
+phone's own daemon at the same time, and one result comes back. Without `--phones` nothing in this section applies.
+
+- **Which phones.** `all` = every phone usbmuxd lists (the `ifa devices` rows, USB and Wi-Fi entries of one UDID once),
+  in listing order. A list keeps its order; spaces around an entry and empty entries are dropped, a repeat (any case)
+  counts once, and a udid matches a listed phone in any case (the row carries the listed spelling). `IFA_UDID` and the
+  config's `udid` are not used. Refused before anything is sent (`invalid_argument`, `not_sent`, exit 1): `--phones`
+  together with `--udid` (`--phones and --udid cannot be used together`), an empty list
+  (`` phones takes `all` or a comma-separated list of udids ``), `all` mixed with udids
+  (`` phones takes `all` or udids, not both ``). The request itself is built and checked once first (a missing saved
+  script, an unreadable file, a bad `--arg`: the usual single-phone failure). usbmuxd unreachable →
+  `usbmuxd_unreachable`; `all` with no phone listed → `no_device`.
+- **Ready check.** Each named phone first gets the check `ifa devices` makes (paired, iOS version read), bounded to 25 s
+  per phone. A named udid usbmuxd does not list, or a phone that is not ready, gets no request and its row is
+  `skipped` with `state` (`not listed`, `not paired`, `unreachable`) and `reason`. The others still run.
+- **Each phone on its own.** A ready phone's request is the one a single-phone run sends, with the same client wait
+  (the command's budget plus 100 s, daemon start included). Phones run side by side; one phone's failure, crash or
+  hang never stops or delays another. The result comes back when every phone has finished or hit its own limit.
+- **Result.** `{count, counts: {passed, failed, skipped}, phones: [row...]}`; a row per named phone, in selection order:
+  `udid`, `model`, `ios_version`, `status` (`passed`, `failed`, `skipped`), `outcome` (the phone's own; `not_sent` when
+  skipped), `log` (the path of that phone's daemon log); a phone that ran adds `elapsed_ms` and `result` (its whole
+  script result, `scripting.md` §1.5); `failed` adds `error: {code, message, hint?}` of that result and `line` (its
+  `line`, else `failed_call.line`, else null); `skipped` adds `state` and `reason`. A client failure on one phone
+  (`daemon_timeout`, `daemon_unreachable`, …) is a `failed` row with that error and `line: null`.
+- **Envelope and exit code.** Every phone passed → `ok: true`, exit 0. Otherwise `ok: false`, `error.code:
+  "phones_failed"`, message `<passed> of <count> phones passed (<failed> failed, <skipped> skipped)`, and the result
+  fields beside `error`. `outcome` is `unknown` when any row's outcome is `unknown` (exit 2, hint: read the screen of
+  those phones before running again), else `done` when any phone ran to an end, else `not_sent` (both exit 1).
+- **Human output.** One line per phone, then the summary:
+  `✓ passed   <udid>  (<model>, iOS <version>)  <elapsed> ms`,
+  `✗ failed   <udid>  (<model>, iOS <version>)  <code>: <message> (line <n>)`,
+  `- skipped  <udid>  (<model>, iOS <version>)  <state>: <reason>`; then `✓ all <count> phones passed` or
+  `✗ <message> (<outcome>)` with the hint, then `<elapsed> ms`.
 
 ## 6. Human output (`--human`)
 

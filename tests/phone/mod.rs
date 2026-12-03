@@ -126,10 +126,19 @@ pub fn phone() -> Phone {
 /// the phone gets a daemon of its own ([`OwnDaemon`]); once the phone is
 /// found ready, the user's daemon is stopped so only one daemon drives it.
 pub fn phone_with(env: &[(&str, &str)]) -> Phone {
-    let udid = std::env::var("IFA_REAL_UDID").unwrap_or_default();
+    phone_named("IFA_REAL_UDID", env)
+}
+
+/// The second phone of a check over two phones, named by `IFA_REAL_UDID2`.
+pub fn second_phone() -> Phone {
+    phone_named("IFA_REAL_UDID2", &[])
+}
+
+fn phone_named(var: &str, env: &[(&str, &str)]) -> Phone {
+    let udid = std::env::var(var).unwrap_or_default();
     if udid.trim().is_empty() {
         panic!(
-            "no phone to test against: set IFA_REAL_UDID to the UDID of a paired, unlocked iPhone \
+            "no phone to test against: set {var} to the UDID of a paired, unlocked iPhone \
              (`ifa devices` lists it; see REAL-PHONE.md)"
         );
     }
@@ -191,6 +200,19 @@ impl Phone {
     /// test fails.
     pub fn run_for(&self, args: &[&str], limit: Duration) -> Value {
         run_ifa(&self.udid, &self.env, args, limit).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// `ifa <args>` without `--udid`, in this phone's test state folder (a
+    /// run over several phones starts their daemons there).
+    pub fn run_unpinned(&self, args: &[&str], limit: Duration) -> Value {
+        run_ifa_args(&self.env, args, limit).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Stop the daemon `udid` has in this phone's test state folder.
+    pub fn stop_other(&self, udid: &str) {
+        if let Err(e) = run_ifa(udid, &self.env, &["stop"], STOP_LIMIT) {
+            eprintln!("could not stop the test daemon of {udid}: {e}");
+        }
     }
 
     /// Run and require `ok: true`.
@@ -286,8 +308,13 @@ impl Phone {
 /// or why it gave none in time (the call is then killed). Never panics, so a
 /// drop can use it while a failing test unwinds.
 fn run_ifa(udid: &str, env: &[(String, String)], args: &[&str], limit: Duration) -> Result<Value, String> {
+    let all: Vec<&str> = ["--udid", udid].into_iter().chain(args.iter().copied()).collect();
+    run_ifa_args(env, &all, limit)
+}
+
+fn run_ifa_args(env: &[(String, String)], args: &[&str], limit: Duration) -> Result<Value, String> {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ifa"));
-    cmd.arg("--udid").arg(udid).args(args).stdin(Stdio::null()).stdout(Stdio::piped());
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     for (k, v) in env {
         cmd.env(k, v);

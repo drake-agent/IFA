@@ -441,6 +441,15 @@
         },
         "args": {
           "type": "object"
+        },
+        "phones": {
+          "type": [
+            "string",
+            "array"
+          ],
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": [
@@ -459,6 +468,15 @@
         },
         "args": {
           "type": "object"
+        },
+        "phones": {
+          "type": [
+            "string",
+            "array"
+          ],
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": [

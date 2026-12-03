@@ -79,6 +79,27 @@ async fn probe(entry: &mut Map<String, Value>) {
     entry.insert("state".into(), json!(state));
 }
 
+/// How long one phone's ready check may take before it counts as not ready.
+pub const READY_LIMIT: Duration = Duration::from_secs(25);
+
+/// The `ifa devices` entry of one phone the listing names, probed the same
+/// way (`ready`, `state`, `model`, `ios_version`) within [`READY_LIMIT`];
+/// `None` when the listing does not name it. A check that does not finish
+/// in time leaves the phone `unreachable` with a `ready_error`.
+pub async fn check(listing: &Listing, udid: &str) -> Option<Map<String, Value>> {
+    let mut e =
+        entries(listing).into_iter().find(|e| e["udid"].as_str().is_some_and(|u| u.eq_ignore_ascii_case(udid)))?;
+    if tokio::time::timeout(READY_LIMIT, probe(&mut e)).await.is_err() {
+        e.insert("ready".into(), json!(false));
+        e.insert("state".into(), json!("unreachable"));
+        e.insert(
+            "ready_error".into(),
+            json!(format!("the ready check did not finish within {} s", READY_LIMIT.as_secs())),
+        );
+    }
+    Some(e)
+}
+
 /// `selected`: the phone `usbmux::chosen_lenient` names, if any.
 pub async fn run(selected: Option<String>) -> Res<Fields> {
     let (listing, discovery_error) = match usbmux::list_devices().await {

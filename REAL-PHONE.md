@@ -7,7 +7,8 @@ and `ifa doctor` reporting `ready`.
 IFA_REAL_UDID=<udid> cargo test -- --ignored --test-threads=1
 ```
 
-`IFA_REAL_UDID` names the phone (`ifa devices` lists it). Each check drives the `ifa` binary against it and fails at
+`IFA_REAL_UDID` names the phone (`ifa devices` lists it); the check over two phones also needs `IFA_REAL_UDID2`, a
+second phone plugged in the same way. Each check drives the `ifa` binary against it and fails at
 once, saying why, when the variable is unset or `ifa devices` does not list that phone as ready. One file at a time:
 `cargo test --test real_phone` (daemon, environment, guard, media, syslog, DND), `--test real_phone_reading` (reading,
 axauditd restart, list stride), `--test real_phone_input` (gestures, stall, Wi-Fi input, sleep).
@@ -41,4 +42,5 @@ Duo's inner display in landscape; `device_protocol_t28_sleep_rebuilds_without_re
 | Inner display of an iPhone Duo in landscape gives a landscape PNG | `media_landscape_screenshot` | media.md §1.2 |
 | Syslog capture round trip; `<private>` masked; a reset relay restarts without 20–30 s of silence | `syslog_capture_round_trip` | syslog.md |
 | `ifa dnd on/status/off` through Control Center | `dnd_on_status_off` | mcp.md ifa_dnd |
+| `ifa run settings-version --phones <udid>,<udid2>` on two plugged phones: both rows passed with model and iOS version (needs `IFA_REAL_UDID2`, a second phone) | `cli_s5_1_two_phones_at_once` | cli.md §5.1 |
 | On a banking app: read and vertical scroll work; `송금`, a keypad digit, `확인` are refused | `guard_t35_banking_app` | guard.md 35 |

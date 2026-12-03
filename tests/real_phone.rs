@@ -4,11 +4,13 @@
 //!
 //!     IFA_REAL_UDID=<udid> cargo test --test real_phone -- --ignored --test-threads=1
 //!
+//! The check over two phones also needs `IFA_REAL_UDID2`, a second phone.
+//!
 //! Without a reachable phone each one fails at its first line.
 
 mod phone;
 
-use phone::{SETTINGS, check_recording, kill, phone, phone_with, sleep_ms};
+use phone::{CALL_LIMIT, SETTINGS, check_recording, kill, phone, phone_with, second_phone, sleep_ms};
 
 #[test]
 #[ignore = "REAL-PHONE: daemon.md 16 — drop the tunnel, the next read reconnects"]
@@ -187,4 +189,30 @@ fn dnd_on_status_off() {
     assert_eq!(p.ok(&["dnd", "status"])["on"], true);
     p.ok(&["dnd", "off"]);
     assert_eq!(p.ok(&["dnd", "status"])["on"], false);
+}
+
+#[test]
+#[ignore = "REAL-PHONE: cli.md §5.1 — `ifa run settings-version --phones` on two plugged phones at once"]
+fn cli_s5_1_two_phones_at_once() {
+    // Real case: two paired, unlocked phones on this Mac (IFA_REAL_UDID and IFA_REAL_UDID2).
+    let (a, b) = (phone(), second_phone());
+    assert_ne!(a.udid, b.udid, "IFA_REAL_UDID2 must name another phone");
+    // Both daemons start in the first phone's test state folder; stop the second one there too.
+    struct StopSecond<'a>(&'a phone::Phone, String);
+    impl Drop for StopSecond<'_> {
+        fn drop(&mut self) {
+            self.0.stop_other(&self.1);
+        }
+    }
+    let _stop = StopSecond(&a, b.udid.clone());
+    let phones = format!("{},{}", a.udid, b.udid);
+    let r = a.run_unpinned(&["run", "settings-version", "--phones", &phones], CALL_LIMIT);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["counts"], serde_json::json!({"passed": 2, "failed": 0, "skipped": 0}), "{r}");
+    for (row, udid) in r["phones"].as_array().unwrap().iter().zip([&a.udid, &b.udid]) {
+        assert_eq!(row["udid"].as_str(), Some(udid.as_str()), "{r}");
+        assert_eq!(row["status"], "passed", "{row}");
+        assert!(row["ios_version"].is_string() && row["model"].is_string(), "{row}");
+        assert!(row["result"]["outputs"].is_object(), "{row}");
+    }
 }

@@ -149,6 +149,9 @@ to check the screen with `ifa read` before running it again.
 first stack frame inside the user's code, not inside the globals), clamped to the number of lines of the code; `null`
 when no such frame exists. A syntax error reports the line it was found on.
 
+A run over several phones (`--phones`, MCP `phones`; `cli.md` §5.1) keeps this result per phone, whole, under each
+row's `result`.
+
 ### 1.6 Saved scripts
 
 - `ifa run <name>` / `ifa_run`: looked up first as `<config dir>/scripts/<name>.js` (config dir: `IFA_CONFIG_DIR`, else
