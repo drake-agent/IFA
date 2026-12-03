@@ -90,7 +90,8 @@ server process, not by the daemon. The result then carries `script` and `source`
 
 Canonical order (also the `tools/list` order): `ifa_connect`, `ifa_read`, `ifa_find`, `ifa_tap`, `ifa_swipe`,
 `ifa_pinch`, `ifa_scroll`, `ifa_type`, `ifa_key`, `ifa_button`, `ifa_launch`, `ifa_apps`, `ifa_dnd`, `ifa_syslog`,
-`ifa_screenshot`, `ifa_record`, `ifa_batch`, `ifa_script`, `ifa_run`, `ifa_scripts`, `ifa_doctor`.
+`ifa_screenshot`, `ifa_record`, `ifa_batch`, `ifa_script`, `ifa_run`, `ifa_scripts`, `ifa_doctor`,
+`ifa_ready`.
 
 Every input schema is `{"type": "object", "properties": ..., "required": [...], "additionalProperties": false}`. A
 selector-typed property has `"type": ["string", "object"]` (a selector string or a structured selector object, see
@@ -117,11 +118,12 @@ launch and dnd. The argument parsing of syslog, record and doctor is specified i
 | `ifa_syslog` | `action` | `action` start/read/stop/status; start: `app` [string], `process` [string], `pid` int, `level` debug/info/notice/error/fault, `buffer_entries` 1..1000000 default 100000, `buffer_mb` 1..1024 default 64, `output` absolute path, `max_mb` 1..4096 default 64 (with `output`); read: `after` int (cursor), `grep` regex, `max` default 50, at most 1000; stop: `grep`, `max` | Background log capture. | `syslog.md` |
 | `ifa_screenshot` | `path` | `path` (made absolute by the server) | PNG to a file on the computer. | `path`, `bytes` (see `media.md`) |
 | `ifa_record` | `action` | `action` start/stop/status; start: `path` absolute (default: in ifa's state directory), `display` int | Screen recording to MP4. | `media.md` (stop: `path`, `duration_s`, `frames`, `lost_packets`, `first_loss_s`?, `packets_lost` warning?) |
-| `ifa_batch` | `steps` | `steps` array of step objects | Run steps in order; stop at the first failure (`scripting.md` "Batch steps"). | `steps`, `outputs` |
-| `ifa_script` | `code` | `code` string (function body), `args` object | Run JavaScript (`scripting.md`). | `outputs`, `logs`, `calls`, `inputs_sent`, `recording`? |
-| `ifa_run` | `name` | `name`, `args` object | Run a saved script by name. Same result as `ifa_script` plus `script`, `source`. | as `ifa_script` |
+| `ifa_batch` | `steps` | `steps` array of step objects; `check_ready` bool | Run steps in order; stop at the first failure (`scripting.md` "Batch steps"). With the ready gate on, stop first with `phone_not_ready` on a phone that is not ready (`scripting.md` §9). | `steps`, `outputs` |
+| `ifa_script` | `code` | `code` string (function body), `args` object, `check_ready` bool | Run JavaScript (`scripting.md`); the ready gate as for `ifa_batch`. | `outputs`, `logs`, `calls`, `inputs_sent`, `recording`? |
+| `ifa_run` | `name` | `name`, `args` object, `check_ready` bool | Run a saved script by name. Same result as `ifa_script` plus `script`, `source`. | as `ifa_script` |
 | `ifa_scripts` | — | none | List saved scripts (answered by the MCP process, no phone). | `count`, `scripts: [{name, description, source}]` |
 | `ifa_doctor` | — | `no_touch_test` bool (omit the Settings scroll test), `fix_wifi` bool (enable the wireless connection and debugging flags over USB, then check network discovery) | Readiness checks. | `cli.md` (`ifa doctor`) |
+| `ifa_ready` | — | none | Look-only check that the phone can run a scenario now: `connected`, `unlocked`, `uncovered`, `battery`, `accessibility`. | `ready`, `failing`, `checks` (`cli.md` §3.8) |
 
 `?` = present only in the case described in `scripting.md` or the referenced file.
 

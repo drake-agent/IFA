@@ -91,6 +91,15 @@ pub fn batch_steps(file: &str, text: &str) -> Res<Value> {
     Ok(json!({ "steps": v }))
 }
 
+/// `--check-ready` only turns the gate on; without it the request leaves
+/// the choice to the config key (scripting.md §9).
+fn with_check_ready(mut args: Value, on: bool) -> Value {
+    if on && let Value::Object(m) = &mut args {
+        m.insert("check_ready".into(), json!(true));
+    }
+    args
+}
+
 fn syslog_list(v: &[String]) -> Value {
     if v.is_empty() { Value::Null } else { json!(v) }
 }
@@ -102,6 +111,7 @@ pub fn build(command: &Command, now: std::time::Duration) -> Option<Res<Request>
         Command::Doctor { no_touch_test, fix_wifi } => {
             Ok(("doctor".to_string(), json!({"no_touch_test": no_touch_test, "fix_wifi": fix_wifi})))
         }
+        Command::Ready => Ok(("ready".to_string(), Value::Null)),
         Command::Read { app, all, full, raw, max_age } => Ok((
             "read".to_string(),
             json!({"app": app, "all": all, "full": full, "raw": raw, "max_age_ms": opt(*max_age)}),
@@ -182,12 +192,16 @@ pub fn build(command: &Command, now: std::time::Duration) -> Option<Res<Request>
                 "max": opt(*max),
             }),
         )),
-        Command::Batch { file } => {
-            read_source(file).and_then(|t| batch_steps(file, &t)).map(|a| ("batch".to_string(), a))
-        }
-        Command::Script { file, arg } => arg_pairs(arg)
-            .and_then(|args| read_source(file).map(|code| ("script".to_string(), json!({"code": code, "args": args})))),
-        Command::Run { name, arg } => arg_pairs(arg).and_then(|args| crate::scripts::run_request(name, args)),
+        Command::Batch { file, check_ready } => read_source(file)
+            .and_then(|t| batch_steps(file, &t))
+            .map(|a| ("batch".to_string(), with_check_ready(a, *check_ready))),
+        Command::Script { file, arg, check_ready } => arg_pairs(arg).and_then(|args| {
+            read_source(file)
+                .map(|code| ("script".to_string(), with_check_ready(json!({"code": code, "args": args}), *check_ready)))
+        }),
+        Command::Run { name, arg, check_ready } => arg_pairs(arg)
+            .and_then(|args| crate::scripts::run_request(name, args))
+            .map(|(cmd, a)| (cmd, with_check_ready(a, *check_ready))),
         Command::Debug { command } => Ok((command.clone(), Value::Null)),
         _ => return None,
     };
@@ -205,6 +219,7 @@ mod tests {
         use clap::Parser;
         let lines: &[&[&str]] = &[
             &["doctor"],
+            &["ready"],
             &["read"],
             &["find", "x"],
             &["tap", "x"],

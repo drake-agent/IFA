@@ -31,7 +31,9 @@ use crate::i18n::t;
 use crate::log::line as log_line;
 use crate::model::display::ActiveDisplay;
 use crate::model::gesture::{Gesture, KeyCombo};
-use crate::model::link::{AppEntry, Clip, Fresh, LaunchRequest, Link, Reading, Reset, SyslogFeed, VideoFeed};
+use crate::model::link::{
+    AppEntry, Battery, Clip, Fresh, LaunchRequest, Link, Look, Reading, Reset, SyslogFeed, VideoFeed,
+};
 use crate::model::tree::BuildOptions;
 use crate::reply::{Fail, Res};
 use crate::route::Route;
@@ -93,6 +95,34 @@ pub async fn lock_state(route: &Route) -> Option<bool> {
     }
     let v = within(limit, lockdown.get_value(Some("PasswordProtected"), None)).await.ok()?;
     v.as_boolean()
+}
+
+/// lockdown answers a plain value question over a route.
+pub async fn lockdown_answers(route: &Route) -> Result<(), String> {
+    use idevice::IdeviceService;
+    use idevice::lockdown::LockdownClient;
+    let limit = Duration::from_secs(8);
+    let mut lockdown = within(limit, LockdownClient::connect(&*route.provider)).await?;
+    within(limit, lockdown.get_value(Some("ProductVersion"), None)).await.map(|_| ())
+}
+
+/// The battery from lockdown's battery domain; any failure is "not known".
+pub async fn battery_state(route: &Route) -> Option<Battery> {
+    use idevice::IdeviceService;
+    use idevice::lockdown::LockdownClient;
+    const DOMAIN: Option<&str> = Some("com.apple.mobile.battery");
+    let limit = Duration::from_secs(8);
+    let mut lockdown = within(limit, LockdownClient::connect(&*route.provider)).await.ok()?;
+    if let Ok(pairing) = within(limit, route.provider.get_pairing_file()).await {
+        let _ = within(limit, lockdown.start_session(&pairing)).await;
+    }
+    let level = within(limit, lockdown.get_value(Some("BatteryCurrentCapacity"), DOMAIN)).await.ok()?;
+    let level = level.as_unsigned_integer().or_else(|| level.as_signed_integer().map(|i| i.max(0) as u64))?;
+    let charging = match within(limit, lockdown.get_value(Some("BatteryIsCharging"), DOMAIN)).await {
+        Ok(v) => v.as_boolean(),
+        Err(_) => None,
+    };
+    Some(Battery { level: level.min(100) as u8, charging })
 }
 
 fn read_count(udid: &str) -> usize {
@@ -376,6 +406,47 @@ impl Link for Phone {
         }
         let route = within(Duration::from_secs(8), crate::route::open(&self.udid)).await.ok()?;
         lock_state(&route).await
+    }
+
+    async fn reachable(&mut self) -> Result<(), String> {
+        if let Some(route) = self.tunnel.as_ref().and_then(|t| t.route.as_ref()) {
+            return lockdown_answers(route).await;
+        }
+        let route = within(Duration::from_secs(8), crate::route::open(&self.udid)).await?;
+        lockdown_answers(&route).await
+    }
+
+    async fn battery(&mut self) -> Option<Battery> {
+        if let Some(route) = self.tunnel.as_ref().and_then(|t| t.route.as_ref()) {
+            return battery_state(route).await;
+        }
+        let route = within(Duration::from_secs(8), crate::route::open(&self.udid)).await.ok()?;
+        battery_state(&route).await
+    }
+
+    /// Like `read`, but a stall is reported, never answered with a restart
+    /// of the phone's accessibility daemon.
+    async fn look(&mut self) -> Look {
+        self.check().await;
+        if let Err(f) = self.ensure_ax().await {
+            return Look::Failed(f.message);
+        }
+        let conn = self.ax.as_ref().expect("accessibility open");
+        match conn.read(Fresh::Force, false, BuildOptions::default()).await {
+            Ok(r) => {
+                self.note_reading(&r);
+                Look::Seen(r.screen)
+            }
+            Err(f) if f.closed => {
+                self.ax = None;
+                Look::Failed("the screen-reading connection closed".into())
+            }
+            Err(f) => match classify(f.empty, f.unparsed) {
+                Stall::Silent => Look::Silent,
+                Stall::EmptyOnly => Look::Failed(format!("only empty answers ({})", f.empty)),
+                Stall::None => Look::Failed("answers that could not be understood".into()),
+            },
+        }
     }
 
     async fn ensure_input(&mut self) -> Res<Duration> {

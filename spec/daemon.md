@@ -114,8 +114,9 @@ Absent CLI options are sent as JSON `null`. The CLI builds these; MCP builds the
 | `dnd` | `{action: str}` |
 | `syslog` | `{action, process: [str]|null, app: [str]|null, pid, level, output: <absolute path>|null, max_mb, buffer_entries, buffer_mb, after, grep, max}` (empty lists are sent as null) |
 | `doctor` | `{no_touch_test: bool, fix_wifi: bool}` (`setup` sends `{fix_wifi}` only) |
-| `batch` | `{steps: [ … ]}` (`scripting.md`) |
-| `script` | `{code: str, args: {str: str}}`, plus `script` (name) and `source` (path or `builtin:<name>`) for `ifa run` (`scripting.md`) |
+| `ready` | `null` |
+| `batch` | `{steps: [ … ]}`, plus `check_ready: true` with `--check-ready` (`scripting.md` §9) |
+| `script` | `{code: str, args: {str: str}}`, plus `script` (name) and `source` (path or `builtin:<name>`) for `ifa run`, and `check_ready: true` with `--check-ready` (`scripting.md`) |
 
 The daemon refuses an output path that is not a string (`` `<field>` takes a path ``) or not absolute
 (`` `<field>` must be an absolute path ``) with `invalid_argument` (both exact).
@@ -131,7 +132,7 @@ Each command has a budget: the longest the daemon lets one request run. The auth
 | 600 s | `batch` |
 | 900 s | `script` (the longest script time, 840 s, plus 60 s, so a script stops itself first; see `[script] timeout_secs`) |
 | 120 s | `doctor` |
-| 90 s (default) | every other name: `ping`, `shutdown`, `read`, `find`, `tap`, `swipe`, `pinch`, `scroll`, `type`, `key`, `button`, `launch`, `apps`, `screenshot`, `dnd`, `syslog`, `record`, `status`, `debug_drop_tunnel`, `debug_media_status`, and any unknown name |
+| 90 s (default) | every other name: `ping`, `shutdown`, `read`, `find`, `tap`, `swipe`, `pinch`, `scroll`, `type`, `key`, `button`, `launch`, `apps`, `screenshot`, `ready`, `dnd`, `syslog`, `record`, `status`, `debug_drop_tunnel`, `debug_media_status`, and any unknown name |
 
 When a command passes its budget, the daemon abandons it and **resets the session**: tunnel, accessibility and input
 connections are dropped (a syslog capture and a recording end, with a reason that starts

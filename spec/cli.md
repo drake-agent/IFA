@@ -14,8 +14,8 @@ localized.
 
 Structure facts that must hold:
 
-- `ifa --help` lists the commands in this order: `devices`, `connect`, `diagnose`, `setup`, `doctor`, `read`, `find`,
-  `tap`, `swipe`, `pinch`, `scroll`, `type`, `key`, `button`, `launch`, `apps`, `screenshot`, `record`, `batch`,
+- `ifa --help` lists the commands in this order: `devices`, `connect`, `diagnose`, `setup`, `doctor`, `ready`, `read`,
+  `find`, `tap`, `swipe`, `pinch`, `scroll`, `type`, `key`, `button`, `launch`, `apps`, `screenshot`, `record`, `batch`,
   `script`, `run`, `scripts`, `mcp`, `dnd`, `syslog`, `stop`, then the parser's own `help`.
 - Hidden commands (not listed, still accepted): `daemon`, `debug <COMMAND>`.
 - Top level has `-h, --help` and `-V, --version`. Subcommands have `-h, --help` only.
@@ -45,6 +45,7 @@ Phone column: **no** = runs without selecting a phone; **CLI** = selects a phone
 | `diagnose` | `[-- <IFA_COMMAND>...]` (trailing, optional) | `-o, --output <OUTPUT>` (path, none); `--wifi` (bool); `--duration <DURATION>` (integer seconds 1..=300, default 30, shown as `[default: 30]`); `--command-timeout <COMMAND_TIMEOUT>` (integer seconds 1..=900, default 120, shown as `[default: 120]`) | no |
 | `setup` | — | `--fix-wifi` (bool) | CLI (drives `doctor` through the daemon) |
 | `doctor` | — | `--no-touch-test` (bool); `--fix-wifi` (bool) | daemon |
+| `ready` | — | — | daemon (§3.8) |
 | `read` | — | `--app` (bool); `--all` (bool); `--full` (bool); `--raw` (bool); `--max-age <MAX_AGE>` (u64 ms, none) | daemon |
 | `find` | `<SELECTOR>` | `--all` (bool) | daemon |
 | `tap` | `<TARGET>` (selector or `x,y`) | `--long <LONG>` (u64 ms, none); `--double` (bool); `--no-wait` (bool) | daemon |
@@ -58,9 +59,9 @@ Phone column: **no** = runs without selecting a phone; **CLI** = selects a phone
 | `apps` | — | — | daemon |
 | `screenshot` | — | `-o, --output <OUTPUT>` (path, none) | daemon |
 | `record` | `<ACTION>` (`start`/`stop`/`status`) | `-o, --output <OUTPUT>` (path, none); `--display <DISPLAY>` (i64, none) | daemon |
-| `batch` | `<FILE>` (path or `-` for stdin) | — | daemon |
-| `script` | `<FILE>` (path or `-` for stdin) | `--arg <K=V>` (repeatable string) | daemon |
-| `run` | `<NAME>` | `--arg <K=V>` (repeatable string) | daemon (request kind `script`) |
+| `batch` | `<FILE>` (path or `-` for stdin) | `--check-ready` (bool) | daemon |
+| `script` | `<FILE>` (path or `-` for stdin) | `--arg <K=V>` (repeatable string); `--check-ready` (bool) | daemon |
+| `run` | `<NAME>` | `--arg <K=V>` (repeatable string); `--check-ready` (bool) | daemon (request kind `script`) |
 | `scripts` | — | — | no |
 | `mcp` | — | `--tools <TOOLS>` (comma separated list, none = all) | CLI (stdio server, `mcp.md`) |
 | `dnd` | `<ACTION>` (`on`/`off`/`status`) | — | daemon |
@@ -171,6 +172,31 @@ writes `ifa mcp: <error>` to stderr and exits 1. `--tools read,find,run` limits 
 - `debug <COMMAND>` — sends `<COMMAND>` with `args: null` to the daemon as a raw request and prints the reply (for
   example `ifa debug status`, `ifa debug ping`). Exit code by the usual rule.
 
+### 3.8 `ready`
+
+A look-only check that the phone can run a scenario now. It sends nothing to the phone's screen: no app launch or
+close, no tap, swipe, button or key, no unlock, no dismiss, no display wake, and no probe that restarts the
+accessibility service or changes Wi-Fi or developer settings (the daemon's usual cleanup after every request still
+runs). The whole check keeps to 30 s; each probe has its own limit (route 10 s, lock state 8 s, battery 8 s, one
+screen reading 20 s), and a row whose probe has not answered or not started when the 30 s run out is `unknown` with
+reason `no answer in time`.
+
+Result fields: `ready` (true when no row is `fail`), `failing` (the ids of the `fail` rows) and `checks`, always these
+five rows in this order, each `{check, status, reason, hint?}` with `status` `ok`, `fail` or `unknown`; `hint`
+(localized like doctor's `user_action`) only on `fail`. `unknown` never makes `ready` false. Reasons and hints never
+quote screen text or phone ids.
+
+| `check` | `fail` when | `unknown` when |
+|---|---|---|
+| `connected` | the selected phone's route does not open or lockdown does not answer; every other row is then `unknown` (`phone not connected`) | no answer in time |
+| `unlocked` | lockdown says the phone is locked (`PasswordProtected`) | the lock state cannot be read |
+| `uncovered` | the reading lists a system surface (an app without a name: an alert, a banner, Control Center or Notification Center) in front of a named app | the phone is locked; only system surfaces are listed (the home screen, the lock screen and a system panel look alike); the screen cannot be read |
+| `battery` | lockdown reports 10 % or less and not charging | the level cannot be read (charging, or charging not known, is never `fail`) |
+| `accessibility` | one reading ran to its end and the phone gave no answer at all (silent, `accessibility.md` §4.3) | the phone is locked (no reading is taken); the reading could not run, sent only empty or unreadable answers, or was cut off by the 30 s |
+
+`ready: false` is an answer, not an error: `ok: true`, exit 0 (as `doctor`). No phone selected or found stays
+`no_device`, exit 1. The same check gates a script, saved script or batch with `--check-ready` (`scripting.md` §9).
+
 ## 4. Output and exit codes
 
 ### 4.1 The result envelope (JSON)
@@ -269,6 +295,8 @@ failure, `→` a hint or action, `·` a candidate, `⚠` a warning, `!` a doctor
 - **doctor**: per check `<mark> <check padded to 22> required|recommended  (<detail>)`, with `    → <user_action>` under
   any check whose status is not `ok`; marks: ok `✓`, fail `✗`, warn `!`, skipped `-`, other `·`. Last line `ready` or
   `not ready`.
+- **ready**: per row `<mark> <check padded to 14> <reason>`, with `    → <hint>` under a `fail`; marks: ok `✓`, fail
+  `✗`, unknown `?`. Last line `ready` or `not ready`.
 - **diagnose**: the report path, then each finding indented two spaces, then the hint.
 - **script / batch**: each `logs` line indented two spaces; one line per step `✓ <index right-aligned 2> <kind padded
   13> <elapsed right-aligned 5> ms` (type steps add their observation lines); each `outputs` entry as `<key> = <value>`

@@ -3,6 +3,8 @@
 //! after its idle time.
 
 mod calls;
+#[cfg(test)]
+mod gate_tests;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -341,10 +343,12 @@ async fn dispatch(daemon: &Daemon, state: &mut State, run: Run, args: Value) -> 
             Ok(crate::reply::obj([("status", json!(s))]))
         }
         Run::Batch => {
+            let args = ready_first(daemon, state, args).await?;
             let mut c = calls::DaemonCalls::new(daemon, state);
             crate::batch::run(args, &mut c).await
         }
         Run::Script => {
+            let args = ready_first(daemon, state, args).await?;
             let limits = crate::script::Limits {
                 timeout_secs: daemon.config.script.timeout_secs,
                 memory_mb: daemon.config.script.memory_mb,
@@ -355,6 +359,16 @@ async fn dispatch(daemon: &Daemon, state: &mut State, run: Run, args: Value) -> 
         // Answered before a command is queued.
         Run::Ping | Run::Shutdown => Ok(Fields::new()),
     }
+}
+
+/// The opt-in ready gate of a script or batch (scripting.md §9): before
+/// anything of the scenario runs, inside its request and before the script's
+/// own timer starts. The request goes on without `check_ready`.
+async fn ready_first(daemon: &Daemon, state: &mut State, mut args: Value) -> Res<Value> {
+    if crate::ready::gate_wanted(&mut args, daemon.config.script.check_ready)? {
+        crate::ready::gate(ctx_of(daemon, state)).await?;
+    }
+    Ok(args)
 }
 
 async fn status(daemon: &Daemon, state: &mut State) -> Fields {

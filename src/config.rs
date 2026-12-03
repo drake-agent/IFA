@@ -75,11 +75,13 @@ impl Default for GuardConfig {
 pub struct ScriptConfig {
     pub timeout_secs: u64,
     pub memory_mb: u64,
+    /// Run the ready check before every script, saved script and batch.
+    pub check_ready: bool,
 }
 
 impl Default for ScriptConfig {
     fn default() -> Self {
-        ScriptConfig { timeout_secs: 300, memory_mb: 64 }
+        ScriptConfig { timeout_secs: 300, memory_mb: 64, check_ready: false }
     }
 }
 

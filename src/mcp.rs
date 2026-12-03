@@ -164,6 +164,15 @@ fn script_args(m: &Map<String, Value>) -> Res<Map<String, Value>> {
     }
 }
 
+/// A script request with the tool's `check_ready`, when given: `false`
+/// too, so it turns off the config default (scripting.md §9).
+fn check_ready(m: &Map<String, Value>, mut request: Value) -> Value {
+    if let (Some(v), Value::Object(r)) = (m.get("check_ready"), &mut request) {
+        r.insert("check_ready".into(), v.clone());
+    }
+    request
+}
+
 /// The daemon request a forwarded tool sends, after the server's own checks.
 pub fn forward_request(name: &str, args: Value) -> Res<(String, Value)> {
     let cmd = name.strip_prefix("ifa_").unwrap_or(name).to_string();
@@ -191,11 +200,11 @@ pub fn forward_request(name: &str, args: Value) -> Res<(String, Value)> {
                 (None, Some(Value::String(c))) => c.clone(),
                 _ => return Err(Fail::invalid("ifa_script needs `code`")),
             };
-            Ok((cmd, json!({"code": code, "args": script_args(m)?})))
+            Ok((cmd, check_ready(m, json!({"code": code, "args": script_args(m)?}))))
         }
         "ifa_run" => {
             let name = m.get("name").and_then(Value::as_str).ok_or_else(|| Fail::invalid("ifa_run needs `name`"))?;
-            crate::scripts::run_request(name, script_args(m)?)
+            crate::scripts::run_request(name, script_args(m)?).map(|(cmd, a)| (cmd, check_ready(m, a)))
         }
         _ => Ok((cmd, args)),
     }

@@ -423,6 +423,9 @@
           "items": {
             "type": "object"
           }
+        },
+        "check_ready": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -441,6 +444,9 @@
         },
         "args": {
           "type": "object"
+        },
+        "check_ready": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -459,6 +465,9 @@
         },
         "args": {
           "type": "object"
+        },
+        "check_ready": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -488,6 +497,15 @@
           "type": "boolean"
         }
       },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "ifa_ready",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
       "required": [],
       "additionalProperties": false
     }

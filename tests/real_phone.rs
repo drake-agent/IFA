@@ -188,3 +188,25 @@ fn dnd_on_status_off() {
     p.ok(&["dnd", "off"]);
     assert_eq!(p.ok(&["dnd", "status"])["on"], false);
 }
+
+#[test]
+#[ignore = "REAL-PHONE: scripting.md §9 — a locked phone with --check-ready gives phone_not_ready naming unlocked (start locked)"]
+fn scripting_s9_locked_phone_is_not_ready() {
+    // Real case: the phone is locked by hand before the run. Nothing here locks or unlocks it: `ifa ready` and the
+    // gate only look, so the script below must stop before its launch.
+    let p = phone();
+    p.stop();
+    let r = p.ok(&["ready"]);
+    assert_eq!(r["ready"], false, "start this check with the phone locked: {r}");
+    assert!(r["failing"].as_array().unwrap().contains(&serde_json::json!("unlocked")), "{r}");
+    let dir = tempfile::tempdir().unwrap();
+    let js = dir.path().join("gated.js");
+    std::fs::write(&js, format!("launch('{SETTINGS}'); return 1;")).unwrap();
+    let r = p.run(&["script", js.to_str().unwrap(), "--check-ready"]);
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["outcome"], "not_sent", "{r}");
+    assert_eq!(r["error"]["code"], "phone_not_ready", "{r}");
+    assert!(r["failing"].as_array().unwrap().contains(&serde_json::json!("unlocked")), "{r}");
+    assert!(r["error"]["message"].as_str().unwrap().contains("unlocked"), "{r}");
+    p.stop();
+}

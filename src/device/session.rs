@@ -21,7 +21,9 @@ use crate::codes;
 use crate::config::Config;
 use crate::model::display::{ActiveDisplay, Canvas, Space};
 use crate::model::gesture::{Gesture, KeyCombo};
-use crate::model::link::{AppEntry, Clip, Fresh, LaunchRequest, Link, Reading, Reset, SyslogFeed, VideoFeed};
+use crate::model::link::{
+    AppEntry, Battery, Clip, Fresh, LaunchRequest, Link, Look, Reading, Reset, SyslogFeed, VideoFeed,
+};
 use crate::model::tree::{BuildOptions, Screen};
 use crate::reply::{Fail, Res};
 
@@ -120,6 +122,21 @@ impl Session {
     /// lockdown `PasswordProtected`; `None` = not known.
     pub async fn password_protected(&mut self) -> Option<bool> {
         self.link.password_protected().await
+    }
+
+    /// Whether the phone's route opens and answers (sends nothing).
+    pub async fn reachable(&mut self) -> Result<(), String> {
+        self.link.reachable().await
+    }
+
+    /// The battery; `None` = not known.
+    pub async fn battery(&mut self) -> Option<Battery> {
+        self.link.battery().await
+    }
+
+    /// One fresh reading that never restarts the accessibility service.
+    pub async fn look(&mut self) -> Look {
+        self.link.look().await
     }
 
     /// On a phone with several displays, which one the reading is on.

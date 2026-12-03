@@ -24,6 +24,25 @@ pub enum Fresh {
     MaxAge(Duration),
 }
 
+/// The battery as lockdown reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Battery {
+    /// Percent, 0..=100.
+    pub level: u8,
+    /// `None` = the phone did not say.
+    pub charging: Option<bool>,
+}
+
+/// What one look-only reading found (`ifa ready`).
+#[derive(Debug, Clone)]
+pub enum Look {
+    Seen(Screen),
+    /// The reading ran to its end and the phone gave no answer at all.
+    Silent,
+    /// The reading could not run or failed some other way.
+    Failed(String),
+}
+
 /// One built reading.
 #[derive(Debug, Clone)]
 pub struct Reading {
@@ -214,6 +233,13 @@ pub trait Link: Send {
     async fn attribute(&mut self, key: (i64, u64), attribute: u32, limit: Duration) -> Res<Option<Value>>;
     /// lockdown `PasswordProtected`; `None` = not known.
     async fn password_protected(&mut self) -> Option<bool>;
+    /// Whether the phone's route opens and lockdown answers. Sends nothing
+    /// to the screen.
+    async fn reachable(&mut self) -> Result<(), String>;
+    /// The battery from lockdown; `None` = not known.
+    async fn battery(&mut self) -> Option<Battery>;
+    /// One fresh reading that never restarts the accessibility service.
+    async fn look(&mut self) -> Look;
 
     // ---- input (raw; judge with the gate first) ----
     /// Open the input session if needed; how long that took.

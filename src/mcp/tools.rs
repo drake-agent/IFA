@@ -37,6 +37,12 @@ fn str_list_p(d: &str) -> Value {
     with(prop(json!("array"), d), "items", json!({"type": "string"}))
 }
 
+fn check_ready_p() -> Value {
+    bool_p(
+        "Run the ready check first and stop with phone_not_ready, nothing sent, when a row fails; false turns off the config default.",
+    )
+}
+
 fn schema(props: Vec<(&str, Value)>, required: &[&str]) -> Value {
     let properties: Map<String, Value> = props.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
     json!({
@@ -223,14 +229,17 @@ pub fn tool(name: &str) -> Option<(&'static str, Value)> {
         "ifa_batch" => (
             "Run a list of steps in order and stop at the first failure.",
             schema(
-                vec![(
-                    "steps",
-                    with(
-                        prop(json!("array"), "The steps, each an object with one kind key."),
-                        "items",
-                        json!({"type": "object"}),
+                vec![
+                    (
+                        "steps",
+                        with(
+                            prop(json!("array"), "The steps, each an object with one kind key."),
+                            "items",
+                            json!({"type": "object"}),
+                        ),
                     ),
-                )],
+                    ("check_ready", check_ready_p()),
+                ],
                 &["steps"],
             ),
         ),
@@ -240,6 +249,7 @@ pub fn tool(name: &str) -> Option<(&'static str, Value)> {
                 vec![
                     ("code", str_p("The body of a function of `args`; `return` sets the outputs.")),
                     ("args", prop(json!("object"), "Values the script reads as `args`.")),
+                    ("check_ready", check_ready_p()),
                 ],
                 &["code"],
             ),
@@ -250,6 +260,7 @@ pub fn tool(name: &str) -> Option<(&'static str, Value)> {
                 vec![
                     ("name", str_p("The saved script's name (see ifa_scripts).")),
                     ("args", prop(json!("object"), "Values the script reads as `args`.")),
+                    ("check_ready", check_ready_p()),
                 ],
                 &["name"],
             ),
@@ -267,6 +278,10 @@ pub fn tool(name: &str) -> Option<(&'static str, Value)> {
                 ],
                 &[],
             ),
+        ),
+        "ifa_ready" => (
+            "Check, by looking only, that the phone can run a scenario now: connected, unlocked, nothing covering, battery, screen reading.",
+            schema(vec![], &[]),
         ),
         _ => return None,
     };

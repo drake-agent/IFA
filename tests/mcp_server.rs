@@ -227,6 +227,51 @@ fn mcp11_12_15_forwarded_requests() {
     }
 }
 
+/// scripting.md §9: `check_ready` true and false reach the daemon for
+/// `ifa_script`, `ifa_run` and `ifa_batch`; absent, the request leaves the
+/// choice to the config key. `ifa_ready` forwards a `ready` request.
+#[test]
+fn check_ready_reaches_the_daemon() {
+    let sb = Sandbox::new();
+    let fake = sb.fake_daemon(ok_reply);
+    let steps = json!([{"tap": "OK"}]);
+    let mut lines = Vec::new();
+    let mut id = 0;
+    for flag in [json!(true), json!(false), Value::Null] {
+        let with = |mut v: Value| {
+            if !flag.is_null() {
+                v["check_ready"] = flag.clone();
+            }
+            v
+        };
+        for (tool, args) in [
+            ("ifa_script", json!({"code": "return 1"})),
+            ("ifa_run", json!({"name": "settings-version"})),
+            ("ifa_batch", json!({"steps": steps})),
+        ] {
+            id += 1;
+            lines.push(call(id, tool, with(args)));
+        }
+    }
+    lines.push(call(100, "ifa_ready", json!({})));
+    let (r, code) = session(&sb, &[], &lines);
+    assert_eq!(code, 0);
+    for reply in &r {
+        assert_eq!(inner(reply)["ok"], true, "{reply}");
+    }
+    let req = fake.requests();
+    assert_eq!(req.len(), 10);
+    for (i, want) in [json!(true), json!(false), Value::Null].iter().enumerate() {
+        for (j, cmd) in ["script", "script", "batch"].iter().enumerate() {
+            let r = &req[i * 3 + j];
+            assert_eq!(r["cmd"], *cmd);
+            assert_eq!(r["args"].get("check_ready").cloned().unwrap_or(Value::Null), *want, "{r}");
+        }
+    }
+    assert_eq!(req[1]["args"]["script"], "settings-version");
+    assert_eq!(req[9]["cmd"], "ready");
+}
+
 /// guard.md 8, and the `done` failure: a refused tap is a result, not an RPC error.
 #[test]
 fn guard8_refusal_is_a_tool_result() {

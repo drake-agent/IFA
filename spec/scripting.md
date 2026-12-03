@@ -702,6 +702,29 @@ Otherwise, or with a zero size on either side → `not_sent` `display_mismatch`
 `the image is <w>x<h> pixels but the screen reads <pw>x<ph> points`, with a hint about folding/unfolding and
 `--display`. Use in `media.md`.
 
+## 9. The ready check before a run (`check_ready`)
+
+A script, a saved script or a batch can refuse to start on a phone that is not ready, so a locked or covered phone
+does not show up as a failure halfway through. The gate is off unless asked for:
+
+- CLI: `--check-ready` on `ifa script`, `ifa run` and `ifa batch` puts `check_ready: true` in the request. Without the
+  flag the request has no `check_ready` (the flag only turns the gate on).
+- MCP: `check_ready` (bool) on `ifa_script`, `ifa_run` and `ifa_batch` is forwarded as given; an explicit `false`
+  turns the gate off even when the config key is on.
+- Config: `[script] check_ready = true` turns it on for every request without `check_ready` (`config-env.md`).
+- Daemon: the `script` and `batch` requests take `check_ready` (bool or null); another type → `invalid_argument`
+  ``` `check_ready` takes true or false ```, nothing run.
+
+With the gate on, the daemon runs the ready check (`cli.md` §3.8) inside the scenario's own request, before anything of
+the scenario: before the script engine starts (its timer starts after the gate) and before a batch's first step,
+including a launch. It uses at most 30 s of the request's budget (the 60 s between `script`'s 900 s budget and the
+longest script time covers it); no budget is extended. The check is a snapshot: nothing is re-checked before the first
+input. Any `fail` row → the scenario does not start: `outcome: "not_sent"`, exit 1, `error.code` `phone_not_ready`,
+message `the phone is not ready: <failing ids joined by ", ">` (exact), `hint` the failing rows' hints, and the
+envelope also carries `failing` (the ids) and `checks` (all five rows). It is the request's own error, never a failed
+step. Rows that are only `ok` or `unknown` → the scenario runs as without the gate. A check that gives no result at
+all within its time also stops the scenario (`phone_not_ready`, `the ready check gave no result within 30 s`).
+
 ---
 
 ## Acceptance tests

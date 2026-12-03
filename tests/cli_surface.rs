@@ -15,6 +15,7 @@ const ORDER: &[&str] = &[
     "diagnose",
     "setup",
     "doctor",
+    "ready",
     "read",
     "find",
     "tap",
@@ -78,6 +79,7 @@ fn cli2_every_command_shows_its_flags() {
         ),
         ("setup", "ifa setup [OPTIONS]", &["--fix-wifi"]),
         ("doctor", "ifa doctor [OPTIONS]", &["--no-touch-test", "--fix-wifi"]),
+        ("ready", "ifa ready [OPTIONS]", &[]),
         ("read", "ifa read [OPTIONS]", &["--app", "--all", "--full", "--raw", "--max-age <MAX_AGE>"]),
         ("find", "ifa find [OPTIONS] <SELECTOR>", &["--all"]),
         ("tap", "ifa tap [OPTIONS] <TARGET>", &["--long <LONG>", "--double", "--no-wait"]),
@@ -95,9 +97,9 @@ fn cli2_every_command_shows_its_flags() {
         ("apps", "ifa apps [OPTIONS]", &[]),
         ("screenshot", "ifa screenshot [OPTIONS]", &["-o, --output <OUTPUT>"]),
         ("record", "ifa record [OPTIONS] <ACTION>", &["-o, --output <OUTPUT>", "--display <DISPLAY>"]),
-        ("batch", "ifa batch [OPTIONS] <FILE>", &[]),
-        ("script", "ifa script [OPTIONS] <FILE>", &["--arg <K=V>"]),
-        ("run", "ifa run [OPTIONS] <NAME>", &["--arg <K=V>"]),
+        ("batch", "ifa batch [OPTIONS] <FILE>", &["--check-ready"]),
+        ("script", "ifa script [OPTIONS] <FILE>", &["--arg <K=V>", "--check-ready"]),
+        ("run", "ifa run [OPTIONS] <NAME>", &["--arg <K=V>", "--check-ready"]),
         ("scripts", "ifa scripts [OPTIONS]", &[]),
         ("mcp", "ifa mcp [OPTIONS]", &["--tools <TOOLS>"]),
         ("dnd", "ifa dnd [OPTIONS] <ACTION>", &[]),
@@ -283,6 +285,75 @@ fn cli11b_run_forwards_saved_script_and_args() {
     assert_eq!(r["args"]["args"], json!({"a": "1", "b": "x=y"}));
     assert!(r["args"]["code"].as_str().unwrap().contains("launch("));
     assert_eq!(r["args"].as_object().unwrap().len(), 4);
+}
+
+/// scripting.md §9: `--check-ready` reaches the daemon request of `script`,
+/// `run` and `batch`; without it the request leaves the choice to the config
+/// key. A `phone_not_ready` reply exits 1.
+#[test]
+fn check_ready_flag_reaches_the_daemon_and_not_ready_exits_1() {
+    let sb = Sandbox::new();
+    let fake = sb.fake_daemon(|_| {
+        Some(
+            json!({"ok": false, "outcome": "not_sent", "elapsed_ms": 1, "failing": ["unlocked"], "error": {
+                "code": "phone_not_ready", "message": "the phone is not ready: unlocked",
+                "hint": "Unlock the phone."}})
+            .to_string(),
+        )
+    });
+    let js = sb.dir.path().join("f.js");
+    std::fs::write(&js, "return 1").unwrap();
+    let steps = sb.dir.path().join("f.json");
+    std::fs::write(&steps, r#"[{"tap":"OK"}]"#).unwrap();
+    let (js, steps) = (js.to_str().unwrap(), steps.to_str().unwrap());
+    let lines: [&[&str]; 3] = [&["script", js], &["run", "settings-version"], &["batch", steps]];
+    for line in lines {
+        let mut with: Vec<&str> = line.to_vec();
+        with.push("--check-ready");
+        let o = sb.run(&with);
+        assert_eq!(code(&o), 1, "{line:?}");
+        let v = json_out(&o);
+        assert_eq!(v["error"]["code"], "phone_not_ready", "{v}");
+        assert_eq!(v["failing"], json!(["unlocked"]), "{v}");
+        assert_eq!(code(&sb.run(line)), 1);
+    }
+    let r = fake.requests();
+    assert_eq!(r.len(), 6);
+    for (i, want) in ["script", "script", "script", "script", "batch", "batch"].iter().enumerate() {
+        assert_eq!(r[i]["cmd"], *want);
+        if i % 2 == 0 {
+            assert_eq!(r[i]["args"]["check_ready"], true, "{}", r[i]);
+        } else {
+            assert!(r[i]["args"].get("check_ready").is_none(), "{}", r[i]);
+        }
+    }
+}
+
+/// `ifa ready` sends one `ready` request; `ready: false` is an answer (exit 0).
+#[test]
+fn ready_sends_its_request_and_not_ready_is_an_answer() {
+    let sb = Sandbox::new();
+    let fake = sb.fake_daemon(|_| {
+        Some(
+            json!({"ok": true, "outcome": "done", "elapsed_ms": 1, "ready": false, "failing": ["unlocked"],
+                "checks": [{"check": "unlocked", "status": "fail", "reason": "the phone reports that it is locked",
+                "hint": "Unlock the phone."}]})
+            .to_string(),
+        )
+    });
+    let o = sb.run(&["ready"]);
+    assert_eq!(code(&o), 0);
+    assert_eq!(json_out(&o)["ready"], false);
+    let o = sb.run(&["ready", "--human"]);
+    assert_eq!(code(&o), 0);
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(
+        out.contains("✗ unlocked") && out.contains("    → Unlock the phone.") && out.contains("not ready"),
+        "{out}"
+    );
+    let r = fake.requests();
+    assert_eq!(r[0]["cmd"], "ready");
+    assert_eq!(r[0]["args"], Value::Null);
 }
 
 /// No phone, two phones, and the ways to name one, through the binary and a

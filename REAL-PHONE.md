@@ -20,7 +20,8 @@ does not depend on the state folder, so a test daemon could not stay apart from 
 
 Some checks need more than an unlocked phone: the Wi-Fi ones (`IFA_PREFER=wifi` is set for them) need the phone on the
 same Wi-Fi; `guard_t35_banking_app` a banking app open on its transfer screen; `media_landscape_screenshot` an iPhone
-Duo's inner display in landscape; `device_protocol_t28_sleep_rebuilds_without_replay` leaves the phone locked.
+Duo's inner display in landscape; `device_protocol_t28_sleep_rebuilds_without_replay` leaves the phone locked. `scripting_s9_locked_phone_is_not_ready` starts with
+the phone locked: lock it by hand first; the check never locks or unlocks it.
 
 | What to confirm | Test | Spec |
 |---|---|---|
@@ -41,4 +42,5 @@ Duo's inner display in landscape; `device_protocol_t28_sleep_rebuilds_without_re
 | Inner display of an iPhone Duo in landscape gives a landscape PNG | `media_landscape_screenshot` | media.md §1.2 |
 | Syslog capture round trip; `<private>` masked; a reset relay restarts without 20–30 s of silence | `syslog_capture_round_trip` | syslog.md |
 | `ifa dnd on/status/off` through Control Center | `dnd_on_status_off` | mcp.md ifa_dnd |
+| Phone locked by hand: `ifa ready` fails `unlocked`; `ifa script --check-ready` gives `phone_not_ready` naming `unlocked`, nothing launched | `scripting_s9_locked_phone_is_not_ready` (start locked) | scripting.md §9 |
 | On a banking app: read and vertical scroll work; `송금`, a keypad digit, `확인` are refused | `guard_t35_banking_app` | guard.md 35 |

@@ -18,7 +18,9 @@ use tokio::sync::mpsc;
 use crate::codes;
 use crate::model::display::ActiveDisplay;
 use crate::model::gesture::{Gesture, KeyCombo};
-use crate::model::link::{AppEntry, Clip, Fresh, LaunchRequest, Link, Reading, Reset, SyslogFeed, VideoFeed};
+use crate::model::link::{
+    AppEntry, Battery, Clip, Fresh, LaunchRequest, Link, Look, Reading, Reset, SyslogFeed, VideoFeed,
+};
 use crate::model::tree::{AppInfo, BuildOptions, Element, Rect, Screen};
 use crate::reply::{Fail, Res};
 
@@ -54,6 +56,12 @@ pub struct FakeState {
     pub attributes: HashMap<((i64, u64), u32), Answers>,
     pub attribute_asks: Vec<((i64, u64), u32)>,
     pub locked: Option<bool>,
+    /// What `reachable` answers.
+    pub reachable: Result<(), String>,
+    /// What `battery` answers.
+    pub battery: Option<Battery>,
+    /// A look-only reading gets no answer at all.
+    pub silent: bool,
     pub input_open: bool,
     /// How long opening the input session takes (reported, and slept in tokio time).
     pub input_cost: Duration,
@@ -129,6 +137,9 @@ impl Default for FakeState {
             attributes: HashMap::new(),
             attribute_asks: Vec::new(),
             locked: Some(false),
+            reachable: Ok(()),
+            battery: Some(Battery { level: 80, charging: Some(false) }),
+            silent: false,
             input_open: false,
             input_cost: Duration::from_millis(10),
             input_opens: 0,
@@ -295,6 +306,24 @@ impl Link for Fake {
 
     async fn password_protected(&mut self) -> Option<bool> {
         self.with(|s| s.locked)
+    }
+
+    async fn reachable(&mut self) -> Result<(), String> {
+        self.with(|s| s.reachable.clone())
+    }
+
+    async fn battery(&mut self) -> Option<Battery> {
+        self.with(|s| s.battery)
+    }
+
+    async fn look(&mut self) -> Look {
+        if self.with(|s| s.silent) {
+            return Look::Silent;
+        }
+        match self.read(Fresh::Force, false, BuildOptions::default()).await {
+            Ok(r) => Look::Seen(r.screen),
+            Err(f) => Look::Failed(f.message),
+        }
     }
 
     async fn ensure_input(&mut self) -> Res<Duration> {
