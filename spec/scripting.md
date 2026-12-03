@@ -619,20 +619,27 @@ Behavior (each reading uses a reading ≤ 1.5 s old unless said otherwise):
   not move the Settings list: that band sits above the bottom search field.)
 - If after a stride no row is shared with the previous reading, drag back half the stride, add 40 pt to the lag and
   read again.
-- If the list moved backwards, the reading adds nothing (counts as a barren reading) and a fixed step follows.
-- Before returning `end_of_list`, wait 500 ms and read once more (forced): rows whose identity was never collected
-  are added in reading order (a list that bounced at its end can make the last readings look like a backwards move).
-  The stop reasons are then checked again (`limit`, `until` may now hold); a failed read fails the call with
-  `rows_so_far`.
+- If the list moved backwards, the reading adds nothing and a fixed step follows. It still counts as a barren
+  reading. Once the list advances again, use the last accepted reading as the collection baseline when it
+  overlaps the new one. A row seen during a bounce can still be new to the result.
+- Before confirming the end, wait 500 ms and force a reading. Add any previously unseen rows in reading order.
+  Check `limit`, `until`, `stop_below` and the remaining scroll budget before sending further input.
+  Take one ordinary step in the requested direction and force another settled reading. Continue when this exposes
+  more list content. A failed reading returns the error with `rows_so_far`. Exhausting the budget before the
+  confirmation returns `max_scrolls`.
 - Stop with `ended`: `stop_below` (a collected heading's trimmed text is an integer below N), `limit` (rows, headings
   not counted), `until`, `max_scrolls` (scrolls ≥ max), or `end_of_list`.
-- **End check**, after two barren readings in a row: scroll one fixed step back (if the screen did not change, close
-  the input session and try once more; still unchanged → `end_of_list`), one fixed step forward, then read; only rows
-  beyond the far edge of the last reading before the check (+3 pt) count as new. If that reading cannot be lined up
+- **End check**, after two barren readings in a row: when at least three scrolls remain, step back once. If the
+  screen did not change, close the input session and try once more. If it still did not change, proceed to the
+  forward confirmation above. Otherwise take one fixed step forward, then read. Only rows
+  beyond the far edge of the last reading before the check (+3 pt) count as new. When the rows move as a block,
+  first pair the rows the move explains, one to one; a leftover row at the same place (2 pt) as a leftover row with
+  its identity is a stationary control, left out of the moving edge and the newly exposed rows. If that reading cannot be lined up
   and has unknown rows, take up to 2 more fresh readings; still not → `unknown` `list_uncertain`
   `at the end of the list, the screen could not be lined up with what was read; rows may be missing or repeated`
-  (exact), hint to run it again, `rows_so_far`, `scrolls`. No new rows → `end_of_list`; else continue. The end check
-  runs at most once; the next pair of barren readings ends the list.
+  (exact), hint to run it again, `rows_so_far`, `scrolls`. New rows resume the walk. Without new rows, proceed to
+  forward confirmation. The back-and-forth check runs at most once. Subsequent pairs of barren readings go
+  directly to forward confirmation within the remaining budget.
 - Result rows in collection order, truncated to `limit`. With `group`, each row gets column `as` = the heading it was
   seen under (`null` before any heading), headings are removed, and with `stop_below` rows under a heading with a
   number below N are dropped.

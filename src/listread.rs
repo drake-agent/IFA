@@ -18,7 +18,8 @@ use crate::reply::Fields;
 use crate::reply::{Fail, Outcome, Res};
 use crate::selector::{Selector, inside, take_regex, take_text};
 use lineup::{
-    EndCheck, FIRST_LAG, Row, Stride, end_check, heading_above, heading_number, line_up, next_lag, stride, stride_drag,
+    EndCheck, FIRST_LAG, LineUp, Row, Stride, end_check, heading_above, heading_number, line_up, next_lag, stride,
+    stride_drag,
 };
 
 /// The exact message when the end check cannot line up.
@@ -368,6 +369,10 @@ struct Walk<'a> {
     lag: f64,
     /// The highest (down) or lowest (up) y any row was seen at.
     edge: Option<f64>,
+    /// The rows (identity and place only) of the last reading collected
+    /// from, held while readings that show the list moved backwards are
+    /// discarded.
+    held: Option<Vec<Row>>,
 }
 
 impl Walk<'_> {
@@ -390,15 +395,12 @@ impl Walk<'_> {
         seen
     }
 
-    /// At the end of the list, once it has stopped bouncing: the last rows,
-    /// which a reading taken mid-bounce can show as the list moving back.
-    async fn settled_end(&mut self, ctx: &mut Ctx) -> Res<Screen> {
+    /// A fresh reading once the list has stopped bouncing; one taken
+    /// mid-bounce can show the list moving back.
+    async fn settled(&mut self, ctx: &mut Ctx) -> Res<(Vec<Seen>, Screen)> {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let r = self.read(ctx, true).await?;
-        let seen = self.see(&r.screen);
-        let which = self.got.never_collected(&seen, self.a.down);
-        self.got.add(&seen, &which);
-        Ok(r.screen)
+        Ok((self.see(&r.screen), r.screen))
     }
 
     /// One ease-to-stop drag on the screen as turned, through the gate.
@@ -419,8 +421,37 @@ impl Walk<'_> {
         f.with("rows_so_far", json!(self.got.finish(self.a))).with("scrolls", self.scrolls)
     }
 
+    /// Whether a block move `d` is the list going backwards.
+    fn behind(&self, d: f64) -> bool {
+        if self.a.down { d < 0.0 } else { d > 0.0 }
+    }
+
+    /// Take a reading after a drag, `lu` being how it lines up with `prev`.
+    /// `None`: the list moved backwards; nothing is collected and the last
+    /// reading collected from stays the baseline. Else the rows collected,
+    /// lined up against that baseline.
+    fn take(&mut self, prev: &[Seen], seen: &[Seen], lu: LineUp) -> Option<usize> {
+        if lu.moved.is_some_and(|d| self.behind(d)) {
+            self.held.get_or_insert_with(|| idents(prev));
+            return None;
+        }
+        let new = match self.held.take() {
+            None => lu.new,
+            Some(base) => {
+                let lb = line_up(&base, &idents(seen));
+                if lb.moved.is_some_and(|d| self.behind(d)) {
+                    // Forward again, but not yet past the baseline.
+                    self.held = Some(base);
+                    return Some(0);
+                }
+                if lb.shared { lb.new } else { lu.new }
+            }
+        };
+        Some(self.got.add(seen, &new))
+    }
+
     /// The end check. `None` = the end of the list; else the reading to go on from.
-    async fn end_check(&mut self, ctx: &mut Ctx, last: &[Seen], screen: &Screen) -> Res<Option<(Vec<Seen>, Screen)>> {
+    async fn end_check(&mut self, ctx: &mut Ctx, last: &[Row], screen: &Screen) -> Res<Option<(Vec<Seen>, Screen)>> {
         let down = self.a.down;
         self.step(ctx, screen, !down).await?;
         let mut back = self.read(ctx, false).await?;
@@ -436,7 +467,7 @@ impl Walk<'_> {
         let mut r = self.read(ctx, false).await?;
         for attempt in 0..3 {
             let seen = self.see(&r.screen);
-            match end_check(&idents(last), &idents(&seen), down) {
+            match end_check(last, &idents(&seen), down) {
                 EndCheck::New(idx) if idx.is_empty() => return Ok(None),
                 EndCheck::New(idx) => {
                     self.got.add(&seen, &idx);
@@ -458,27 +489,71 @@ impl Walk<'_> {
         let mut prev = self.see(&screen);
         self.got.add(&prev, &(0..prev.len()).collect::<Vec<_>>());
         let (mut barren, mut checked, mut fixed_next) = (0, false, false);
+        // `short`: the reverse end check was skipped for max_scrolls, so a
+        // barren forward probe proves nothing. `ended`: a probe did prove it.
+        let (mut short, mut ended) = (false, false);
         loop {
             if let Some(why) = self.got.stop(a, &screen) {
                 return Ok(why);
+            }
+            if ended {
+                return Ok("end_of_list");
             }
             if self.scrolls >= a.max_scrolls {
                 return Ok("max_scrolls");
             }
             if barren >= 2 {
-                if checked {
-                    return Ok("end_of_list");
-                }
-                checked = true;
                 barren = 0;
-                match self.end_check(ctx, &prev, &screen).await? {
-                    None => return Ok("end_of_list"),
-                    Some((seen, s)) => {
-                        prev = seen;
-                        screen = s;
-                        continue;
+                if !checked {
+                    checked = true;
+                    // Back, retry and forward take up to three drags; with
+                    // fewer left, keep the last ones for forward probes.
+                    if a.max_scrolls - self.scrolls >= 3 {
+                        let base = self.held.clone().unwrap_or_else(|| idents(&prev));
+                        if let Some((seen, s)) = self.end_check(ctx, &base, &screen).await? {
+                            self.held = None;
+                            prev = seen;
+                            screen = s;
+                            continue;
+                        }
+                    } else {
+                        short = true;
                     }
                 }
+                // The viewport as it came to rest, before moving on: rows a
+                // reading mid-bounce dropped.
+                let (rest, here) = self.settled(ctx).await?;
+                let which = self.got.never_collected(&rest, a.down);
+                self.got.add(&rest, &which);
+                // A viewport still behind the last reading collected from
+                // keeps that reading as the baseline.
+                let base = self.held.take().unwrap_or_else(|| idents(&prev));
+                if line_up(&base, &idents(&rest)).moved.is_some_and(|d| self.behind(d)) {
+                    self.held = Some(base);
+                }
+                prev = rest;
+                screen = here;
+                if self.got.stop(a, &screen).is_some() || self.scrolls >= a.max_scrolls {
+                    // The loop top reports it; never a proven end unprobed.
+                    continue;
+                }
+                // One step on: a list that bounced at its end can rest short
+                // of its last rows (Settings on an iPhone with iOS 27).
+                self.step(ctx, &screen, a.down).await?;
+                let (seen, s) = self.settled(ctx).await?;
+                let lu = line_up(&idents(&prev), &idents(&seen));
+                // Progress is a never-collected identity on a forward or still
+                // reading, or any row added past the baseline (so repeated
+                // labels in real scrolling content can advance).
+                // A backwards reading proves nothing: `take` keeps the held
+                // baseline and the loop carries on within max_scrolls.
+                let back = lu.moved.is_some_and(|d| self.behind(d));
+                let fresh = !back && !self.got.never_collected(&seen, a.down).is_empty();
+                let added = self.take(&prev, &seen, lu).is_some_and(|n| n > 0);
+                ended = !back && !fresh && !added && !short;
+                prev = seen;
+                screen = s;
+                continue;
             }
             let ys: Vec<f64> = prev.iter().map(|s| s.row.y).collect();
             let plan = if fixed_next {
@@ -500,6 +575,7 @@ impl Walk<'_> {
             if let Stride::Travel(tr) = plan
                 && !lu.shared
                 && !prev.is_empty()
+                && self.scrolls < a.max_scrolls
             {
                 // Went too far: half the stride back, more lag, read again.
                 let (from, to, ms) = stride_drag(tr / 2.0, r.screen.width, r.screen.height, !a.down);
@@ -509,15 +585,18 @@ impl Walk<'_> {
                 seen = self.see(&r.screen);
                 lu = line_up(&idents(&prev), &idents(&seen));
             }
-            let backwards = lu.moved.is_some_and(|d| if a.down { d < 0.0 } else { d > 0.0 });
-            if backwards {
-                barren += 1;
-                fixed_next = true;
-            } else {
-                if let (Stride::Travel(tr), Some(d)) = (plan, lu.moved) {
-                    self.lag = next_lag(tr, d, a.down);
+            if let (Stride::Travel(tr), Some(d)) = (plan, lu.moved)
+                && !self.behind(d)
+            {
+                self.lag = next_lag(tr, d, a.down);
+            }
+            match self.take(&prev, &seen, lu) {
+                None => {
+                    barren += 1;
+                    fixed_next = true;
                 }
-                if self.got.add(&seen, &lu.new) == 0 { barren += 1 } else { barren = 0 }
+                Some(0) => barren += 1,
+                Some(_) => barren = 0,
             }
             prev = seen;
             screen = r.screen;
@@ -528,12 +607,16 @@ impl Walk<'_> {
 /// Run read_list: `{rows, count, scrolls, ended}`.
 pub async fn run(ctx: &mut Ctx, args: Value) -> Res<Fields> {
     let a = Args::parse(&args)?;
-    let mut w = Walk { a: &a, full: a.needs_ids(), got: Collect::default(), scrolls: 0, lag: FIRST_LAG, edge: None };
+    let mut w = Walk {
+        a: &a,
+        full: a.needs_ids(),
+        got: Collect::default(),
+        scrolls: 0,
+        lag: FIRST_LAG,
+        edge: None,
+        held: None,
+    };
     let ended = match w.walk(ctx).await {
-        Ok("end_of_list") => match w.settled_end(ctx).await {
-            Ok(screen) => w.got.stop(&a, &screen).unwrap_or("end_of_list"),
-            Err(f) => return Err(w.partway(f)),
-        },
         Ok(e) => e,
         Err(f) if f.code == crate::codes::LIST_UNCERTAIN => {
             return Err(f.with("rows_so_far", json!(w.got.finish(&a))).with("scrolls", w.scrolls));

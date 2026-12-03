@@ -87,17 +87,32 @@ pub fn line_up(prev: &[Row], now: &[Row]) -> LineUp {
     LineUp { moved, still, shared, new }
 }
 
+/// Rows of `prev` and `now` paired one to one, the list having moved by `d`:
+/// first rows the move explains (3 pt), then, among the rest, a row at the
+/// same place (2 pt) as one with its identity: a fixed control. Returns
+/// which rows of each are paired (`.0`, `.1`) and which are fixed (`.2`, `.3`).
+fn pair_rows(prev: &[Row], now: &[Row], d: f64) -> (Vec<bool>, Vec<bool>, Vec<bool>, Vec<bool>) {
+    let (mut paired_p, mut paired_n) = (vec![false; prev.len()], vec![false; now.len()]);
+    let (mut fixed_p, mut fixed_n) = (vec![false; prev.len()], vec![false; now.len()]);
+    for (shift, tol, fixed) in [(d, 3.0, false), (0.0, 2.0, true)] {
+        for (j, r) in now.iter().enumerate() {
+            if paired_n[j] {
+                continue;
+            }
+            let hit = (0..prev.len())
+                .find(|&i| !paired_p[i] && prev[i].ident == r.ident && (prev[i].y - (r.y + shift)).abs() <= tol);
+            if let Some(i) = hit {
+                (paired_p[i], paired_n[j]) = (true, true);
+                (fixed_p[i], fixed_n[j]) = (fixed, fixed);
+            }
+        }
+    }
+    (paired_p, paired_n, fixed_p, fixed_n)
+}
+
 fn new_after_move(prev: &[Row], now: &[Row], d: f64) -> Vec<usize> {
-    let mut new: Vec<usize> = now
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| {
-            let moved_here = prev.iter().any(|p| p.ident == r.ident && (p.y - (r.y + d)).abs() <= 3.0);
-            let pinned = prev.iter().any(|p| p.ident == r.ident && (p.y - r.y).abs() <= 2.0);
-            !(moved_here || pinned)
-        })
-        .map(|(j, _)| j)
-        .collect();
+    let (_, paired, _, _) = pair_rows(prev, now, d);
+    let mut new: Vec<usize> = (0..now.len()).filter(|&j| !paired[j]).collect();
     // Rows pushed by loading content: a previous row missing from where it
     // should be cancels the nearest "new" row with its identity.
     let lo = now.iter().map(|r| r.y).fold(f64::INFINITY, f64::min) - 3.0;
@@ -176,19 +191,30 @@ pub enum EndCheck {
     Uncertain,
 }
 
-/// Only rows beyond the far edge of `before` (+3 pt) count as new.
+/// Only rows beyond the far edge of `before` (+3 pt) count as new. Fixed
+/// controls (rows left over once the block move has paired rows one to one,
+/// at the same place as a leftover row with their identity) are neither part
+/// of the far edge nor displaced by the move.
 pub fn end_check(before: &[Row], after: &[Row], down: bool) -> EndCheck {
     let lu = line_up(before, after);
     let d = lu.moved.or(lu.still.then_some(0.0));
     match d {
         Some(d) => {
-            let ys = before.iter().map(|r| r.y);
+            // With no block move (still) there is nothing to tell fixed from moving.
+            let (fixed_b, fixed_a) = match lu.moved {
+                Some(d) => {
+                    let (_, _, b, a) = pair_rows(before, after, d);
+                    (b, a)
+                }
+                None => (vec![false; before.len()], vec![false; after.len()]),
+            };
+            let ys = before.iter().enumerate().filter(|(i, _)| !fixed_b[*i]).map(|(_, p)| p.y);
             let new = if down {
                 let far = ys.fold(f64::NEG_INFINITY, f64::max);
-                after.iter().enumerate().filter(|(_, r)| r.y + d > far + 3.0).map(|(j, _)| j).collect()
+                after.iter().enumerate().filter(|(j, r)| !fixed_a[*j] && r.y + d > far + 3.0).map(|(j, _)| j).collect()
             } else {
                 let far = ys.fold(f64::INFINITY, f64::min);
-                after.iter().enumerate().filter(|(_, r)| r.y + d < far - 3.0).map(|(j, _)| j).collect()
+                after.iter().enumerate().filter(|(j, r)| !fixed_a[*j] && r.y + d < far - 3.0).map(|(j, _)| j).collect()
             };
             EndCheck::New(new)
         }
@@ -321,6 +347,60 @@ mod tests {
         assert_eq!(end_check(&before, &smeared, true), EndCheck::Uncertain);
         // Back where it was, nothing new.
         assert_eq!(end_check(&before, &before, true), EndCheck::New(vec![]));
+    }
+
+    #[test]
+    fn end_check_ignores_pinned_bottom_row_down() {
+        // P is a toolbar button pinned at 730; B, C and X are scrolling rows.
+        let before = rows(&[("B", 160.0), ("C", 240.0), ("P", 730.0)]);
+        let after = rows(&[("C", 160.0), ("X", 240.0), ("P", 730.0)]);
+        assert_eq!(end_check(&before, &after, true), EndCheck::New(vec![1]));
+    }
+
+    #[test]
+    fn end_check_ignores_pinned_top_row_up() {
+        let before = rows(&[("H", 60.0), ("B", 160.0), ("C", 240.0)]);
+        let after = rows(&[("H", 60.0), ("Z", 160.0), ("B", 240.0)]);
+        assert_eq!(end_check(&before, &after, false), EndCheck::New(vec![1]));
+        // A pinned bottom row does not disturb the upward check either.
+        let before = rows(&[("B", 400.0), ("C", 480.0), ("P", 730.0)]);
+        let after = rows(&[("Z", 400.0), ("B", 480.0), ("P", 730.0)]);
+        assert_eq!(end_check(&before, &after, false), EndCheck::New(vec![0]));
+    }
+
+    #[test]
+    fn end_check_keeps_repeated_label_of_a_scrolling_row() {
+        // A scrolling row labelled like the pinned button is still new.
+        let before = rows(&[("B", 160.0), ("C", 240.0), ("P", 730.0)]);
+        let after = rows(&[("C", 160.0), ("P", 240.0), ("P", 730.0)]);
+        assert_eq!(end_check(&before, &after, true), EndCheck::New(vec![1]));
+    }
+
+    // Real case: a list whose last rows share a label with the row above them, ending
+    // where a fixed control used to sit: the old row moved up and a new row with its
+    // label took its place.
+    #[test]
+    fn end_check_pairs_moved_rows_before_fixed_controls() {
+        let before = rows(&[("A", 100.0), ("B", 200.0), ("R", 300.0)]);
+        let after = rows(&[("B", 100.0), ("R", 200.0), ("R", 300.0)]);
+        assert_eq!(end_check(&before, &after, true), EndCheck::New(vec![2]));
+        let lu = line_up(&before, &after);
+        assert_eq!(new_of(&after, &lu), [("R", 300.0)]);
+    }
+
+    #[test]
+    fn end_check_pinned_tolerance_and_degenerate_frames() {
+        // Pinned row drifting 2 pt is still pinned.
+        let before = rows(&[("B", 160.0), ("C", 240.0), ("P", 730.0)]);
+        let after = rows(&[("C", 160.0), ("X", 240.0), ("P", 732.0)]);
+        assert_eq!(end_check(&before, &after, true), EndCheck::New(vec![1]));
+        // Still: nothing new.
+        assert_eq!(end_check(&before, &before, true), EndCheck::New(vec![]));
+        assert_eq!(end_check(&before, &before, false), EndCheck::New(vec![]));
+        // Empty frames.
+        assert_eq!(end_check(&[], &[], true), EndCheck::New(vec![]));
+        assert_eq!(end_check(&before, &[], false), EndCheck::New(vec![]));
+        assert_eq!(end_check(&[], &before, true), EndCheck::Uncertain);
     }
 
     #[test]
