@@ -204,10 +204,10 @@ Success fields: `udid`, `connection: "wifi"`, `source: "direct_ip"`, `ip`, `pair
 `address_saved: true`, `ios_version`, `model`, `hint`, `daemon_stopped` (bool). Any failure keeps the previous saved
 address byte for byte. All failures are `outcome: "not_sent"`, exit code 1.
 
-Identity-failure hint: EN `Wake and unlock the iPhone, confirm its IP address, and pair by USB first if needed.` /
-KO `아이폰을 깨워 잠금을 풀고 IP 주소를 확인하세요. 처음 연결한다면 USB로 연결해 이 컴퓨터를 신뢰해야 합니다.`
-Success hint: EN `Address saved. Use the same UDID for read, doctor, MCP and scripts. Check developer-service readiness
-with doctor.` / KO `주소를 저장했습니다. 이후 같은 UDID로 read·doctor·MCP·스크립트를 실행할 수 있습니다. 개발자 서비스 준비 상태는 doctor로 확인하세요.`
+Identity-failure hint: EN `Wake and unlock the iPhone, then check its IP address. For first-time pairing, connect over USB and tap Trust This Computer on the phone.` /
+KO `아이폰을 깨워 잠금을 해제하고 IP 주소가 맞는지 확인하세요. 처음 페어링한다면 USB로 연결한 뒤 폰에서 '이 컴퓨터 신뢰'를 탭하세요.`
+Success hint: EN `The address has been saved. Use the same UDID with read, doctor, MCP and scripts. Use doctor to check whether
+developer services are ready.` / KO `주소가 저장되었습니다. 같은 UDID를 read, doctor, MCP, 스크립트에 사용해 주세요. 개발자 서비스가 준비되었는지는 doctor로 확인해 주세요.`
 
 ## 3. Pairing records
 
@@ -247,8 +247,8 @@ In order; each numbered step has a 12 s limit and is recorded as an event step o
 
 One tunnel at a time per phone. Abandoned input sessions are stopped (§10.9) before a new tunnel is opened. A failed
 tunnel is `tunnel_failed` (`not_sent`) with message = the full error chain and hint:
-EN ``Check that the phone is on the same Wi-Fi or plugged in, and unlocked. Run `ifa doctor`.`` /
-KO ``폰이 같은 Wi-Fi에 있거나 USB로 연결되어 있고 잠금이 풀려 있는지 확인하세요. `ifa doctor`로 점검할 수 있습니다.``
+EN ``Make sure the phone is either on the same Wi-Fi or connected by USB, and that it is unlocked. Run `ifa doctor` to check.`` /
+KO ``폰이 같은 Wi-Fi에 연결되어 있거나 USB로 꽂혀 있는지, 그리고 잠금이 해제되어 있는지 확인하세요. 점검하려면 `ifa doctor`를 실행하세요.``
 
 Closing the tunnel closes the TCP stack in the background; everything opened on it dies with it.
 
@@ -351,8 +351,7 @@ best-effort paired session; connect, pairing record, session and the value each 
 
 See `accessibility.md`. The accessibility connection is opened with a 12 s limit, 2 attempts (the first failure
 resets the whole connection); final failure `ax_unavailable` (`not_sent`) with the error (default
-`accessibility service unavailable`) and hint EN ``Developer Mode must be on and the developer disk image mounted.
-Run `ifa doctor`.`` / KO ``개발자 모드가 켜져 있고 개발자 디스크 이미지가 연결되어 있어야 합니다. `ifa doctor`로 확인하세요.``
+`accessibility service unavailable`) and hint EN ``Developer Mode needs to be on, and the developer disk image needs to be mounted. Check both with `ifa doctor`.`` / KO ``개발자 모드를 켜고 개발자 디스크 이미지를 마운트해야 합니다. `ifa doctor`로 상태를 확인하세요.``
 
 ## 10. Input session (touch, buttons, keys)
 
@@ -391,8 +390,8 @@ session therefore:
 
 The whole open has a 20 s limit and 2 attempts; a transport error (§15.2) on the first attempt resets the connection
 first, any other error stops. Final failure: `input_unavailable` (`not_sent`) with the error and hint
-EN ``Touch input needs the display service from the developer disk image. Run `ifa doctor`.`` /
-KO ``터치 입력에는 개발자 디스크 이미지의 display service가 필요합니다. `ifa doctor`로 확인하세요.``
+EN ``Touch input requires the display service provided by the developer disk image. Check it with `ifa doctor`.`` /
+KO ``터치 입력을 사용하려면 개발자 디스크 이미지에 포함된 display service가 필요합니다. `ifa doctor`로 확인하세요.``
 Nothing has been written to the phone when opening fails.
 
 REAL-PHONE: the 300 ms warm-up, the primer and the 3 s first-packet wait are measured on iOS 27.0.1–27.2.1; re-measure
@@ -515,8 +514,8 @@ Mapping points to report coordinates on such phones (panel vs screen space, rota
    **no report** went out on this attempt, a new session is opened and the gesture is sent once more (the phone
    sometimes closes the input connections on its own and answers the next report with a reset; stderr line
    `[<utc time>] input connection was closed (<e>); sending again on a new session`). A gesture that failed after any
-   report went out is never repeated: `input_failed` with `outcome: "unknown"`, hint EN ``The input may have gone out.
-   Do not resend; check the screen with `ifa read`.`` / KO ``입력이 나갔을 수 있습니다. 다시 보내지 말고 `ifa read`로 화면을 확인하세요.``
+   report went out is never repeated: `input_failed` with `outcome: "unknown"`, hint EN ``Check the screen with `ifa read` before doing anything else, and do not send the input again. It may already
+   have gone through.`` / KO ```ifa read`로 현재 화면부터 확인하고 같은 입력은 다시 보내지 마세요. 앞선 입력이 이미 전달됐을 수 있습니다.``
 
 ### 10.9 Leftover streams
 
@@ -531,8 +530,7 @@ timeout).
 `ifa type` (fields and warnings: `cli.md`) talks to the phone like this:
 
 1. Find the one focused text element (`accessibility.md` §6). None or several →
-   `no_focused_field`: `no text field has the keyboard right now`, hint EN ``Tap the field first with `ifa tap` so the
-   keyboard comes up.`` / KO ``먼저 입력할 칸을 `ifa tap`으로 눌러 키보드를 띄우세요.``, plus `screen_summary`.
+   `no_focused_field`: `no text field has the keyboard right now`, hint EN ``First tap the input field using `ifa tap` to bring up the keyboard.`` / KO ``키보드가 나타나도록 먼저 `ifa tap`으로 입력란을 누르세요.``, plus `screen_summary`.
 2. Ensure the input session (nothing touched yet if this fails), find the pasteboard service port.
 3. In parallel: save the clipboard (below) and register the temporary keyboard. Keyboard failure →
    `keyboard_failed` (`not_sent`), clipboard untouched.
@@ -694,13 +692,12 @@ Only lockdown's `PasswordProtected = true` makes it a lock. Settings is `com.app
   pid among the reading's apps): `screen_unlocked` ok (detail `lockdown: not locked` or `lockdown did not say;
   Settings came to the front`).
 - Reading failed: `screen_unlocked` ok (`lockdown: not locked`) or skipped (`lockdown did not say, and the screen
-  cannot be read`), plus `accessibility_tree` fail with the reading's error, action EN ``No answer from the phone's
-  screen reading (its axauditd service). ifa has restarted it or will within 2 minutes. Run `ifa doctor` again
-  shortly; if it keeps failing, restart the phone.`` — never "unlock".
-- Launch failed: `settings_in_front` fail with the error, action EN `Settings could not be opened. Check the phone's
-  screen and try again.`
+  cannot be read`), plus `accessibility_tree` fail with the reading's error, action EN ``The phone's screen-reading service (axauditd) is not responding. ifa has already attempted to restart it, or
+  will attempt that within 2 minutes. Run `ifa doctor` again shortly; if the problem persists, restart the
+  phone.`` — never "unlock".
+- Launch failed: `settings_in_front` fail with the error, action EN `Couldn't open Settings. Check the phone screen, then retry.`
 - Another screen in front: `settings_in_front` fail, detail `Settings was launched but another screen is in front`,
-  action EN `Settings did not come to the front. Check the phone's screen for a window or alert in the way.`
+  action EN `Settings didn't come to the foreground. Check the phone screen for a window or alert blocking it.`
 - DDI check not passed and not locked: `screen_unlocked` skipped `developer services unavailable`.
 
 Human rendering of doctor (marks `✓ ✗ ! - ·`, `required`/`recommended`, `→ action`, `ready`/`not ready`): `cli.md`.
@@ -734,9 +731,9 @@ Collects an issue attachment without needing a selected or reachable phone; neve
   `transport` (`tcp`/`usbmuxd`), `direct_tcp` (TCP connect to port 62078). When no listed transport was probed, the
   saved address route is probed (with `source`) or `route_error` records why not. Without `--wifi` and with a command,
   probes in `before` are deferred (`probe_note`) until after the command, preserving the original failure.
-- `--wifi`: record the USB baseline first (stderr: `Recording the USB baseline. Keep the cable connected for now.`),
-  then `Unplug the USB cable now. <n> seconds of discovery and Bonjour changes will be recorded.`; list devices every
-  second into `discovery_timeline` `{at, unix_ms, listing}`; run the command after the window.
+- With `--wifi`, first prompt the user to keep USB connected while IFA captures the baseline. Then ask
+  them to unplug and give the observation duration. During that window, append one device listing per second
+  to `discovery_timeline` with `at`, `unix_ms` and `listing`. Run the requested command after the window closes.
 - Bonjour: `dns-sd -B _apple-mobdev2._tcp local.` for the window; instances from lines with the word `Add` (names
   may contain spaces); up to 8 resolved with `dns-sd -L <instance> _apple-mobdev2._tcp local.` (2 s), endpoint from
   `can be reached at <host>:<port> (interface <n>)`, up to 4 addresses TCP-probed (link-local gets the interface).
