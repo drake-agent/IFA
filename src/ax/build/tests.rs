@@ -17,109 +17,139 @@ fn merged() -> Dump {
     d
 }
 
-/// (id, role, label, identifier, frame, traits)
-type Row = (&'static str, &'static str, Option<&'static str>, Option<&'static str>, [f64; 4], &'static [&'static str]);
+const SCENE_APP: &str = "연산 연습";
 
-const KEY: &[&str] = &["keyboard_key"];
-const BUTTON: &[&str] = &["button"];
+const SCENE_KEYS: [&str; 20] =
+    ["MC", "MR", "M+", "÷", "7", "8", "9", "×", "4", "5", "6", "−", "1", "2", "3", "+", "±", "0", ",", "="];
 
-const EXPECTED: [Row; 25] = [
-    ("b005ab59", "application", Some("계산기"), None, [0.0, 0.0, 430.0, 932.0], &[]),
-    ("808012d5", "button", Some("기록"), Some("SidebarButton"), [24.0, 63.0, 36.0, 36.0], BUTTON),
-    (
-        "8e205a7e",
-        "button",
-        Some("모드 변경"),
-        Some("Mode: basic; unitConversion: false"),
-        [370.0, 63.0, 36.0, 36.0],
-        BUTTON,
-    ),
-    ("f523cd12", "other", None, Some("StandardResultView"), [16.0, 251.3, 398.0, 42.0], &[]),
-    ("7380a6d4", "other", None, Some("StandardInputView;value:408"), [16.0, 289.0, 398.0, 97.0], &[]),
-    ("935beddd", "key", Some("삭제"), Some("Delete"), [16.0, 388.0, 93.7, 90.0], KEY),
-    ("e12d794e", "key", Some("모두 지우기"), Some("AllClear"), [117.7, 388.0, 93.7, 90.0], KEY),
-    ("0fed5f6c", "key", Some("퍼센트"), Some("Percent"), [219.0, 388.0, 93.7, 90.0], KEY),
-    ("68e24886", "key", Some("나누기"), Some("Divide"), [320.7, 388.0, 93.7, 90.0], KEY),
-    ("d4947228", "key", Some("7"), Some("Seven"), [16.0, 486.0, 93.7, 90.0], KEY),
-    ("64cdf285", "key", Some("8"), Some("Eight"), [117.7, 486.0, 93.7, 90.0], KEY),
-    ("d4c9f4ab", "key", Some("9"), Some("Nine"), [219.0, 486.0, 93.7, 90.0], KEY),
-    ("7c7dd816", "key", Some("곱하기"), Some("Multiply"), [320.7, 486.0, 93.7, 90.0], KEY),
-    ("0da33e56", "key", Some("4"), Some("Four"), [16.0, 584.0, 93.7, 90.0], KEY),
-    ("5100ca0b", "key", Some("5"), Some("Five"), [117.7, 584.0, 93.7, 90.0], KEY),
-    ("a040794c", "key", Some("6"), Some("Six"), [219.0, 584.0, 93.7, 90.0], KEY),
-    ("a5072594", "key", Some("빼기"), Some("Subtract"), [320.7, 584.0, 93.7, 90.0], KEY),
-    ("620b91b4", "key", Some("1"), Some("One"), [16.0, 682.0, 93.7, 90.0], KEY),
-    ("5ce0272b", "key", Some("2"), Some("Two"), [117.7, 682.0, 93.7, 90.0], KEY),
-    ("ccfb884d", "key", Some("3"), Some("Three"), [219.0, 682.0, 93.7, 90.0], KEY),
-    ("79530a8c", "key", Some("더하기"), Some("Add"), [320.7, 682.0, 93.7, 90.0], KEY),
-    ("1fd05a3b", "key", Some("부호 변경"), Some("Negate"), [16.0, 780.0, 93.7, 90.0], KEY),
-    ("b0d6bdd9", "key", Some("0"), Some("Zero"), [117.7, 780.0, 93.7, 90.0], KEY),
-    ("71520f29", "key", Some("점"), Some("Decimal"), [219.0, 780.0, 93.7, 90.0], KEY),
-    ("6d274eaa", "key", Some("등호"), Some("Equals"), [320.7, 780.0, 93.7, 90.0], KEY),
+// Independently computed vector, in reading order (also object-id order).
+const SCENE_HANDLES: [&str; 25] = [
+    "59c4feef", "f7fc78a8", "9633f262", "346b6c1b", "d2a2e5d5", "70da5f8e", "0f11d948", "ad495301", "4b80ccbb",
+    "e9b84674", "87efc02e", "262739e7", "c45eb3a1", "62962d5a", "00cda714", "9f0520cd", "3d3c9a87", "db741440",
+    "79ab8dfa", "17e307b3", "b61a816d", "5451fb26", "f28974e0", "90c0ee99", "2ef86853",
 ];
-
-const DELETE_HINT: &str = "마지막 자리 또는 마지막에 입력된 연산을 삭제합니다(또는 길게 눌러서 모두 삭제합니다).";
-const NEGATE_HINT: &str = "특정 값의 부호를 변경합니다.";
 
 fn by_label<'a>(s: &'a Screen, label: &str) -> Vec<&'a Element> {
     s.elements.iter().filter(|e| e.label.as_deref() == Some(label)).collect()
 }
 
+fn scene_label(index: usize) -> Option<&'static str> {
+    match index {
+        0 => Some(SCENE_APP),
+        1 => Some("도움말"),
+        2 => Some("색상"),
+        3 | 4 => None,
+        _ => Some(SCENE_KEYS[index - 5]),
+    }
+}
+
+fn scene_identifier(index: usize) -> Option<String> {
+    match index {
+        0 => None,
+        1 => Some("help".to_string()),
+        2 => Some("palette".to_string()),
+        3 => Some("line.result".to_string()),
+        4 => Some("line.input:73".to_string()),
+        _ => Some(format!("pad.{}", index - 5)),
+    }
+}
+
+fn scene_frame(index: usize) -> (f64, f64, f64, f64) {
+    match index {
+        0 => (0.0, 0.0, 390.0, 844.0),
+        1 => (18.0, 50.0, 60.0, 36.0),
+        2 => (292.0, 50.0, 80.0, 36.0),
+        3 => (14.0, 102.0, 362.0, 44.0),
+        4 => (14.0, 154.0, 362.0, 60.0),
+        _ => {
+            let key = index - 5;
+            let column = (key % 4) as f64;
+            let row = (key / 4) as f64;
+            (18.0 + 90.0 * column, 280.0 + 96.0 * row, 78.0, 70.0)
+        }
+    }
+}
+
+fn element_frame(element: &Element) -> Option<(f64, f64, f64, f64)> {
+    element.frame.as_ref().map(|r| (r.x, r.y, r.w, r.h))
+}
+
+fn assert_scene(s: &Screen, has_identifiers: bool) {
+    assert_eq!(s.width, 390.0);
+    assert_eq!(s.height, 844.0);
+    assert_eq!(s.apps.len(), 1);
+    assert_eq!(s.apps[0].name.as_deref(), Some(SCENE_APP));
+    assert_eq!(s.elements.len(), 25);
+
+    let root = &s.elements[0];
+    assert_eq!((root.depth, root.parent.as_ref()), (0, None));
+    assert!(s.apps[0].bundle_id.is_none());
+    assert!(s.display.is_none());
+
+    for (i, e) in s.elements.iter().enumerate() {
+        assert_eq!(e.id, SCENE_HANDLES[i], "id at {i}");
+        assert_eq!(e.label.as_deref(), scene_label(i), "label at {i}");
+        assert_eq!(element_frame(e), Some(scene_frame(i)), "frame at {i}");
+        let identifier = if has_identifiers { scene_identifier(i) } else { None };
+        assert_eq!(e.identifier, identifier, "identifier at {i}");
+        let hint = match scene_label(i) {
+            Some("MC") => Some("저장 공간 비우기"),
+            Some("±") => Some("부호 바꾸기"),
+            _ => None,
+        };
+        assert_eq!(e.hint.as_deref(), hint, "hint at {i}");
+        assert!(e.value.is_none(), "value at {i}");
+        assert!(e.on_screen, "on_screen at {i}");
+        assert!(e.enabled, "enabled at {i}");
+        assert!(!e.selected, "selected at {i}");
+        assert!(!e.focused, "focused at {i}");
+        assert_eq!(e.pid, 611, "pid at {i}");
+        if i > 0 {
+            assert_eq!(e.parent.as_deref(), Some(root.id.as_str()), "parent at {i}");
+            assert_eq!(e.depth, root.depth + 1, "depth at {i}");
+        }
+    }
+
+    for (group, role, traits) in [
+        (&s.elements[..1], "application", &[][..]),
+        (&s.elements[1..3], "button", &["button"][..]),
+        (&s.elements[3..5], "other", &[][..]),
+        (&s.elements[5..], "key", &["keyboard_key"][..]),
+    ] {
+        for e in group {
+            assert_eq!(e.role, role);
+            assert_eq!(e.traits, traits);
+        }
+    }
+}
+
+fn assert_role_numbers(dump: &Dump) {
+    for element in &dump.elements {
+        let role = match element.key.1 {
+            9000 => 1,
+            9003 | 9004 => 4,
+            9001..=9024 => 2,
+            key => panic!("unexpected element object ID {key}"),
+        };
+        assert_eq!(element.application, role == 1);
+        assert_eq!(element.batch.get(&ATTR_ROLE).and_then(Value::as_i64), Some(role));
+    }
+}
+
 #[test]
 fn accessibility_t2_initial_build() {
-    let s = build(&dump_of("calculator-initial.bin"), BuildOptions::default());
-    assert_eq!((s.width, s.height), (430.0, 932.0));
-    assert_eq!(s.apps[0].name.as_deref(), Some("계산기"));
-    assert_eq!(s.apps[0].bundle_id, None);
-    assert_eq!(s.elements.len(), 25);
-    assert_eq!(s.elements[0].role, "application");
-    assert!(s.elements.iter().all(|e| e.identifier.is_none()));
-    assert!(s.display.is_none());
+    let dump = dump_of("calculator-initial.bin");
+    assert_role_numbers(&dump);
+    assert_scene(&build(&dump, BuildOptions::default()), false);
 }
 
 #[test]
 fn accessibility_t3_full_list() {
-    let s = build(&merged(), BuildOptions::default());
-    assert_eq!(s.elements.len(), EXPECTED.len());
-    for (el, (id, role, label, identifier, f, traits)) in s.elements.iter().zip(EXPECTED.iter()) {
-        assert_eq!(el.id, *id, "{el:?}");
-        assert_eq!(el.role, *role, "{id}");
-        assert_eq!(el.label.as_deref(), *label, "{id}");
-        assert_eq!(el.identifier.as_deref(), *identifier, "{id}");
-        assert_eq!(el.frame, Some(Rect { x: f[0], y: f[1], w: f[2], h: f[3] }), "{id}");
-        assert_eq!(el.traits, traits.iter().map(|t| t.to_string()).collect::<Vec<_>>(), "{id}");
-        assert!(el.enabled && el.on_screen, "{id}");
-        assert!(!el.selected && !el.focused, "{id}");
-        assert_eq!(el.pid, 37894);
-        assert_eq!(el.value, None, "{id}");
-        let hint = match el.label.as_deref() {
-            Some("삭제") => Some(DELETE_HINT),
-            Some("부호 변경") => Some(NEGATE_HINT),
-            _ => None,
-        };
-        assert_eq!(el.hint.as_deref(), hint, "{id}");
-        if el.role == "application" {
-            assert_eq!((el.depth, el.parent.as_deref()), (0, None));
-        } else {
-            assert_eq!((el.depth, el.parent.as_deref()), (1, Some("b005ab59")), "{id}");
-        }
-    }
-    // Hints are already in the first pass; identifiers are not.
-    let first = build(&dump_of("calculator-initial.bin"), BuildOptions::default());
-    assert_eq!(by_label(&first, "부호 변경")[0].hint.as_deref(), Some(NEGATE_HINT));
-    // Role numbers as the spec states them.
-    let d = merged();
-    for e in &d.elements {
-        let n = e.batch.get(&ATTR_ROLE).and_then(Value::as_i64);
-        let want = if e.application {
-            1
-        } else if label_text(e.batch.get(&ATTR_LABEL)).is_none() {
-            4
-        } else {
-            2
-        };
-        assert_eq!(n, Some(want));
-    }
+    let dump = merged();
+    assert_role_numbers(&dump);
+    let options = BuildOptions { all: true, ..BuildOptions::default() };
+    assert_scene(&build(&dump, options), true);
+    assert_scene(&build(&dump, BuildOptions::default()), true);
 }
 
 #[test]
@@ -127,45 +157,35 @@ fn accessibility_t4_lookup_on_initial_pass() {
     let s = build(&dump_of("calculator-initial.bin"), BuildOptions::default());
     let seven = by_label(&s, "7");
     assert_eq!(seven.len(), 1);
-    let e = seven[0];
-    assert_eq!(e.role, "key");
-    assert_eq!(e.frame, Some(Rect { x: 16.0, y: 486.0, w: 93.7, h: 90.0 }));
-    assert!(e.enabled);
-    assert_eq!(e.parent.as_deref(), Some(s.elements[0].id.as_str()));
-    assert_eq!(e.depth, 1);
-    assert_eq!(by_label(&s, "부호 변경")[0].hint.as_deref(), Some(NEGATE_HINT));
+    assert_eq!(seven[0].id, SCENE_HANDLES[9]);
+    assert_eq!(element_frame(seven[0]), Some((18.0, 376.0, 78.0, 70.0)));
+    assert!(seven[0].identifier.is_none());
+    assert_eq!(by_label(&s, "도움말").len(), 1);
+    assert!(by_label(&s, "없는 항목").is_empty());
 }
 
 #[test]
 fn accessibility_t5_lookup_on_merged() {
     let s = build(&merged(), BuildOptions::default());
-    let eq: Vec<_> = s.elements.iter().filter(|e| e.identifier.as_deref() == Some("Equals")).collect();
-    assert_eq!(eq.len(), 1);
-    assert_eq!(eq[0].label.as_deref(), Some("등호"));
-    let input: Vec<_> = s
-        .elements
-        .iter()
-        .filter(|e| e.identifier.as_deref().is_some_and(|i| i.starts_with("StandardInputView")))
-        .collect();
-    assert_eq!(input.len(), 1);
-    assert_eq!(input[0].identifier.as_deref(), Some("StandardInputView;value:408"));
-    assert_eq!(input[0].label, None);
+    let equals = crate::selector::Selector::parse("id=pad.19").unwrap().one(&s).unwrap();
+    assert_eq!(equals.label.as_deref(), Some("="));
+    assert_eq!(element_frame(equals), Some((288.0, 664.0, 78.0, 70.0)));
+    let field = crate::selector::Selector::parse("id/^line[.]input/").unwrap().one(&s).unwrap();
+    assert_eq!(field.identifier.as_deref(), Some("line.input:73"));
+    assert!(field.label.is_none());
 }
 
 #[test]
 fn accessibility_t6_handles_are_stable() {
-    let a = build(&dump_of("calculator-initial.bin"), BuildOptions::default());
-    let b = build(&merged(), BuildOptions::default());
-    let ids_a: Vec<_> = a.elements.iter().map(|e| e.id.clone()).collect();
-    let ids_b: Vec<_> = b.elements.iter().map(|e| e.id.clone()).collect();
-    assert_eq!(ids_a, ids_b);
-    let unique: std::collections::HashSet<_> = ids_a.iter().collect();
-    assert_eq!(unique.len(), ids_a.len());
-    let fifth = &a.elements[5];
-    let found: Vec<_> = b.elements.iter().filter(|e| e.id == fifth.id).collect();
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].label, fifth.label);
-    assert_eq!(handle((37894, 11947042753945729747)), "b005ab59");
+    let before = build(&dump_of("calculator-initial.bin"), BuildOptions::default());
+    let after = build(&merged(), BuildOptions::default());
+    let before_ids: Vec<&str> = before.elements.iter().map(|e| e.id.as_str()).collect();
+    let after_ids: Vec<&str> = after.elements.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(before_ids, SCENE_HANDLES);
+    assert_eq!(after_ids, SCENE_HANDLES);
+    for (object, expected) in (9000..=9024).zip(SCENE_HANDLES) {
+        assert_eq!(handle((611, object)), expected);
+    }
 }
 
 #[test]
@@ -182,18 +202,31 @@ fn handle_collisions_get_suffixes() {
 
 #[test]
 fn accessibility_t7_raw_keys() {
-    let s = build(&dump_of("calculator-initial.bin"), BuildOptions { all: false, raw: true });
-    let raw = s.elements[1].raw.as_ref().unwrap();
-    assert!(raw.get("21").is_some() && raw.get("77").is_some());
-    let plain = build(&dump_of("calculator-initial.bin"), BuildOptions::default());
-    assert!(plain.elements[1].raw.is_none());
+    let dump = merged();
+    let plain = build(&dump, BuildOptions { raw: false, ..BuildOptions::default() });
+    assert!(plain.elements.iter().all(|e| e.raw.is_none()));
+
+    let detailed = build(&dump, BuildOptions { raw: true, ..BuildOptions::default() });
+    assert_eq!(detailed.elements.len(), 25);
+    for e in &detailed.elements {
+        let raw = e.raw.as_ref().expect("raw attributes requested");
+        assert!(raw.get("21").is_some());
+        assert!(raw.get("77").is_some());
+    }
+    let equals = by_label(&detailed, "=");
+    let raw = equals[0].raw.as_ref().expect("raw attributes requested");
+    assert_eq!(raw.get("77").and_then(serde_json::Value::as_i64), Some(32));
 }
 
 #[test]
 fn accessibility_t8_point_lookup() {
     let s = build(&merged(), BuildOptions::default());
-    assert_eq!(s.element_at((367.0, 825.0)).and_then(|e| e.label.as_deref()), Some("등호"));
-    assert!(s.element_at((215.0, 20.0)).is_none());
+    let key = s.element_at((327.0, 699.0)).expect("equals key");
+    assert_eq!(key.label.as_deref(), Some("="));
+    assert_eq!(key.id, SCENE_HANDLES[24]);
+    assert!(s.element_at((195.0, 20.0)).is_none());
+    assert!(s.element_at((-10.0, -10.0)).is_none());
+    assert!(s.element_at((500.0, 900.0)).is_none());
 }
 
 #[test]
@@ -249,16 +282,27 @@ fn accessibility_t12_rects_and_on_screen() {
 
 #[test]
 fn traits_and_roles_from_the_spec() {
-    assert_eq!(trait_names(8724152321), vec!["button", "back_button"]);
-    assert_eq!(trait_names(9007207844675649), vec!["button", "static_text", "toggle"]);
-    let r = |app: bool, n: Option<i64>, bits: u64, text: bool| role(app, n, &trait_names(bits), text);
-    assert_eq!(r(true, Some(1), 0, false), "application");
-    assert_eq!(r(false, Some(3), 9007207844675649, false), "switch");
-    assert_eq!(r(false, Some(15), 146029151232, false), "search_field");
-    assert_eq!(r(false, Some(2), 8589934657, false), "button");
-    assert_eq!(r(false, Some(6), 8590000192, false), "header");
-    assert_eq!(r(false, Some(14), 146028888064, true), "text");
-    assert_eq!(r(false, None, 0, false), "other");
+    const BACK_BUTTON: u64 = 8_724_152_321;
+    const TOGGLE: u64 = 9_007_207_844_675_649;
+    for (bits, names) in
+        [(BACK_BUTTON, vec!["button", "back_button"]), (TOGGLE, vec!["button", "static_text", "toggle"])]
+    {
+        assert_eq!(trait_names(bits), names, "trait bits {bits}");
+    }
+
+    let elements: [(bool, Option<i64>, u64, bool, &str); 7] = [
+        (true, Some(1), 0, false, "application"),
+        (false, Some(3), TOGGLE, false, "switch"),
+        (false, Some(15), 146_029_151_232, false, "search_field"),
+        (false, Some(2), 8_589_934_657, false, "button"),
+        (false, Some(6), 8_590_000_192, false, "header"),
+        (false, Some(14), 146_028_888_064, true, "text"),
+        (false, None, 0, false, "other"),
+    ];
+    for (is_app, number, bits, has_text, expected) in elements {
+        let actual = role(is_app, number, &trait_names(bits), has_text);
+        assert_eq!(actual, expected, "app={is_app}, number={number:?}, bits={bits}, text={has_text}");
+    }
 }
 
 #[test]
