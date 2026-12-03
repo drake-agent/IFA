@@ -20,6 +20,8 @@ pub struct Ctx {
     pub session: Session,
     pub capture: crate::syslog::Capture,
     pub recorder: crate::record::Slot,
+    /// The script recording (`record_script`).
+    pub script_recorder: crate::record::script::Slot,
 }
 
 impl Ctx {
@@ -30,6 +32,7 @@ impl Ctx {
             session,
             capture: crate::syslog::Capture::default(),
             recorder: crate::record::Slot::default(),
+            script_recorder: crate::record::script::Slot::default(),
         }
     }
 
@@ -67,6 +70,19 @@ impl Ctx {
         crate::record::run(&mut self.recorder, &mut self.session, max, args).await
     }
 
+    /// One look at the phone for a running script recording.
+    pub async fn poll_script_recording(&mut self) {
+        let max = std::time::Duration::from_secs(self.config.daemon.record_max_secs);
+        self.script_recorder.poll(&mut self.session, max).await;
+        self.after_reset().await;
+    }
+
+    /// Whether a script recording wants the phone read.
+    pub fn script_recording(&self) -> bool {
+        let max = std::time::Duration::from_secs(self.config.daemon.record_max_secs);
+        self.script_recorder.holds_daemon(max)
+    }
+
     /// The `screenshot` command.
     pub async fn screenshot(&mut self, args: Value) -> Res<Fields> {
         crate::record::screenshot(&mut self.session, args).await
@@ -74,7 +90,7 @@ impl Ctx {
 
     /// Whether something keeps the daemon from exiting for idleness.
     pub fn holds_daemon(&self) -> bool {
-        self.recorder.holds_daemon()
+        self.recorder.holds_daemon() || self.script_recording()
     }
 
     /// End capture and recording before the daemon exits.

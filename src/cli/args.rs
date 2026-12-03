@@ -250,6 +250,14 @@ commands! {
             display: Option<i64> => (long),
         },
 
+        /// Watch a person use the phone and save it as a script
+        RecordScript => "record-script" {
+            /// start or stop
+            action: String,
+            /// The saved script's name (default: recorded-<time>)
+            name: Option<String> => (long),
+        },
+
         /// Run a JSON list of steps
         Batch => "batch" {
             /// A JSON file, or - for stdin

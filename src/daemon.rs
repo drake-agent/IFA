@@ -127,12 +127,14 @@ async fn run(udid: &str) -> Result<(), String> {
     });
 
     let housekeeping = tokio::spawn(housekeeping(daemon.clone()));
+    let watching = tokio::spawn(watch_script_recording(daemon.clone()));
     let accept = accept_loop(listener, daemon.clone());
     tokio::select! {
         _ = accept => {}
         _ = daemon.exit.notified() => {}
     }
     housekeeping.abort();
+    watching.abort();
     daemon.cleanup_files();
     Ok(())
 }
@@ -425,6 +427,26 @@ async fn housekeeping(daemon: Arc<Daemon>) {
             daemon.exit.notify_one();
             std::mem::forget(state);
             return;
+        }
+    }
+}
+
+/// While a script recording runs, read the phone every poll period between
+/// commands (a command in flight is never waited for).
+async fn watch_script_recording(daemon: Arc<Daemon>) {
+    let mut every = tokio::time::interval(crate::record::script::POLL);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        let Ok(mut state) = daemon.state.try_lock() else { continue };
+        if let Some(ctx) = state.ctx.as_mut()
+            && ctx.script_recording()
+        {
+            let budget = Duration::from_secs(crate::registry::DEFAULT_BUDGET_SECS);
+            if tokio::time::timeout(budget, ctx.poll_script_recording()).await.is_err() {
+                ctx.session.reset("a script recording read did not finish in time").await;
+                ctx.after_reset().await;
+            }
         }
     }
 }

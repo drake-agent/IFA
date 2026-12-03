@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
+use crate::ctx::Ctx;
+use crate::i18n::t;
 use crate::reply::{Fail, Fields, Res};
 
 pub struct Saved {
@@ -63,7 +65,7 @@ pub fn description(code: &str) -> String {
     }
 }
 
-fn file_like(name: &str) -> bool {
+pub(crate) fn file_like(name: &str) -> bool {
     name.is_empty() || name.ends_with(".js") || name.starts_with('.') || name.contains(['/', '\\', ':', '\0'])
 }
 
@@ -136,6 +138,148 @@ pub fn load_in(dir: &Path, name: &str) -> Res<Saved> {
         &format!("저장된 스크립트는 `ifa scripts` 로 볼 수 있습니다. 개인 스크립트는 {} 에 둡니다.", folder.display()),
         &format!("List saved scripts with `ifa scripts`. Personal scripts live in {}.", folder.display()),
     )))
+}
+
+// ---- `record_script`: a person's flow saved as a script (§1.7) ----
+
+/// The keys `record_script` takes.
+pub const RECORD_ARGS: &[&str] = &["action", "name"];
+
+enum RecordReq {
+    Start(Option<String>),
+    Stop(Option<String>),
+}
+
+fn record_parse(args: &Value) -> Res<RecordReq> {
+    let m = crate::actions::strict("record_script", args, RECORD_ARGS)?;
+    let action = match m.get("action").filter(|v| !v.is_null()) {
+        None => return Err(Fail::invalid("record_script needs an action: start or stop")),
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+    };
+    let name = match m.get("name").filter(|v| !v.is_null()) {
+        None => None,
+        Some(Value::String(s)) => Some(new_name(s)?),
+        Some(_) => return Err(Fail::invalid("`name` takes the name of a saved script")),
+    };
+    match action.as_str() {
+        "start" => Ok(RecordReq::Start(name)),
+        "stop" => Ok(RecordReq::Stop(name)),
+        _ => Err(Fail::invalid(format!("unknown record_script action `{action}` (start, stop)"))),
+    }
+}
+
+/// A name `ifa run` loads as a personal script, and not a built-in's.
+fn new_name(name: &str) -> Res<String> {
+    if file_like(name) || name.trim() != name || name.chars().any(char::is_control) {
+        return Err(Fail::invalid(format!("\"{name}\" cannot be the name of a saved script")).hint(t(
+            "슬래시, `.js`, 앞의 점, 앞뒤 공백 없이 이름만 주세요.",
+            "Give a plain name: no slashes, no `.js`, no leading dot, no surrounding spaces.",
+        )));
+    }
+    if BUILTINS.iter().any(|(n, _)| *n == name) {
+        return Err(Fail::invalid(format!("\"{name}\" is the name of a built-in script"))
+            .hint(t("다른 이름을 주세요.", "Give another name.")));
+    }
+    Ok(name.to_string())
+}
+
+fn script_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.js"))
+}
+
+fn taken(dir: &Path, name: &str) -> Fail {
+    let path = script_path(dir, name);
+    Fail::not_sent(
+        crate::codes::WRITE_FAILED,
+        format!("{}: a saved script of this name already exists", path.display()),
+    )
+    .hint(t(
+        "기존 파일은 그대로 둡니다. `--name`으로 다른 이름을 주세요.",
+        "The existing file is left as it is. Give another name with `--name`.",
+    ))
+    .with("path", path.to_string_lossy().to_string())
+}
+
+fn exists(dir: &Path, name: &str) -> bool {
+    std::fs::symlink_metadata(script_path(dir, name)).is_ok()
+}
+
+/// `recorded-<UTC stamp>`, with `-2`, `-3`… when that is taken.
+fn free_name(dir: &Path) -> String {
+    let base = format!("recorded-{}", crate::clock::stamp_utc_ms(crate::clock::unix_now()));
+    let mut name = base.clone();
+    let mut n = 1;
+    while exists(dir, &name) {
+        n += 1;
+        name = format!("{base}-{n}");
+    }
+    name
+}
+
+/// Write `<dir>/<name>.js` as a new private file; never over an existing one.
+fn save_new(dir: &Path, name: &str, text: &str) -> Res<PathBuf> {
+    use std::io::Write;
+    let path = script_path(dir, name);
+    let fail = |e: std::io::Error| Fail::not_sent(crate::codes::WRITE_FAILED, format!("{}: {e}", path.display()));
+    std::fs::create_dir_all(dir).map_err(fail)?;
+    let mut file = match crate::paths::create_private_new(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(taken(dir, name)),
+        Err(e) => return Err(fail(e)),
+    };
+    if let Err(e) = file.write_all(text.as_bytes()).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(fail(e));
+    }
+    Ok(path)
+}
+
+/// The `record_script` command: its script goes to the personal folder.
+pub async fn record(ctx: &mut Ctx, args: Value) -> Res<Fields> {
+    record_in(ctx, args, &personal_dir()).await
+}
+
+pub(crate) async fn record_in(ctx: &mut Ctx, args: Value, dir: &Path) -> Res<Fields> {
+    let rec = &mut ctx.script_recorder;
+    match record_parse(&args)? {
+        RecordReq::Start(name) => {
+            rec.check_free()?;
+            if let Some(n) = &name
+                && exists(dir, n)
+            {
+                return Err(taken(dir, n));
+            }
+            let shown = rec.start(&mut ctx.session, name.clone()).await?;
+            let mut f = Fields::new();
+            f.insert("state".into(), json!("recording"));
+            if let Some(n) = name {
+                f.insert("name".into(), json!(n));
+            }
+            f.insert("screen".into(), json!(shown));
+            Ok(f)
+        }
+        RecordReq::Stop(name) => {
+            // A taken name is refused before anything is written; the
+            // recording keeps running so `stop --name` can save it.
+            let name = match name.or(rec.asked_name()?) {
+                Some(n) if exists(dir, &n) => return Err(taken(dir, &n)),
+                Some(n) => n,
+                None => free_name(dir),
+            };
+            let done = rec.script(&mut ctx.session).await?;
+            let path = save_new(dir, &name, &done.text)?;
+            rec.clear();
+            let mut f = Fields::new();
+            f.insert("path".into(), json!(path.to_string_lossy()));
+            f.insert("name".into(), json!(name));
+            f.insert("known_steps".into(), json!(done.known));
+            f.insert("unknown_steps".into(), json!(done.unknown));
+            f.insert("skipped_steps".into(), json!(done.skipped));
+            Ok(f)
+        }
+    }
 }
 
 #[cfg(test)]

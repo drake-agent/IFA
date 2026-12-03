@@ -18,6 +18,7 @@ doctor 120s
 dnd 90s
 syslog 90s
 record 90s
+record_script 90s
 status 90s
 debug_drop_tunnel 90s
 debug_media_status 90s

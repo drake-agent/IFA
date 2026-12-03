@@ -268,6 +268,7 @@ pub const COMMANDS: &[Command] = &[
         .args(&["action", "path", "display"])
         .global("record", Shape::First("action"))
         .tool(),
+    cmd("record_script", Run::Phone(phone!(crate::scripts::record))).args(crate::scripts::RECORD_ARGS).tool(),
     cmd("status", Run::Status),
     cmd("debug_drop_tunnel", Run::DropTunnel).reach(Reach::Debug),
     cmd("debug_media_status", Run::MediaStatus).reach(Reach::Debug),
@@ -384,6 +385,7 @@ pub const TOOLS: &[&str] = &[
     "ifa_syslog",
     "ifa_screenshot",
     "ifa_record",
+    "ifa_record_script",
     "ifa_batch",
     "ifa_script",
     "ifa_run",
@@ -447,7 +449,7 @@ mod tests {
     fn budgets_match_the_acceptance_list() {
         let text = include_str!("../spec/acceptance-data/daemon_budget.txt");
         let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-        assert_eq!(lines.len(), 24);
+        assert_eq!(lines.len(), 25);
         for line in &lines {
             let (name, secs) = line.split_once(' ').unwrap();
             assert_eq!(format!("{}s", budget_secs(name)), secs, "{name}");
