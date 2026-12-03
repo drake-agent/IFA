@@ -161,20 +161,32 @@ mod tests {
 
     #[test]
     fn syslog_t9_entry_limit() {
-        let fresh = ring(3).report();
-        assert!(fresh.get("oldest_seq").is_none() && fresh.get("newest_seq").is_none());
-        assert_eq!(fresh["evicted"], 0);
-        let mut r = ring(3);
-        fill(&mut r, 5);
-        let b = r.report();
-        assert_eq!(
-            (b["entries"].clone(), b["oldest_seq"].clone(), b["newest_seq"].clone()),
-            (json!(3), json!(3), json!(5))
-        );
-        assert_eq!((b["evicted"].clone(), b["max_entries"].clone()), (json!(2), json!(3)));
-        assert_eq!(r.push(e("m6")), 6);
-        let msgs: Vec<String> = r.read(0, None, 50).entries.into_iter().map(|e| e.message).collect();
-        assert_eq!(msgs, ["m4", "m5", "m6"]);
+        let mut buffer = ring(3);
+        let empty = buffer.report();
+        assert!(empty.get("oldest_seq").is_none());
+        assert!(empty.get("newest_seq").is_none());
+        assert_eq!(empty["evicted"], 0);
+
+        // Message, assigned sequence, retained count, oldest sequence, evicted count.
+        for (message, sequence, retained, oldest, evicted) in [
+            ("m1", 1, 1, 1, 0),
+            ("m2", 2, 2, 1, 0),
+            ("m3", 3, 3, 1, 0),
+            ("m4", 4, 3, 2, 1),
+            ("m5", 5, 3, 3, 2),
+            ("m6", 6, 3, 4, 3),
+        ] {
+            assert_eq!(buffer.push(e(message)), sequence);
+            let report = buffer.report();
+            assert_eq!(report["entries"], json!(retained), "after {message}");
+            assert_eq!(report["oldest_seq"], json!(oldest), "after {message}");
+            assert_eq!(report["newest_seq"], json!(sequence), "after {message}");
+            assert_eq!(report["evicted"], json!(evicted), "after {message}");
+            assert_eq!(report["max_entries"], json!(3), "after {message}");
+        }
+
+        let retained: Vec<String> = buffer.read(0, None, 50).entries.into_iter().map(|entry| entry.message).collect();
+        assert_eq!(retained, ["m4", "m5", "m6"]);
     }
 
     #[test]

@@ -96,32 +96,35 @@ fn tools_list(sb: &Sandbox, extra: &[&str]) -> Vec<Value> {
 
 #[test]
 fn mcp6_16_19_tool_schemas() {
-    let sb = Sandbox::new();
-    let tools = tools_list(&sb, &[]);
-    let want: Value = serde_json::from_str(include_str!("../spec/acceptance-data/mcp_tools_schema.json")).unwrap();
-    assert_eq!(strip(&Value::Array(tools.clone())), strip(&want));
-    for t in &tools {
-        assert!(!t["description"].as_str().unwrap().is_empty());
-        assert_eq!(t["inputSchema"]["type"], "object");
+    let sandbox = Sandbox::new();
+    let advertised = tools_list(&sandbox, &[]);
+    let contract: Value = serde_json::from_str(include_str!("../spec/acceptance-data/mcp_tools_schema.json")).unwrap();
+    assert_eq!(strip(&Value::Array(advertised.clone())), strip(&contract));
+
+    for tool in &advertised {
+        let name = &tool["name"];
+        assert!(!tool["description"].as_str().unwrap().is_empty(), "{name}");
+        assert_eq!(tool["inputSchema"]["type"], "object", "{name}");
     }
-    let by = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap()["inputSchema"].clone();
-    let pinch = by("ifa_pinch");
-    let keys: Vec<&String> = pinch["properties"].as_object().unwrap().keys().collect();
-    let mut keys: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
-    keys.sort();
-    assert_eq!(keys, ["at", "direction", "duration_ms", "rotate", "scale"]);
-    assert_eq!(pinch["required"], json!([]));
-    assert_eq!(pinch["properties"]["direction"]["enum"], json!(["in", "out"]));
-    let sys = by("ifa_syslog");
-    assert_eq!(sys["required"], json!(["action"]));
-    assert_eq!(sys["properties"]["action"]["enum"], json!(["start", "read", "stop", "status"]));
-    assert_eq!(sys["properties"]["app"]["items"]["type"], "string");
-    let rec = by("ifa_record");
-    assert_eq!(rec["required"], json!(["action"]));
-    assert_eq!(rec["properties"]["display"]["type"], "integer");
-    let launch = by("ifa_launch");
-    assert_eq!(launch["properties"]["arguments"]["items"]["type"], "string");
-    assert_eq!(launch["properties"]["environment"]["additionalProperties"]["type"], "string");
+
+    let schema = |name: &str| &advertised.iter().find(|tool| tool["name"] == name).unwrap()["inputSchema"];
+    let pinch_fields: std::collections::BTreeSet<&str> =
+        schema("ifa_pinch")["properties"].as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(pinch_fields.into_iter().collect::<Vec<_>>(), ["at", "direction", "duration_ms", "rotate", "scale"]);
+
+    for (tool, pointer, expected) in [
+        ("ifa_pinch", "/required", json!([])),
+        ("ifa_pinch", "/properties/direction/enum", json!(["in", "out"])),
+        ("ifa_syslog", "/required", json!(["action"])),
+        ("ifa_syslog", "/properties/action/enum", json!(["start", "read", "stop", "status"])),
+        ("ifa_syslog", "/properties/app/items/type", json!("string")),
+        ("ifa_record", "/required", json!(["action"])),
+        ("ifa_record", "/properties/display/type", json!("integer")),
+        ("ifa_launch", "/properties/arguments/items/type", json!("string")),
+        ("ifa_launch", "/properties/environment/additionalProperties/type", json!("string")),
+    ] {
+        assert_eq!(schema(tool).pointer(pointer), Some(&expected), "{tool}{pointer}");
+    }
 }
 
 #[test]

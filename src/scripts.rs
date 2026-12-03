@@ -144,18 +144,35 @@ mod tests {
 
     #[test]
     fn scripting_t19_saved_script_names_and_descriptions() {
-        let dir = tempfile::tempdir().unwrap();
-        for bad in ["../x", "..\\x", "a\\b", "a/b", "C:x", "..", ".hidden", "", "x.js"] {
-            let e = load_in(dir.path(), bad).err().unwrap_or_else(|| panic!("{bad:?} accepted"));
-            assert_eq!(e.code, "invalid_argument", "{bad:?}");
-            assert_eq!(e.message, format!("\"{bad}\" is a file, not the name of a saved script"));
+        let library = tempfile::tempdir().unwrap();
+        let path_like_names: [&[&str]; 4] = [
+            // Separators and traversal.
+            &["../x", "..\\x", "a/b", "a\\b", ".."],
+            // Drive prefixes.
+            &["C:x"],
+            // Hidden or empty names.
+            &[".hidden", ""],
+            // Explicit file extensions.
+            &["x.js"],
+        ];
+        for name in path_like_names.into_iter().flatten().copied() {
+            let error = load_in(library.path(), name).err().unwrap_or_else(|| panic!("{name:?} accepted"));
+            assert_eq!(error.code, "invalid_argument", "{name:?}");
+            assert_eq!(error.message, format!("\"{name}\" is a file, not the name of a saved script"));
         }
-        std::fs::write(dir.path().join("토스-지출.js"), "// 지출 읽기\nreturn 1").unwrap();
-        let s = load_in(dir.path(), "토스-지출").ok().unwrap();
-        assert_eq!(s.description, "지출 읽기");
-        assert_eq!(description("// 설정에서 iOS 버전 읽기\nlaunch('x')"), "설정에서 iOS 버전 읽기");
-        assert_eq!(description("\n\n  // spaced  \ncode"), "spaced");
-        assert_eq!(description("launch('x')"), "");
+
+        let source = "// 배터리 잔량 확인\nreturn 100";
+        std::fs::write(library.path().join("배터리-확인.js"), source).unwrap();
+        let saved = load_in(library.path(), "배터리-확인").ok().unwrap();
+        assert_eq!(saved.description, "배터리 잔량 확인");
+
+        for (source, expected) in [
+            ("// Wi-Fi 설정에서 iOS 정보 보기\nlaunch('settings')", "Wi-Fi 설정에서 iOS 정보 보기"),
+            ("\n\n   // Open the inbox   \nreturn true", "Open the inbox"),
+            ("return 'no heading'", ""),
+        ] {
+            assert_eq!(description(source), expected, "{source:?}");
+        }
     }
 
     #[test]
