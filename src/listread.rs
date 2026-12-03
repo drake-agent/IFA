@@ -19,7 +19,7 @@ use crate::reply::{Fail, Outcome, Res};
 use crate::selector::{Selector, inside, take_regex, take_text};
 use lineup::{
     EndCheck, FIRST_LAG, LineUp, Row, Stride, end_check_with_readings, heading_above, heading_number, line_up,
-    line_up_pinned, next_lag, same_view, settle, stride, stride_drag,
+    line_up_pinned, next_lag, settle, stride, stride_drag,
 };
 
 /// The exact message when the end check cannot line up.
@@ -390,10 +390,9 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    /// Keep a reading as evidence. A reread replaces its earlier copy, so
-    /// rereading never pushes other evidence out.
+    /// Only identical measurements are interchangeable as evidence of a small movement.
     fn note(&mut self, rows: Vec<Row>) {
-        if let Some(k) = self.recent.iter().position(|r| same_view(r, &rows)) {
+        if let Some(k) = self.recent.iter().position(|r| *r == rows) {
             self.recent.remove(k);
         } else if self.recent.len() >= RECENT {
             self.recent.remove(0);
@@ -517,8 +516,7 @@ impl Walk<'_> {
                 return Ok(None);
             }
         }
-        // The reverse step moved the list a different way from the forward
-        // one: where it left each row tells fixed controls from moved rows.
+        // The reverse movement can distinguish fixed controls from scrolling rows.
         self.note(idents(&rows_on(self.a, &back.screen).0));
         // Witnesses: earlier readings and the reverse one, no forward one judged below.
         let witnesses = self.recent.clone();

@@ -207,7 +207,7 @@ fn pinned_by(before: &[Row], other: &[Row], i: usize) -> Option<bool> {
 }
 
 /// Whether two readings show the same geometry: every row, within 2 pt.
-pub(super) fn same_view(a: &[Row], b: &[Row]) -> bool {
+fn same_view(a: &[Row], b: &[Row]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.ident == b.ident && (a.y - b.y).abs() <= 2.0)
 }
 
