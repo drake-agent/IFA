@@ -336,7 +336,8 @@ money guard uses (the gate reads it itself when the guard is off). There is no s
 out. Text and Return are judged on the reading the command took for them.
 
 The app in front is the reading's bundle id; without one (the usual case) its shown name is looked up among the
-installed apps, as for finance apps (§1.2). Only a `*` rule needs no lookup.
+installed apps, as for finance apps (§1.2); when the kept list has no app of that name, the list is fetched anew (the
+app may have been installed since). Only a `*` rule needs no lookup.
 
 ### 4.3 What each input must pass
 
@@ -367,8 +368,8 @@ the keyboard.
              "hint": "<hint>" },
   "app": "<bundle id of the app in front, else its shown name; null when unknown>",
   "rule": { "index": <i, from 0>, "app": "<rule app>", "deny": "<entry that hit>" | "allow": [<entries>] | "mode": "read-only" },
-  "label": "<the element's first name>",          // when an element is to blame
-  "element": { "id", "role", "label"?, ... },     // when an element is to blame
+  "label": "<the element's label>",              // when an element with a label is to blame
+  "element": { "id", "role", "label"?, "identifier"?, "frame"? },  // when an element is to blame; never its value
   "elapsed_ms": <n> }
 ```
 

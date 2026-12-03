@@ -182,8 +182,10 @@ impl Session {
 
     /// The app in front for the rules: its bundle id when the reading has
     /// one, else the installed apps of the shown name, found as
-    /// `front_is_finance` finds them. Unknown when there is no name or the
-    /// app list cannot be had; no lookup when every rule is for `*`.
+    /// `front_is_finance` finds them, in a list fetched anew when the kept one
+    /// has no app of that name (it may be from before the app was installed).
+    /// Unknown when there is no name or the app list cannot be had; no lookup
+    /// when every rule is for `*`.
     async fn front_for_rules(&mut self, screen: &Screen) -> crate::rules::Front {
         let (bundle, name) = crate::guard::front_app(screen);
         let shown = bundle.or(name).map(str::to_string);
@@ -192,9 +194,14 @@ impl Session {
             _ if !crate::rules::names_an_app(&self.config.rules) => Some(Vec::new()),
             (None, Some(name)) => {
                 let name = name.to_string();
-                self.list_apps(false).await.ok().map(|installed| {
+                let named = |installed: Vec<crate::model::link::AppEntry>| -> Vec<String> {
                     installed.into_iter().filter(|a| a.name == name).map(|a| a.bundle_identifier).collect()
-                })
+                };
+                match self.list_apps(false).await {
+                    Ok(kept) if !named(kept.clone()).is_empty() => Some(named(kept)),
+                    Ok(_) => self.list_apps(true).await.ok().map(named),
+                    Err(_) => None,
+                }
             }
             (None, None) => None,
         };

@@ -224,3 +224,29 @@ async fn rules_t10_drag_from_a_denied_control_and_an_unreadable_screen() {
     assert!(e.message.contains("the screen cannot be read"), "{}", e.message);
     assert_eq!(fake.gestures().len(), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn rules_t11_app_installed_after_the_list_was_kept() {
+    let fake = phone(notes("Jotter"));
+    fake.with(|s| s.apps.retain(|a| a.name != "Jotter"));
+    let mut c = ctx_with(&fake, ruled(DENY_DELETE));
+    c.session.list_apps(false).await.unwrap();
+    fake.with(|s| s.apps = installed());
+    let e = refused(actions::tap(&mut c, json!({"target": "Delete"})).await);
+    assert_eq!(e.extra["app"], "org.example.jotter");
+    assert!(fake.gestures().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn rules_t12_a_refusal_never_repeats_a_field_value() {
+    let mut field = el("f", "text_field", None, (0.0, 100.0, 400.0, 40.0));
+    field.focused = true;
+    field.value = Some("tok-not-for-replies".into());
+    let fake = phone(screen("Jotter", 400.0, 800.0, vec![field]));
+    let mut c = ctx_with(&fake, ruled("[[rules]]\napp = \"*\"\ndeny = [\"role=text_field\"]\n"));
+    let e = refused(actions::key(&mut c, json!({"key": "a"})).await);
+    let text = e.to_json(0).to_string();
+    assert!(!text.contains("tok-not-for-replies"), "{text}");
+    assert_eq!(e.extra["element"]["id"], "f");
+    assert!(e.extra.get("label").is_none());
+}

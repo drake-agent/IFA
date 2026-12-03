@@ -147,8 +147,8 @@ fn guard_t36_app_rule_denies_delete_in_notes() {
         }
         assert_eq!(r["error"]["code"], "app_rule_refused", "tapping {target} under the rule: {r}");
         assert_eq!(r["outcome"], "not_sent", "{r}");
-        assert_eq!(r["error"]["app"], NOTES, "{r}");
-        assert_eq!(r["error"]["rule"]["index"], 0, "{r}");
+        assert_eq!(r["app"], NOTES, "{r}");
+        assert_eq!(r["rule"]["index"], 0, "{r}");
         refused = Some(target);
         break;
     }

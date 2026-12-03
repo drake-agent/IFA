@@ -131,10 +131,15 @@ impl<'a> Judge<'a> {
     ) -> Fail {
         let mut fail = refusal(i, rule, hit, why).with("app", self.app.clone());
         if let Some(el) = el {
-            if let Some(label) = names(el).next() {
-                fail = fail.with("label", label.as_str());
+            if let Some(label) = label_of(el) {
+                fail = fail.with("label", label);
             }
-            fail = fail.with("element", brief(el));
+            // Never the value: a field may hold a secret the refusal must not repeat.
+            let mut shown = brief(el);
+            if let Value::Object(m) = &mut shown {
+                m.remove("value");
+            }
+            fail = fail.with("element", shown);
         }
         fail
     }
@@ -183,7 +188,7 @@ impl<'a> Judge<'a> {
             let fits = target.is_some_and(|el| rule.allow.iter().any(|e| matches(e, screen, el).unwrap_or(false)));
             if !fits {
                 let list: Vec<&str> = rule.allow.iter().map(|e| e.text.as_str()).collect();
-                let why = match target.and_then(|el| names(el).next()) {
+                let why = match target.and_then(label_of) {
                     Some(name) => format!("`{name}` is not on this app's allow list"),
                     None => "a control that is not on this app's allow list".into(),
                 };
@@ -257,6 +262,11 @@ impl<'a> Judge<'a> {
         }
         Ok(())
     }
+}
+
+/// The element's accessibility label, never its value.
+fn label_of(el: &Element) -> Option<&str> {
+    el.label.as_deref().filter(|l| !l.trim().is_empty())
 }
 
 /// Whether an entry names `el`: a selector that finds it, or a word inside
