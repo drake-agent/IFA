@@ -451,7 +451,7 @@ impl Walk<'_> {
     }
 
     /// The end check. `None` = the end of the list; else the reading to go on from.
-    async fn end_check(&mut self, ctx: &mut Ctx, last: &[Seen], screen: &Screen) -> Res<Option<(Vec<Seen>, Screen)>> {
+    async fn end_check(&mut self, ctx: &mut Ctx, last: &[Row], screen: &Screen) -> Res<Option<(Vec<Seen>, Screen)>> {
         let down = self.a.down;
         self.step(ctx, screen, !down).await?;
         let mut back = self.read(ctx, false).await?;
@@ -467,7 +467,7 @@ impl Walk<'_> {
         let mut r = self.read(ctx, false).await?;
         for attempt in 0..3 {
             let seen = self.see(&r.screen);
-            match end_check(&idents(last), &idents(&seen), down) {
+            match end_check(last, &idents(&seen), down) {
                 EndCheck::New(idx) if idx.is_empty() => return Ok(None),
                 EndCheck::New(idx) => {
                     self.got.add(&seen, &idx);
@@ -509,7 +509,8 @@ impl Walk<'_> {
                     // Back, retry and forward take up to three drags; with
                     // fewer left, keep the last ones for forward probes.
                     if a.max_scrolls - self.scrolls >= 3 {
-                        if let Some((seen, s)) = self.end_check(ctx, &prev, &screen).await? {
+                        let base = self.held.clone().unwrap_or_else(|| idents(&prev));
+                        if let Some((seen, s)) = self.end_check(ctx, &base, &screen).await? {
                             self.held = None;
                             prev = seen;
                             screen = s;
@@ -524,7 +525,12 @@ impl Walk<'_> {
                 let (rest, here) = self.settled(ctx).await?;
                 let which = self.got.never_collected(&rest, a.down);
                 self.got.add(&rest, &which);
-                self.held = None;
+                // A viewport still behind the last reading collected from
+                // keeps that reading as the baseline.
+                let base = self.held.take().unwrap_or_else(|| idents(&prev));
+                if line_up(&base, &idents(&rest)).moved.is_some_and(|d| self.behind(d)) {
+                    self.held = Some(base);
+                }
                 prev = rest;
                 screen = here;
                 if self.got.stop(a, &screen).is_some() || self.scrolls >= a.max_scrolls {
@@ -537,16 +543,14 @@ impl Walk<'_> {
                 let (seen, s) = self.settled(ctx).await?;
                 let lu = line_up(&idents(&prev), &idents(&seen));
                 // Progress is a never-collected identity on a forward or still
-                // reading, or in-direction block movement that added rows (so
-                // repeated labels in real scrolling content can advance).
+                // reading, or any row added past the baseline (so repeated
+                // labels in real scrolling content can advance).
                 // A backwards reading proves nothing: `take` keeps the held
                 // baseline and the loop carries on within max_scrolls.
                 let back = lu.moved.is_some_and(|d| self.behind(d));
-                let fwd = lu.moved.is_some_and(|d| d != 0.0 && !self.behind(d));
                 let fresh = !back && !self.got.never_collected(&seen, a.down).is_empty();
-                let added = self.take(&prev, &seen, lu);
-                let moved = fwd && added.is_some_and(|n| n > 0);
-                ended = !back && !fresh && !moved && !short;
+                let added = self.take(&prev, &seen, lu).is_some_and(|n| n > 0);
+                ended = !back && !fresh && !added && !short;
                 prev = seen;
                 screen = s;
                 continue;

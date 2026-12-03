@@ -277,3 +277,39 @@ async fn end_step_forward_stays_within_max_scrolls() {
     assert_eq!(ended, "max_scrolls");
     assert_eq!(scrolls, 6);
 }
+
+// Real case: a list that rebounds after a stride. The rebound shows the rows
+// before the last reading collected from, and the forward probe after the end
+// check returns to that reading: its rows were already collected.
+#[tokio::test(start_paused = true)]
+async fn rebound_then_forward_probe_does_not_collect_rows_twice() {
+    let ab = fake_page(&[("A", 100.0), ("B", 200.0)]);
+    let bc = fake_page(&[("B", 100.0), ("C", 200.0)]);
+    // One step on, the rebound and a barren step, the end check's two steps
+    // back, then the forward probe.
+    let next = vec![bc.clone(), ab.clone(), ab.clone(), ab.clone(), ab.clone(), bc];
+    let (labels, ended, _) = read_fake(ab, next, 40).await;
+    assert_eq!(labels, ["A", "B", "C"]);
+    assert_eq!(ended, "end_of_list");
+}
+
+// Real case: a list whose rows repeat a label. The forward probe adds the
+// second row with that label, the movement cannot be worked out and no label
+// is new, yet the next screen still holds rows.
+#[tokio::test(start_paused = true)]
+async fn forward_probe_that_adds_a_row_keeps_reading() {
+    let ar = fake_page(&[("A", 100.0), ("R", 200.0)]);
+    // Two barren steps, the end check's two steps back, the forward probe,
+    // then one more step.
+    let next = vec![
+        ar.clone(),
+        ar.clone(),
+        ar.clone(),
+        ar.clone(),
+        fake_page(&[("R", 100.0), ("R", 200.0)]),
+        fake_page(&[("R", 100.0), ("Tail", 200.0)]),
+    ];
+    let (labels, ended, _) = read_fake(ar, next, 40).await;
+    assert_eq!(labels, ["A", "R", "R", "Tail"]);
+    assert_eq!(ended, "end_of_list");
+}

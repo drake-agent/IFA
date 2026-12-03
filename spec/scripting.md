@@ -633,7 +633,8 @@ Behavior (each reading uses a reading ≤ 1.5 s old unless said otherwise):
   screen did not change, close the input session and try once more. If it still did not change, proceed to the
   forward confirmation above. Otherwise take one fixed step forward, then read. Only rows
   beyond the far edge of the last reading before the check (+3 pt) count as new. When the rows move as a block,
-  leave stationary controls out of the moving edge and the newly exposed rows. If that reading cannot be lined up
+  first pair the rows the move explains, one to one; a leftover row at the same place (2 pt) as a leftover row with
+  its identity is a stationary control, left out of the moving edge and the newly exposed rows. If that reading cannot be lined up
   and has unknown rows, take up to 2 more fresh readings; still not → `unknown` `list_uncertain`
   `at the end of the list, the screen could not be lined up with what was read; rows may be missing or repeated`
   (exact), hint to run it again, `rows_so_far`, `scrolls`. New rows resume the walk. Without new rows, proceed to
