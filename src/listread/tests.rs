@@ -223,12 +223,6 @@ async fn rebound_then_disjoint_step_still_collects_x() {
     assert_eq!(ended, "end_of_list");
 }
 
-fn fake_page(rows: &[(&str, f64)]) -> Screen {
-    use crate::device::fake;
-    let elements = rows.iter().map(|&(name, y)| fake::el(name, "button", Some(name), (10.0, y, 40.0, 30.0))).collect();
-    fake::screen("Fixture", 400.0, 800.0, elements)
-}
-
 /// read_list with `args` over `first` and then, one per input, `next`.
 async fn run_fake(first: Screen, next: Vec<Screen>, args: Value) -> Res<Fields> {
     use crate::device::fake::Fake;
@@ -253,8 +247,9 @@ async fn read_fake(first: Screen, next: Vec<Screen>, max_scrolls: u64) -> (Vec<S
     (labels_of(&out), out["ended"].clone(), out["scrolls"].clone())
 }
 
-/// `fake_page`, a row repeating a label getting its own element id.
-fn page(rows: &[(&str, f64)]) -> Screen {
+/// A screen of buttons. An element's id is its label; a row repeating a
+/// label gets its own id.
+fn fake_page(rows: &[(&str, f64)]) -> Screen {
     use crate::device::fake;
     let elements = rows
         .iter()
@@ -272,8 +267,8 @@ fn page(rows: &[(&str, f64)]) -> Screen {
 /// keep it; the reverse step shows `reverse`; the forward step shows P both
 /// where it was and one block move (80 pt) up, with Q between.
 fn clash_at_end(reverse: Screen) -> (Screen, Vec<Screen>) {
-    let last = page(&[("B", 570.0), ("C", 650.0), ("P", 730.0)]);
-    let after = page(&[("B", 490.0), ("C", 570.0), ("P", 650.0), ("Q", 690.0), ("P", 730.0)]);
+    let last = fake_page(&[("B", 570.0), ("C", 650.0), ("P", 730.0)]);
+    let after = fake_page(&[("B", 490.0), ("C", 570.0), ("P", 650.0), ("Q", 690.0), ("P", 730.0)]);
     (last.clone(), vec![last.clone(), last, reverse, after])
 }
 
@@ -283,13 +278,12 @@ fn clash_at_end(reverse: Screen) -> (Screen, Vec<Screen>) {
 // the P now at 650 is fresh content and the one at 730 is the toolbar.
 #[tokio::test(start_paused = true)]
 async fn end_check_reverse_reading_shows_pinned_toolbar() {
-    let reverse = page(&[("B", 595.0), ("C", 675.0), ("P", 730.0)]);
+    let reverse = fake_page(&[("B", 595.0), ("C", 675.0), ("P", 730.0)]);
     // 5: just enough for the end check after two barren steps; it adds no drag.
     for max_scrolls in [40, 5] {
         let (first, next) = clash_at_end(reverse.clone());
-        let out = run_fake(first, next, json!({"row": "role=button", "limit": 4, "max_scrolls": max_scrolls}))
-            .await
-            .unwrap();
+        let out =
+            run_fake(first, next, json!({"row": "role=button", "limit": 4, "max_scrolls": max_scrolls})).await.unwrap();
         assert_eq!(labels_of(&out), ["B", "C", "P", "P"]);
         assert_eq!((out["ended"].clone(), out["scrolls"].clone()), (json!("limit"), json!(4)));
     }
@@ -304,7 +298,7 @@ async fn end_check_reverse_reading_shows_pinned_toolbar() {
 // rows: the old P scrolled to 650 and the P at 730 is a new row.
 #[tokio::test(start_paused = true)]
 async fn end_check_reverse_reading_shows_p_scrolling() {
-    let (first, next) = clash_at_end(page(&[("B", 595.0), ("C", 675.0), ("P", 755.0)]));
+    let (first, next) = clash_at_end(fake_page(&[("B", 595.0), ("C", 675.0), ("P", 755.0)]));
     let out = run_fake(first, next, json!({"row": "role=button", "limit": 4})).await.unwrap();
     assert_eq!(labels_of(&out), ["B", "C", "P", "Q"]);
     assert_eq!((out["ended"].clone(), out["scrolls"].clone()), (json!("limit"), json!(4)));
@@ -315,7 +309,7 @@ async fn end_check_reverse_reading_shows_p_scrolling() {
 // the budget, keeping the rows read so far.
 #[tokio::test(start_paused = true)]
 async fn end_check_undecided_clash_is_uncertain() {
-    let (first, next) = clash_at_end(page(&[("B", 595.0), ("C", 675.0), ("P", 730.0), ("P", 755.0)]));
+    let (first, next) = clash_at_end(fake_page(&[("B", 595.0), ("C", 675.0), ("P", 730.0), ("P", 755.0)]));
     let Err(f) = run_fake(first, next, json!({"row": "role=button", "limit": 4})).await else {
         panic!("an undecided clash must not pass");
     };
@@ -325,8 +319,8 @@ async fn end_check_undecided_clash_is_uncertain() {
 /// The mirror going up: P pinned at the top or scrolling, the list moving
 /// down 80 pt on the forward (upward) step and up 25 pt on the reverse one.
 fn clash_at_top(reverse: Screen) -> (Screen, Vec<Screen>) {
-    let last = page(&[("P", 100.0), ("C", 180.0), ("B", 260.0)]);
-    let after = page(&[("P", 100.0), ("Q", 140.0), ("P", 180.0), ("C", 260.0), ("B", 340.0)]);
+    let last = fake_page(&[("P", 100.0), ("C", 180.0), ("B", 260.0)]);
+    let after = fake_page(&[("P", 100.0), ("Q", 140.0), ("P", 180.0), ("C", 260.0), ("B", 340.0)]);
     (last.clone(), vec![last.clone(), last, reverse, after])
 }
 
@@ -335,11 +329,11 @@ fn clash_at_top(reverse: Screen) -> (Screen, Vec<Screen>) {
 #[tokio::test(start_paused = true)]
 async fn end_check_up_reverse_reading_decides() {
     let args = json!({"row": "role=button", "limit": 4, "direction": "up"});
-    let (first, next) = clash_at_top(page(&[("P", 100.0), ("C", 155.0), ("B", 235.0)]));
+    let (first, next) = clash_at_top(fake_page(&[("P", 100.0), ("C", 155.0), ("B", 235.0)]));
     let out = run_fake(first, next, args.clone()).await.unwrap();
     assert_eq!(labels_of(&out), ["P", "C", "B", "Q"]);
     assert_eq!(out["scrolls"], 4);
-    let (first, next) = clash_at_top(page(&[("P", 75.0), ("C", 155.0), ("B", 235.0)]));
+    let (first, next) = clash_at_top(fake_page(&[("P", 75.0), ("C", 155.0), ("B", 235.0)]));
     let out = run_fake(first, next, args).await.unwrap();
     assert_eq!(labels_of(&out), ["P", "C", "B", "P"]);
     assert_eq!(out["scrolls"], 4);
@@ -348,8 +342,8 @@ async fn end_check_up_reverse_reading_decides() {
 /// The same clash on an ordinary stride: `earlier` is the reading before the
 /// last one, the list having moved 40 pt from it.
 fn clash_on_stride(earlier: Screen) -> (Screen, Vec<Screen>) {
-    let last = page(&[("B", 570.0), ("C", 650.0), ("P", 730.0)]);
-    let after = page(&[("B", 490.0), ("C", 570.0), ("P", 650.0), ("Q", 690.0), ("P", 730.0)]);
+    let last = fake_page(&[("B", 570.0), ("C", 650.0), ("P", 730.0)]);
+    let after = fake_page(&[("B", 490.0), ("C", 570.0), ("P", 650.0), ("Q", 690.0), ("P", 730.0)]);
     (earlier, vec![last, after])
 }
 
@@ -358,17 +352,17 @@ fn clash_on_stride(earlier: Screen) -> (Screen, Vec<Screen>) {
 #[tokio::test(start_paused = true)]
 async fn stride_clash_settled_by_an_earlier_reading() {
     let args = json!({"row": "role=button", "limit": 5});
-    let (first, next) = clash_on_stride(page(&[("A", 530.0), ("B", 610.0), ("C", 690.0), ("P", 730.0)]));
+    let (first, next) = clash_on_stride(fake_page(&[("A", 530.0), ("B", 610.0), ("C", 690.0), ("P", 730.0)]));
     let out = run_fake(first, next, args.clone()).await.unwrap();
     assert_eq!(labels_of(&out), ["A", "B", "C", "P", "P"]);
     assert_eq!(out["scrolls"], 2);
     // P moved with them (770 → 730): the P at 730 now is the new row.
-    let (first, next) = clash_on_stride(page(&[("A", 530.0), ("B", 610.0), ("C", 690.0), ("P", 770.0)]));
+    let (first, next) = clash_on_stride(fake_page(&[("A", 530.0), ("B", 610.0), ("C", 690.0), ("P", 770.0)]));
     let out = run_fake(first, next, args.clone()).await.unwrap();
     assert_eq!(labels_of(&out), ["A", "B", "C", "P", "Q"]);
     assert_eq!(out["scrolls"], 2);
     // P was never seen before the clash: nothing tells, the read is uncertain.
-    let (first, next) = clash_on_stride(page(&[("A", 530.0), ("B", 610.0), ("C", 690.0)]));
+    let (first, next) = clash_on_stride(fake_page(&[("A", 530.0), ("B", 610.0), ("C", 690.0)]));
     let Err(f) = run_fake(first, next, args).await else {
         panic!("an undecided clash must not pass");
     };
