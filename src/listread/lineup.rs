@@ -176,19 +176,43 @@ pub enum EndCheck {
     Uncertain,
 }
 
-/// Only rows beyond the far edge of `before` (+3 pt) count as new.
+/// Only rows beyond the far edge of `before` (+3 pt) count as new. Pinned rows
+/// (same identity within 2 pt in both readings, not explained by the block
+/// move) are neither part of the far edge nor displaced by the move.
 pub fn end_check(before: &[Row], after: &[Row], down: bool) -> EndCheck {
     let lu = line_up(before, after);
     let d = lu.moved.or(lu.still.then_some(0.0));
     match d {
         Some(d) => {
-            let ys = before.iter().map(|r| r.y);
+            // With no block move (still) there is nothing to tell pinned from moving.
+            let pinning = lu.moved.is_some();
+            let pinned_before = |p: &Row| {
+                pinning
+                    && after.iter().any(|r| r.ident == p.ident && (p.y - r.y).abs() <= 2.0)
+                    && !after.iter().any(|r| r.ident == p.ident && (p.y - (r.y + d)).abs() <= 3.0)
+            };
+            let pinned_after = |r: &Row| {
+                pinning
+                    && before.iter().any(|p| p.ident == r.ident && (p.y - r.y).abs() <= 2.0)
+                    && !before.iter().any(|p| p.ident == r.ident && (p.y - (r.y + d)).abs() <= 3.0)
+            };
+            let ys = before.iter().filter(|p| !pinned_before(p)).map(|p| p.y);
             let new = if down {
                 let far = ys.fold(f64::NEG_INFINITY, f64::max);
-                after.iter().enumerate().filter(|(_, r)| r.y + d > far + 3.0).map(|(j, _)| j).collect()
+                after
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| !pinned_after(r) && r.y + d > far + 3.0)
+                    .map(|(j, _)| j)
+                    .collect()
             } else {
                 let far = ys.fold(f64::INFINITY, f64::min);
-                after.iter().enumerate().filter(|(_, r)| r.y + d < far - 3.0).map(|(j, _)| j).collect()
+                after
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| !pinned_after(r) && r.y + d < far - 3.0)
+                    .map(|(j, _)| j)
+                    .collect()
             };
             EndCheck::New(new)
         }
@@ -321,6 +345,48 @@ mod tests {
         assert_eq!(end_check(&before, &smeared, true), EndCheck::Uncertain);
         // Back where it was, nothing new.
         assert_eq!(end_check(&before, &before, true), EndCheck::New(vec![]));
+    }
+
+    #[test]
+    fn end_check_ignores_pinned_bottom_row_down() {
+        // P is a toolbar button pinned at 730; B, C and X are scrolling rows.
+        let before = rows(&[("B", 160.0), ("C", 240.0), ("P", 730.0)]);
+        let after = rows(&[("C", 160.0), ("X", 240.0), ("P", 730.0)]);
+        assert_eq!(end_check(&before, &after, true), EndCheck::New(vec![1]));
+    }
+
+    #[test]
+    fn end_check_ignores_pinned_top_row_up() {
+        let before = rows(&[("H", 60.0), ("B", 160.0), ("C", 240.0)]);
+        let after = rows(&[("H", 60.0), ("Z", 160.0), ("B", 240.0)]);
+        assert_eq!(end_check(&before, &after, false), EndCheck::New(vec![1]));
+        // A pinned bottom row does not disturb the upward check either.
+        let before = rows(&[("B", 400.0), ("C", 480.0), ("P", 730.0)]);
+        let after = rows(&[("Z", 400.0), ("B", 480.0), ("P", 730.0)]);
+        assert_eq!(end_check(&before, &after, false), EndCheck::New(vec![0]));
+    }
+
+    #[test]
+    fn end_check_keeps_repeated_label_of_a_scrolling_row() {
+        // A scrolling row labelled like the pinned button is still new.
+        let before = rows(&[("B", 160.0), ("C", 240.0), ("P", 730.0)]);
+        let after = rows(&[("C", 160.0), ("P", 240.0), ("P", 730.0)]);
+        assert_eq!(end_check(&before, &after, true), EndCheck::New(vec![1]));
+    }
+
+    #[test]
+    fn end_check_pinned_tolerance_and_degenerate_frames() {
+        // Pinned row drifting 2 pt is still pinned.
+        let before = rows(&[("B", 160.0), ("C", 240.0), ("P", 730.0)]);
+        let after = rows(&[("C", 160.0), ("X", 240.0), ("P", 732.0)]);
+        assert_eq!(end_check(&before, &after, true), EndCheck::New(vec![1]));
+        // Still: nothing new.
+        assert_eq!(end_check(&before, &before, true), EndCheck::New(vec![]));
+        assert_eq!(end_check(&before, &before, false), EndCheck::New(vec![]));
+        // Empty frames.
+        assert_eq!(end_check(&[], &[], true), EndCheck::New(vec![]));
+        assert_eq!(end_check(&before, &[], false), EndCheck::New(vec![]));
+        assert_eq!(end_check(&[], &before, true), EndCheck::Uncertain);
     }
 
     #[test]

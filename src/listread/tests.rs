@@ -193,3 +193,87 @@ fn scripting_s6_3_end_adds_rows_never_collected() {
     assert_eq!(labels, ["a", "b", "c", "d"]);
     assert!(got.never_collected(&seen, true).is_empty());
 }
+
+#[tokio::test(start_paused = true)]
+async fn rebounding_list_still_collects_x_and_reports_end_of_list() {
+    // The list scrolls, then rebounds (A/B/C shift back down) before moving on.
+    let next = vec![
+        fake_page(&[("A", 130.0), ("B", 230.0), ("C", 330.0), ("X", 400.0)]),
+        fake_page(&[("B", 80.0), ("C", 180.0), ("X", 250.0), ("Y", 350.0)]),
+        fake_page(&[("Y", 80.0), ("Z", 180.0)]),
+    ];
+    let first = fake_page(&[("A", 100.0), ("B", 200.0), ("C", 300.0)]);
+    let (labels, ended, _) = read_fake(first, next, 40).await;
+    assert_eq!(labels, ["A", "B", "C", "X", "Y", "Z"]);
+    assert_eq!(ended, "end_of_list");
+}
+
+fn fake_page(rows: &[(&str, f64)]) -> Screen {
+    use crate::device::fake;
+    let elements = rows.iter().map(|&(name, y)| fake::el(name, "button", Some(name), (10.0, y, 40.0, 30.0))).collect();
+    fake::screen("Fixture", 400.0, 800.0, elements)
+}
+
+/// `(labels, ended, scrolls)` of read_list over `first` and then, one per
+/// input, `next`.
+async fn read_fake(first: Screen, next: Vec<Screen>, max_scrolls: u64) -> (Vec<String>, Value, Value) {
+    use crate::device::fake::Fake;
+    use std::sync::Arc;
+
+    let fake = Fake::showing(first);
+    fake.with(|s| s.on_input.extend(next.into_iter().map(Some)));
+    let config = Arc::new(crate::config::Config::default());
+    let mut ctx =
+        crate::ctx::Ctx::new("FAKE".into(), config.clone(), crate::device::session::Session::new(fake.link(), config));
+    let out =
+        crate::listread::run(&mut ctx, json!({ "row": "role=button", "max_scrolls": max_scrolls })).await.unwrap();
+    let labels: Vec<String> =
+        out["rows"].as_array().unwrap().iter().map(|r| r["label"].as_str().unwrap().to_string()).collect();
+    (labels, out["ended"].clone(), out["scrolls"].clone())
+}
+
+// Real case: Settings on an iPhone with iOS 27. Two barren readings, the end check's
+// back and forth, and a settled reread all showed the same rows; one ordinary
+// step forward then showed the last rows, never seen before.
+fn stuck_short_of_tail() -> (Screen, Vec<Screen>) {
+    let stuck = fake_page(&[("C", 100.0), ("D", 200.0)]);
+    let next = vec![
+        fake_page(&[("B", 100.0), ("C", 200.0)]),
+        stuck.clone(),
+        // Two barren readings, then the end check's two steps back.
+        stuck.clone(),
+        stuck.clone(),
+        stuck.clone(),
+        stuck.clone(),
+        // One step forward.
+        fake_page(&[("D", 100.0), ("E", 200.0)]),
+        fake_page(&[("E", 100.0), ("F", 200.0)]),
+    ];
+    (fake_page(&[("A", 100.0), ("B", 200.0)]), next)
+}
+
+#[tokio::test(start_paused = true)]
+async fn end_steps_forward_and_walks_on_while_rows_appear() {
+    let (first, next) = stuck_short_of_tail();
+    let (labels, ended, scrolls) = read_fake(first, next, 40).await;
+    assert_eq!(labels, ["A", "B", "C", "D", "E", "F"]);
+    assert_eq!(ended, "end_of_list");
+    // 8 inputs, two barren steps, and one step forward showing nothing new.
+    assert_eq!(scrolls, 11);
+}
+
+#[tokio::test(start_paused = true)]
+async fn end_step_forward_stays_within_max_scrolls() {
+    let (first, next) = stuck_short_of_tail();
+    let (labels, ended, scrolls) = read_fake(first.clone(), next.clone(), 7).await;
+    assert_eq!(labels, ["A", "B", "C", "D", "E"]);
+    assert_eq!(ended, "max_scrolls");
+    assert_eq!(scrolls, 7);
+    // Too little budget for the reverse check: it is skipped, the settled
+    // viewport is reread, and the forward probe and step that follow show
+    // nothing new, which is not proof of the end.
+    let (labels, ended, scrolls) = read_fake(first, next, 6).await;
+    assert_eq!(labels, ["A", "B", "C", "D"]);
+    assert_eq!(ended, "max_scrolls");
+    assert_eq!(scrolls, 6);
+}
