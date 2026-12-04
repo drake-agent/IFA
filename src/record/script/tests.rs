@@ -914,3 +914,54 @@ async fn a_short_value_hides_every_step_it_is_in() {
     counts_match(&r, &text);
     assert_eq!((&r["known_steps"], &r["unknown_steps"], &r["skipped_steps"]), (&json!(1), &json!(0), &json!(2)));
 }
+
+/// A recovery cut short after its publish finds the name it chose in the
+/// claim and the same text there: it never publishes a second copy.
+#[test]
+fn a_recovery_cut_short_never_publishes_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let claim = state.path().join(format!("FAKE-{}.claim", crate::paths::hex32()));
+    std::fs::write(&claim, "\n// q\n").unwrap();
+    let first = super::publish_claim(&claim, dir.path()).unwrap().unwrap();
+    // The daemon dies before the claim is removed; the next start retries.
+    let rec = super::recover("FAKE", state.path(), dir.path());
+    assert_eq!(rec, [super::Recovered { path: first.path.clone(), error: None }]);
+    assert_eq!(names(dir.path()).len(), 1);
+    assert!(names(state.path()).is_empty());
+}
+
+/// A publish whose folder sync fails is still the one published file: the
+/// recording ends, the draft stays until recovery sees the same text.
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn a_publish_that_cannot_sync_is_still_published_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let scripts = dir.path().join("scripts");
+    std::fs::create_dir(&scripts).unwrap();
+    let fake = phone(settings_home(), &[general()]);
+    let mut c = rec_ctx(&fake, state.path());
+    command(&mut c, &scripts, json!({"action": "start"})).await.unwrap();
+    while fake.with(|s| !s.reads.is_empty()) {
+        c.script_recorder.poll(&mut c.session, Duration::from_secs(60)).await;
+    }
+    // Files can be made in it, but it cannot be opened to sync.
+    std::fs::set_permissions(&scripts, std::fs::Permissions::from_mode(0o300)).unwrap();
+    if std::fs::File::open(&scripts).is_ok() {
+        std::fs::set_permissions(&scripts, std::fs::Permissions::from_mode(0o700)).unwrap();
+        eprintln!("skipped: this user opens unreadable folders");
+        return;
+    }
+    let r = command(&mut c, &scripts, json!({"action": "stop", "name": "first"})).await;
+    std::fs::set_permissions(&scripts, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let r = r.unwrap();
+    assert_eq!(r["name"], "first");
+    assert!(!c.script_recorder.live(), "a second stop cannot make a second file");
+    assert_eq!(names(state.path()), ["FAKE.draft"], "the draft waits for a durable publish");
+    let rec = super::recover("FAKE", state.path(), &scripts);
+    assert_eq!(rec, [super::Recovered { path: scripts.join("first.js"), error: None }]);
+    assert_eq!(names(&scripts), ["first.js"]);
+    assert!(names(state.path()).is_empty());
+}

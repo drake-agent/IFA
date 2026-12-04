@@ -108,6 +108,9 @@ async fn run(udid: &str) -> Result<(), String> {
         .try_init();
 
     let dir = crate::paths::ensure_state_dir().map_err(|e| format!("{}: {e}", crate::paths::state_dir().display()))?;
+    // Held for the daemon's life: one daemon per phone owns its socket and
+    // its script-recording draft.
+    let _lock = lock_phone(&dir, udid).await?;
     let ep = Endpoint::in_dir(&dir, udid);
     if crate::client::connect(&ep).await.is_ok() {
         return Err(format!("a daemon for {udid} is already running"));
@@ -143,6 +146,35 @@ async fn run(udid: &str) -> Result<(), String> {
     housekeeping.abort();
     watching.abort();
     daemon.cleanup_files();
+    Ok(())
+}
+
+/// Take `<state dir>/<udid>.lock` (an exclusive lock, released when the
+/// process ends), waiting up to 5 s for a daemon that is stopping.
+#[cfg(unix)]
+async fn lock_phone(dir: &std::path::Path, udid: &str) -> Result<std::fs::File, String> {
+    use std::os::fd::AsRawFd;
+    let path = dir.join(format!("{udid}.lock"));
+    let file = crate::paths::private_options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    for _ in 0..50 {
+        // SAFETY: the descriptor belongs to `file`, open for this call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(file);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(format!("a daemon for {udid} is already running"))
+}
+
+/// Windows: the first pipe instance (`bind`) is the phone's one daemon.
+#[cfg(windows)]
+async fn lock_phone(_dir: &std::path::Path, _udid: &str) -> Result<(), String> {
     Ok(())
 }
 
@@ -464,6 +496,18 @@ async fn watch_script_recording(daemon: Arc<Daemon>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn one_daemon_per_phone_holds_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = lock_phone(dir.path(), "PHONE").await.unwrap();
+        let e = lock_phone(dir.path(), "PHONE").await.unwrap_err();
+        assert!(e.contains("already running"), "{e}");
+        assert!(lock_phone(dir.path(), "OTHER").await.is_ok());
+        drop(held);
+        assert!(lock_phone(dir.path(), "PHONE").await.is_ok());
+    }
 
     #[test]
     fn idle_floor_and_hold() {

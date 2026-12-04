@@ -198,7 +198,8 @@ A person shows a flow once on the phone; ifa saves it as a saved script (§1.6) 
   launches by bundle id, the final draft written, then the script is published once as `<config dir>/scripts/<name>.js`
   (the daemon's config dir; the name `--name`, else `start`'s, else `recorded-<YYYYMMDDTHHMMSSmmmZ>` with `-2`, `-3`… if
   taken): a 0600 temp file of a short fixed-length name in the scripts folder, linked or renamed to the target without
-  replacing anything, the folder synced, then the draft removed. The answer is `{path, name, known_steps,
+  replacing anything, the folder synced, then the draft removed (kept when that sync fails: the file is published all
+  the same, and recovery removes the draft next to the same text). New folders are synced into their parents. The answer is `{path, name, known_steps,
   unknown_steps, skipped_steps}`; exactly one file is left, under that name, and no draft. A name already used by a
   file (also one written there by someone else during the recording) → `not_sent` `write_failed` (`path` = that file):
   that file, the draft and the recording stay as they are, and `stop --name <free>` can still publish. A publish that
@@ -209,8 +210,10 @@ A person shows a flow once on the phone; ifa saves it as a saved script (§1.6) 
 - **Recovery.** A draft left behind (the daemon was stopped, killed or crashed, or the power went) is published at the
   next start of that phone's daemon, before it takes any command (and again before a new `start`): under its start
   name when free, else a `recorded-…` name, then removed. Recovery publishes only a non-empty, unmarked draft it could
-  first take out of its place (renamed to a claim beside it); a target already holding the draft's exact text means
-  the publish was done, so only the draft is removed. A draft that cannot be published stays in the state folder. The
+  first take out of its place (renamed to a claim beside it); a `recorded-…` name is written into the claim before it
+  is used, and a target already holding the draft's exact text means the publish was done, so only the draft is
+  removed (never a second copy). The daemon holds `<state dir>/<udid>.lock` for its life, so one daemon per phone
+  recovers and records. A draft that cannot be published stays in the state folder. The
   next `record_script` call on that phone (whatever it answers) carries `recovered: [{path}]` once: the published file,
   or the draft left behind with `error`.
 - **A write that fails** ends the recording there, and the next `record_script` call (`stop` or `start`) answers once

@@ -260,7 +260,9 @@ impl Slot {
                     "An earlier recording could not be saved to the scripts folder yet. Check that it can be written.",
                 )));
         }
-        crate::paths::private_dir(&self.drafts).map_err(|e| write_failed(&self.drafts, &e))?;
+        crate::paths::create_dir_synced(&self.drafts)
+            .and_then(|()| crate::paths::private_dir(&self.drafts))
+            .map_err(|e| write_failed(&self.drafts, &e))?;
         let live = Live::new(name, dir, first.screen);
         let shown = live.trail[0].clone();
         self.live = Some(live);
@@ -330,7 +332,7 @@ impl Slot {
         };
         let live = self.live.as_ref().expect("a live recording");
         let text = draft_text(&live.written).to_string();
-        let path = match publish_new(&live.dir, &name, &text) {
+        let published = match publish_new(&live.dir, &name, &text) {
             Ok(p) => p,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(taken(&live.dir, &name)),
             Err(e) => {
@@ -342,10 +344,14 @@ impl Slot {
         };
         self.live = None;
         let draft = self.draft();
-        if let Err(e) = std::fs::remove_file(&draft).and_then(|()| crate::paths::sync_dir(&self.drafts)) {
-            // Recovery finds the same text at the target and only removes it.
+        // The draft goes only once the published file is durable; a draft
+        // left is found by recovery next to the same text and only removed.
+        if published.durable
+            && let Err(e) = std::fs::remove_file(&draft).and_then(|()| crate::paths::sync_dir(&self.drafts))
+        {
             crate::log::line(&format!("the published recording's draft stays: {}: {e}", draft.display()));
         }
+        let path = published.path;
         Ok(Saved { path, name, known: counts.known, unknown: counts.unknown, skipped: counts.skipped })
     }
 
@@ -511,10 +517,17 @@ pub fn recover(udid: &str, drafts: &Path, scripts: &Path) -> Vec<Recovered> {
         .unwrap_or_default();
     claims.sort();
     for claim in claims {
-        let r = publish_claim(&claim, scripts).and_then(|path| {
-            std::fs::remove_file(&claim)?;
-            crate::paths::sync_dir(drafts)?;
-            Ok(path)
+        let r = publish_claim(&claim, scripts).and_then(|p| {
+            let Some(p) = p else {
+                std::fs::remove_file(&claim)?;
+                crate::paths::sync_dir(drafts)?;
+                return Ok(None);
+            };
+            if p.durable {
+                std::fs::remove_file(&claim)?;
+                crate::paths::sync_dir(drafts)?;
+            }
+            Ok(Some(p.path))
         });
         match r {
             Ok(Some(path)) => {
@@ -531,39 +544,51 @@ pub fn recover(udid: &str, drafts: &Path, scripts: &Path) -> Vec<Recovered> {
     out
 }
 
-/// Publish one claimed draft; `None` when it held no script.
-fn publish_claim(claim: &Path, scripts: &Path) -> std::io::Result<Option<PathBuf>> {
+/// Publish one claimed draft; `None` when it held no script (or only its
+/// own exact text sat at the target: published before, nothing to do but
+/// remove it, reported as that path).
+fn publish_claim(claim: &Path, scripts: &Path) -> std::io::Result<Option<Published>> {
     let content = std::fs::read_to_string(claim)?;
     let (name, text) = content.split_once('\n').unwrap_or(("", ""));
     if text.is_empty() {
         return Ok(None);
     }
-    if !name.is_empty() {
-        let target = script_path(scripts, name);
-        if std::fs::read(&target).is_ok_and(|now| now == text.as_bytes()) {
-            return Ok(Some(target));
-        }
-        match publish_new(scripts, name, text) {
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            other => return other.map(Some),
-        }
-    }
+    let mut name = name.to_string();
     for _ in 0..100 {
-        match publish_new(scripts, &free_name(scripts), text) {
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            other => return other.map(Some),
+        if !name.is_empty() {
+            let target = script_path(scripts, &name);
+            if std::fs::read(&target).is_ok_and(|now| now == text.as_bytes()) {
+                return Ok(Some(Published { path: target, durable: true }));
+            }
+            match publish_new(scripts, &name, text) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                other => return other.map(Some),
+            }
         }
+        // A new name is written into the claim before it is used, so a
+        // recovery cut short finds it there and never publishes twice.
+        name = free_name(scripts);
+        crate::paths::write_atomic_private(claim, format!("{name}\n{text}").as_bytes())?;
+        crate::paths::sync_dir(claim.parent().unwrap_or(Path::new(".")))?;
     }
     Err(std::io::Error::other("no free name for the script"))
+}
+
+/// A script put in the scripts folder: where, and whether its folder sync
+/// finished (only then may its draft go).
+struct Published {
+    path: PathBuf,
+    durable: bool,
 }
 
 /// Put `text` at `<dir>/<name>.js` as a new private file, never over
 /// anything there (`AlreadyExists`): a private temp file of a short fixed
 /// length name in `dir`, synced, linked or renamed to the target without
-/// replacing, then the folder synced.
-fn publish_new(dir: &Path, name: &str, text: &str) -> std::io::Result<PathBuf> {
+/// replacing, then the folder synced. Once the target is there it is
+/// published, even when that last sync fails.
+fn publish_new(dir: &Path, name: &str, text: &str) -> std::io::Result<Published> {
     let target = script_path(dir, name);
-    std::fs::create_dir_all(dir)?;
+    crate::paths::create_dir_synced(dir)?;
     let tmp = dir.join(format!(".rec-{}.tmp", crate::paths::hex32()));
     let result = (|| {
         let mut f = crate::paths::create_private_new(&tmp)?;
@@ -571,11 +596,18 @@ fn publish_new(dir: &Path, name: &str, text: &str) -> std::io::Result<PathBuf> {
         f.sync_all()?;
         drop(f);
         crate::paths::set_mode(&tmp, 0o600)?;
-        crate::video::mp4::publish(&tmp, &target)?;
-        crate::paths::sync_dir(dir)
+        crate::video::mp4::publish(&tmp, &target)
     })();
     let _ = std::fs::remove_file(&tmp);
-    result.map(|()| target)
+    result?;
+    let durable = match crate::paths::sync_dir(dir) {
+        Ok(()) => true,
+        Err(e) => {
+            crate::log::line(&format!("a published script's folder did not sync: {}: {e}", target.display()));
+            false
+        }
+    };
+    Ok(Published { path: target, durable })
 }
 
 fn write_failed(path: &Path, e: &std::io::Error) -> Fail {
