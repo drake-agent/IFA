@@ -37,6 +37,12 @@ pub fn scripts_dir() -> PathBuf {
     config_dir().join("scripts")
 }
 
+/// Where a running script recording keeps its private draft,
+/// `<state dir>/record-script` (scripting.md §1.7).
+pub fn record_script_dir() -> PathBuf {
+    state_dir().join("record-script")
+}
+
 /// `<state dir>/<udid><suffix>`, e.g. `.sock`, `.pid`, `.log`.
 pub fn state_file(udid: &str, suffix: &str) -> PathBuf {
     state_dir().join(format!("{udid}{suffix}"))
@@ -114,6 +120,20 @@ pub fn write_atomic_private(target: &Path, bytes: &[u8]) -> std::io::Result<()> 
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+/// Make the names in `dir` durable (a rename or removal inside it survives
+/// a power loss). Windows has no folder handle to sync: nothing to do.
+pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
 }
 
 /// Same, through a temp name `<file>.<uuid>.tmp` (the saved Wi-Fi address).

@@ -27,12 +27,12 @@ pub struct Ctx {
 impl Ctx {
     pub fn new(udid: String, config: Arc<Config>, session: Session) -> Ctx {
         Ctx {
+            script_recorder: crate::record::script::Slot::new(&udid, crate::paths::record_script_dir()),
             udid,
             config,
             session,
             capture: crate::syslog::Capture::default(),
             recorder: crate::record::Slot::default(),
-            script_recorder: crate::record::script::Slot::default(),
         }
     }
 
@@ -55,6 +55,7 @@ impl Ctx {
     pub async fn tick(&mut self) {
         self.after_reset().await;
         self.recorder.tick(&mut self.session, &self.config).await;
+        self.script_recorder.tick();
         self.session.tick().await;
         self.after_reset().await;
     }
@@ -94,7 +95,8 @@ impl Ctx {
     }
 
     /// End capture and recordings before the daemon exits (a script
-    /// recording is already on disk up to its last settled step).
+    /// recording's draft holds its last settled step; the next daemon of
+    /// this phone publishes it).
     pub async fn shutdown(&mut self, reason: &str) {
         self.capture.end(reason).await;
         self.capture.wait_reset().await;

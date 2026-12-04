@@ -60,6 +60,9 @@ pub fn known_command(name: &str, debug: bool) -> bool {
 
 struct State {
     ctx: Option<Ctx>,
+    /// Script recordings recovered at start, told by the first
+    /// `record_script` call.
+    recovered: Vec<crate::record::script::Recovered>,
 }
 
 struct Daemon {
@@ -114,6 +117,10 @@ async fn run(udid: &str) -> Result<(), String> {
     let _ = std::fs::write(&ep.pid, std::process::id().to_string());
     let stamp = crate::build::stamp();
     log::line(&format!("daemon for {udid} listening, build {stamp}"));
+    // A script recording an earlier daemon left behind is published before
+    // any command is taken (scripting.md §1.7).
+    let recovered =
+        crate::record::script::recover(udid, &crate::paths::record_script_dir(), &crate::paths::scripts_dir());
 
     let daemon = Arc::new(Daemon {
         udid: udid.to_string(),
@@ -121,7 +128,7 @@ async fn run(udid: &str) -> Result<(), String> {
         config,
         debug: crate::env::debug(),
         ep,
-        state: Mutex::new(State { ctx: None }),
+        state: Mutex::new(State { ctx: None, recovered }),
         last: std::sync::Mutex::new(Instant::now()),
         exit: Notify::new(),
     });
@@ -317,10 +324,13 @@ fn ms(since: Instant) -> u64 {
 
 /// Make the phone context on first use (the phone is not contacted here).
 fn ctx_of<'a>(daemon: &Daemon, state: &'a mut State) -> &'a mut Ctx {
+    let recovered = &mut state.recovered;
     state.ctx.get_or_insert_with(|| {
         let link = real_link(&daemon.udid, daemon.config.clone());
         let session = crate::device::session::Session::new(link, daemon.config.clone());
-        Ctx::new(daemon.udid.clone(), daemon.config.clone(), session)
+        let mut ctx = Ctx::new(daemon.udid.clone(), daemon.config.clone(), session);
+        ctx.script_recorder.add_recovered(std::mem::take(recovered));
+        ctx
     })
 }
 

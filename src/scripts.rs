@@ -190,6 +190,30 @@ pub async fn record(ctx: &mut Ctx, args: Value) -> Res<Fields> {
 }
 
 pub(crate) async fn record_in(ctx: &mut Ctx, args: Value, dir: &Path) -> Res<Fields> {
+    let result = record_run(ctx, args, dir).await;
+    // Recordings a daemon left behind and recovery published (or could not)
+    // are told once, by whichever call comes next.
+    let recovered = ctx.script_recorder.take_recovered();
+    if recovered.is_empty() {
+        return result;
+    }
+    let list: Vec<Value> = recovered
+        .iter()
+        .map(|r| match &r.error {
+            None => json!({"path": r.path.to_string_lossy()}),
+            Some(e) => json!({"path": r.path.to_string_lossy(), "error": e}),
+        })
+        .collect();
+    match result {
+        Ok(mut f) => {
+            f.insert("recovered".into(), Value::Array(list));
+            Ok(f)
+        }
+        Err(e) => Err(e.with("recovered", Value::Array(list))),
+    }
+}
+
+async fn record_run(ctx: &mut Ctx, args: Value, dir: &Path) -> Res<Fields> {
     use crate::record::script::{exists, taken};
     let rec = &mut ctx.script_recorder;
     match record_parse(&args)? {

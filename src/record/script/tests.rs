@@ -1,6 +1,7 @@
 //! scripting.md §1.7 against the fake phone: a person's flow becomes a
 //! saved script, and that script replays to the same screen.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -68,6 +69,22 @@ fn ctx(fake: &Fake) -> Ctx {
     Ctx::new("FAKE".into(), config.clone(), Session::new(fake.link(), config))
 }
 
+/// A recording context whose drafts go to `state`.
+fn rec_ctx(fake: &Fake, state: &Path) -> Ctx {
+    let mut c = ctx(fake);
+    c.script_recorder = super::Slot::new("FAKE", state.to_path_buf());
+    c
+}
+
+/// The fake phone's draft in `state`.
+fn draft(state: &Path) -> PathBuf {
+    state.join("FAKE.draft")
+}
+
+fn draft_text(state: &Path) -> String {
+    std::fs::read_to_string(draft(state)).unwrap()
+}
+
 /// The fake phone shows `first`, then each of `later` twice (a settled screen).
 fn phone(first: Screen, later: &[Screen]) -> Fake {
     let fake = Fake::new();
@@ -83,7 +100,7 @@ fn phone(first: Screen, later: &[Screen]) -> Fake {
     fake
 }
 
-async fn command(ctx: &mut Ctx, dir: &std::path::Path, args: Value) -> Res<Fields> {
+async fn command(ctx: &mut Ctx, dir: &Path, args: Value) -> Res<Fields> {
     crate::scripts::record_in(ctx, args, dir).await
 }
 
@@ -95,17 +112,21 @@ fn next_values(fake: &Fake, start: bool) -> Vec<String> {
     })
 }
 
-/// Start, poll until the queue is used up, stop. The file is on disk from
-/// the start, and after every write it holds no field value read so far.
-async fn record(fake: &Fake, dir: &std::path::Path, name: &str) -> Fields {
-    let mut c = ctx(fake);
+/// Start, poll until the queue is used up, stop. The draft is on disk from
+/// the start, and after every write it holds no field value read so far;
+/// the scripts folder gets nothing of it before `stop`, then one file.
+async fn record(fake: &Fake, dir: &Path, name: &str) -> Fields {
+    let state = tempfile::tempdir().unwrap();
+    let mut c = rec_ctx(fake, state.path());
     let mut seen = next_values(fake, true);
+    let before = crate::scripts::list_in(dir).len();
     let r = command(&mut c, dir, json!({"action": "start", "name": name})).await.unwrap();
     assert_eq!(r["state"], "recording");
-    let path = dir.join(format!("{name}.js"));
     let check = |seen: &[String]| {
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = draft_text(state.path());
         none_of(&seen.iter().map(String::as_str).collect::<Vec<_>>(), &text);
+        assert!(!crate::scripts::list_in(dir).iter().any(|s| s.name == name));
+        assert_eq!(crate::scripts::list_in(dir).len(), before);
     };
     check(&seen);
     while fake.with(|s| !s.reads.is_empty()) {
@@ -113,7 +134,11 @@ async fn record(fake: &Fake, dir: &std::path::Path, name: &str) -> Fields {
         c.script_recorder.poll(&mut c.session, Duration::from_secs(60)).await;
         check(&seen);
     }
-    command(&mut c, dir, json!({"action": "stop"})).await.unwrap()
+    let r = command(&mut c, dir, json!({"action": "stop"})).await.unwrap();
+    assert_eq!(names(state.path()), Vec::<String>::new(), "no draft after stop");
+    crate::paths::assert_private(Path::new(r["path"].as_str().unwrap()));
+    none_of(&seen.iter().map(String::as_str).collect::<Vec<_>>(), &saved(&r));
+    r
 }
 
 fn saved(r: &Fields) -> String {
@@ -286,7 +311,8 @@ async fn a_screen_seen_once_is_not_a_step() {
         s.reads.push_back(Ok(settings_home()));
         s.reads.push_back(Ok(settings_home()));
     });
-    let mut c = ctx(&fake);
+    let state = tempfile::tempdir().unwrap();
+    let mut c = rec_ctx(&fake, state.path());
     command(&mut c, dir.path(), json!({"action": "start", "name": "flash"})).await.unwrap();
     while fake.with(|s| !s.reads.is_empty()) {
         c.script_recorder.poll(&mut c.session, Duration::from_secs(60)).await;
@@ -326,8 +352,9 @@ async fn phone_text_stays_data() {
 #[tokio::test(start_paused = true)]
 async fn stop_without_start_and_taken_names() {
     let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
     let fake = phone(settings_home(), &[]);
-    let mut c = ctx(&fake);
+    let mut c = rec_ctx(&fake, state.path());
     let e = command(&mut c, dir.path(), json!({"action": "stop"})).await.unwrap_err();
     assert_eq!((e.code.as_str(), e.message.as_str()), ("no_recording", "no script recording to stop"));
     assert!(!dir.path().join("x.js").exists());
@@ -338,22 +365,26 @@ async fn stop_without_start_and_taken_names() {
     assert_eq!(e.code, "write_failed");
     assert!(!c.script_recorder.live());
     assert_eq!(names(dir.path()), ["mine.js"]);
+    assert!(names(state.path()).is_empty(), "nothing recorded");
 
-    // The file is there from the start; a second start is refused.
+    // Nothing goes to the scripts folder while recording; a second start is refused.
     command(&mut c, dir.path(), json!({"action": "start", "name": "later"})).await.unwrap();
+    assert_eq!(names(dir.path()), ["mine.js"]);
     let e = command(&mut c, dir.path(), json!({"action": "start"})).await.unwrap_err();
     assert_eq!(e.code, "recording_running");
-    let started = std::fs::read_to_string(dir.path().join("later.js")).unwrap();
-    // A taken name at stop: refused, both files and the recording as they were.
+    let started = draft_text(state.path());
+    // A taken name at stop: refused, the old file, the draft and the recording as they were.
     let e = command(&mut c, dir.path(), json!({"action": "stop", "name": "mine"})).await.unwrap_err();
     assert_eq!(e.code, "write_failed");
     assert_eq!(std::fs::read_to_string(&old).unwrap(), "// mine\nreturn 1");
-    assert_eq!(std::fs::read_to_string(dir.path().join("later.js")).unwrap(), started);
+    assert_eq!(draft_text(state.path()), started);
     assert!(c.script_recorder.live());
-    // A free name: exactly one file, under that name.
+    assert_eq!(names(dir.path()), ["mine.js"]);
+    // A free name: exactly one file, under that name, and no draft.
     let r = command(&mut c, dir.path(), json!({"action": "stop", "name": "later-2"})).await.unwrap();
     assert_eq!(r["name"], "later-2");
     assert_eq!(names(dir.path()), ["later-2.js", "mine.js"]);
+    assert!(names(state.path()).is_empty());
 
     // Its own name at stop is a plain stop.
     command(&mut c, dir.path(), json!({"action": "start", "name": "same"})).await.unwrap();
@@ -366,10 +397,53 @@ async fn stop_without_start_and_taken_names() {
     let name = r["name"].as_str().unwrap();
     assert!(name.starts_with("recorded-"), "{name}");
     assert!(crate::scripts::load_in(dir.path(), name).is_ok());
+    assert!(names(state.path()).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_250_byte_name_records_and_publishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let fake = phone(settings_home(), &[general()]);
+    let mut c = rec_ctx(&fake, state.path());
+    let name = "a".repeat(250);
+    command(&mut c, dir.path(), json!({"action": "start", "name": name})).await.unwrap();
+    while fake.with(|s| !s.reads.is_empty()) {
+        c.script_recorder.poll(&mut c.session, Duration::from_secs(60)).await;
+    }
+    assert!(c.script_recorder.live(), "every draft write worked");
+    let r = command(&mut c, dir.path(), json!({"action": "stop"})).await.unwrap();
+    assert_eq!(names(dir.path()), [format!("{name}.js")]);
+    assert!(saved(&r).contains("tap({\"label\":\"일반\""));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_script_someone_else_writes_is_never_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let fake = phone(settings_home(), &[general()]);
+    let mut c = rec_ctx(&fake, state.path());
+    command(&mut c, dir.path(), json!({"action": "start", "name": "theirs"})).await.unwrap();
+    let theirs = dir.path().join("theirs.js");
+    std::fs::write(&theirs, "// theirs").unwrap();
+    while fake.with(|s| !s.reads.is_empty()) {
+        c.script_recorder.poll(&mut c.session, Duration::from_secs(60)).await;
+    }
+    assert!(c.script_recorder.live());
+    let e = command(&mut c, dir.path(), json!({"action": "stop"})).await.unwrap_err();
+    assert_eq!(e.code, "write_failed");
+    assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "// theirs");
+    assert!(c.script_recorder.live(), "the recording stays");
+    assert!(draft_text(state.path()).contains("tap({\"label\":\"일반\""), "the draft stays");
+    let r = command(&mut c, dir.path(), json!({"action": "stop", "name": "mine"})).await.unwrap();
+    assert_eq!(r["name"], "mine");
+    assert_eq!(names(dir.path()), ["mine.js", "theirs.js"]);
+    assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "// theirs");
+    assert!(names(state.path()).is_empty());
 }
 
 /// The file names in `dir`, sorted.
-fn names(dir: &std::path::Path) -> Vec<String> {
+fn names(dir: &Path) -> Vec<String> {
     let mut out: Vec<String> =
         std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
     out.sort();
@@ -380,7 +454,8 @@ fn names(dir: &std::path::Path) -> Vec<String> {
 async fn bad_arguments() {
     let dir = tempfile::tempdir().unwrap();
     let fake = phone(settings_home(), &[]);
-    let mut c = ctx(&fake);
+    let state = tempfile::tempdir().unwrap();
+    let mut c = rec_ctx(&fake, state.path());
     for args in [
         json!({}),
         json!({"action": "status"}),
@@ -458,31 +533,52 @@ async fn replaying_a_scroll_to_a_row_below_the_fold() {
 }
 
 #[tokio::test]
-async fn every_settled_step_is_on_disk_and_survives_a_kill() {
+async fn every_settled_step_is_in_the_draft_and_recovered_after_a_kill() {
     let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
     let fake = phone(settings_home(), &[general(), about()]);
-    let mut c = ctx(&fake);
+    let mut c = rec_ctx(&fake, state.path());
     command(&mut c, dir.path(), json!({"action": "start", "name": "wt"})).await.unwrap();
-    let path = dir.path().join("wt.js");
-    let on_disk = || std::fs::read_to_string(&path).unwrap();
+    let on_disk = || draft_text(state.path());
     assert!(on_disk().contains("launch(\"설정\", { restart: true });"), "{}", on_disk());
+    crate::paths::assert_private(&draft(state.path()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(state.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
     let mut taps = Vec::new();
     while fake.with(|s| !s.reads.is_empty()) {
         c.script_recorder.poll(&mut c.session, Duration::from_secs(60)).await;
         taps.push(on_disk().matches("tap(").count());
-        // Listed as a saved script while recording; never a temp file.
-        assert_eq!(names(dir.path()), ["wt.js"]);
-        assert!(crate::scripts::list_in(dir.path()).iter().any(|s| s.name == "wt"));
+        // Nothing of it in the scripts folder; one draft, never a `.js` name.
+        assert!(names(dir.path()).is_empty());
+        assert!(crate::scripts::list_in(dir.path()).iter().all(|s| s.source.starts_with("builtin:")));
+        assert_eq!(names(state.path()), ["FAKE.draft"]);
     }
-    // Each step is in the file once its screen settled (the second look).
+    // Each step is in the draft once its screen settled (the second look).
     assert_eq!(taps, [0, 1, 1, 2]);
     // The daemon dies: no exit hook runs, the slot just goes.
     drop(c);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-    }
+
+    // The next daemon of this phone publishes it under its start name.
+    let rec = super::recover("FAKE", state.path(), dir.path());
+    let path = dir.path().join("wt.js");
+    assert_eq!(rec, [super::Recovered { path: path.clone(), error: None }]);
+    assert_eq!(names(dir.path()), ["wt.js"]);
+    assert!(names(state.path()).is_empty(), "the draft is removed");
+    crate::paths::assert_private(&path);
+    // Told once by the next `record_script` call.
+    let mut c = rec_ctx(&fake, state.path());
+    c.script_recorder.add_recovered(rec);
+    let e = command(&mut c, dir.path(), json!({"action": "stop"})).await.unwrap_err();
+    assert_eq!(e.code, "no_recording");
+    assert_eq!(e.extra["recovered"], json!([{"path": path.to_string_lossy()}]));
+    let e = command(&mut c, dir.path(), json!({"action": "stop"})).await.unwrap_err();
+    assert!(!e.extra.contains_key("recovered"));
+    // A second recovery finds nothing.
+    assert!(super::recover("FAKE", state.path(), dir.path()).is_empty());
 
     // The file replays on the fake phone to 정보 (the app by its name).
     let script = crate::scripts::load_in(dir.path(), "wt").ok().unwrap();
@@ -501,9 +597,68 @@ async fn every_settled_step_is_on_disk_and_survives_a_kill() {
     assert_eq!(infer::screen_name(&replay.with(|s| s.current.clone()).unwrap()), "정보");
 }
 
+#[test]
+fn recovery_cases() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let (d, st) = (dir.path(), state.path());
+    let put = |udid: &str, content: &str| std::fs::write(st.join(format!("{udid}.draft")), content).unwrap();
+
+    // Published already (the draft not yet removed): only the draft goes.
+    std::fs::write(d.join("done.js"), "// x\ntap(1);\n").unwrap();
+    put("FAKE", "done\n// x\ntap(1);\n");
+    let rec = super::recover("FAKE", st, d);
+    assert_eq!(rec, [super::Recovered { path: d.join("done.js"), error: None }]);
+    assert_eq!(names(d), ["done.js"]);
+    assert!(names(st).is_empty());
+
+    // Its start name taken by another file: a free name.
+    put("FAKE", "done\n// y\n");
+    let rec = super::recover("FAKE", st, d);
+    let name = rec[0].path.file_name().unwrap().to_string_lossy().to_string();
+    assert!(name.starts_with("recorded-"), "{name}");
+    assert_eq!(std::fs::read_to_string(d.join("done.js")).unwrap(), "// x\ntap(1);\n");
+    assert_eq!(std::fs::read_to_string(&rec[0].path).unwrap(), "// y\n");
+    crate::paths::assert_private(&rec[0].path);
+
+    // No name given at start: a free name.
+    put("FAKE", "\n// z\n");
+    let rec = super::recover("FAKE", st, d);
+    assert!(rec[0].path.file_name().unwrap().to_string_lossy().starts_with("recorded-"));
+    assert_eq!(names(d).len(), 3);
+
+    // Empty, or marked: removed, never published.
+    put("FAKE", "empty\n");
+    assert!(super::recover("FAKE", st, d).is_empty());
+    put("FAKE", "marked\n// geheim-Wx42\n");
+    std::fs::write(st.join("FAKE.hidden"), "").unwrap();
+    assert!(super::recover("FAKE", st, d).is_empty());
+    assert!(names(st).is_empty());
+    assert_eq!(names(d).len(), 3);
+
+    // Another phone's draft (even one whose UDID starts with this one's) is left alone.
+    put("FAKE-2", "other\n// o\n");
+    assert!(super::recover("FAKE", st, d).is_empty());
+    assert_eq!(names(st), ["FAKE-2.draft"]);
+    assert_eq!(super::recover("FAKE-2", st, d)[0].path, d.join("other.js"));
+
+    // A scripts folder it cannot use: the draft stays (claimed) and is reported.
+    let blocked = d.join("blocked");
+    std::fs::write(&blocked, "").unwrap();
+    put("FAKE", "kept\n// k\n");
+    let rec = super::recover("FAKE", st, &blocked);
+    assert_eq!(rec.len(), 1);
+    assert!(rec[0].error.is_some());
+    assert!(rec[0].path.starts_with(st));
+    assert_eq!(std::fs::read_to_string(&rec[0].path).unwrap(), "kept\n// k\n");
+    // Once it can, the next recovery publishes it.
+    assert_eq!(super::recover("FAKE", st, d), [super::Recovered { path: d.join("kept.js"), error: None }]);
+    assert!(names(st).is_empty());
+}
+
 /// Make `dir` read-only; false when this user can still write it (root).
 #[cfg(unix)]
-fn read_only(dir: &std::path::Path) -> bool {
+fn read_only(dir: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
     let probe = dir.join("probe");
@@ -516,89 +671,132 @@ fn read_only(dir: &std::path::Path) -> bool {
 }
 
 #[cfg(unix)]
-fn writable(dir: &std::path::Path) {
+fn writable(dir: &Path) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
-async fn a_failed_write_ends_the_recording_and_keeps_the_last_good_file() {
+async fn a_failed_write_ends_the_recording_and_keeps_the_last_good_draft() {
     let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
     let fake = phone(settings_home(), &[general(), about()]);
-    let mut c = ctx(&fake);
+    let mut c = rec_ctx(&fake, state.path());
     command(&mut c, dir.path(), json!({"action": "start", "name": "kept"})).await.unwrap();
-    let path = dir.path().join("kept.js");
     for _ in 0..2 {
         c.script_recorder.poll(&mut c.session, Duration::from_secs(60)).await;
     }
-    let good = std::fs::read(&path).unwrap();
-    assert!(String::from_utf8_lossy(&good).contains("tap({\"label\":\"일반\""));
-    if !read_only(dir.path()) {
+    let good = draft_text(state.path());
+    assert!(good.contains("tap({\"label\":\"일반\""));
+    if !read_only(state.path()) {
         eprintln!("skipped: this user writes read-only folders");
         return;
     }
     for _ in 0..2 {
         c.script_recorder.poll(&mut c.session, Duration::from_secs(60)).await;
     }
-    writable(dir.path());
+    writable(state.path());
     assert!(!c.script_recorder.live(), "the recording ends at the failed write");
-    assert_eq!(std::fs::read(&path).unwrap(), good, "the last good file is kept");
-    assert_eq!(names(dir.path()), ["kept.js"], "no temp file is left");
-    // The next stop tells it once: the path and the I/O error only.
+    assert_eq!(draft_text(state.path()), good, "the last good draft is kept");
+    assert_eq!(names(state.path()), ["FAKE.draft"], "no temp file is left");
+    assert!(names(dir.path()).is_empty());
+    // The next call tells it once: the path and the I/O error only.
     let e = command(&mut c, dir.path(), json!({"action": "stop"})).await.unwrap_err();
     assert_eq!(e.code, "write_failed");
-    assert!(e.message.starts_with(&path.display().to_string()), "{}", e.message);
+    assert!(e.message.starts_with(&draft(state.path()).display().to_string()), "{}", e.message);
     for shown in ["설정", "일반", "정보", "26.1", "tap("] {
         assert!(!e.message.contains(shown), "{}", e.message);
     }
     let e = command(&mut c, dir.path(), json!({"action": "stop"})).await.unwrap_err();
     assert_eq!(e.code, "no_recording");
-    // Nothing holds the daemon: it shuts down.
+    // Nothing holds the daemon: it shuts down; the next daemon publishes the good draft.
     assert!(!c.holds_daemon());
     c.shutdown("stopped").await;
-    assert_eq!(std::fs::read(&path).unwrap(), good);
+    assert_eq!(draft_text(state.path()), good);
+    let rec = super::recover("FAKE", state.path(), dir.path());
+    assert_eq!(rec, [super::Recovered { path: dir.path().join("kept.js"), error: None }]);
+}
+
+/// A failed write that had to hide a value typed later leaves no draft
+/// recovery would publish: emptied in place, or deleted on a later try.
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn a_failed_write_that_had_to_hide_drops_the_draft() {
+    use std::os::unix::fs::PermissionsExt;
+    // `일반` is in the draft (a tap and a title); then typed into a field.
+    let typed = |v: &str| {
+        let mut s = general();
+        let mut f = el("f", "search_field", Some("검색"), (0.0, 150.0, 400.0, 44.0));
+        f.value = Some(v.into());
+        s.elements.push(f);
+        s
+    };
+    for locked_file in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let fake = phone(settings_home(), &[general()]);
+        let mut c = rec_ctx(&fake, state.path());
+        command(&mut c, dir.path(), json!({"action": "start", "name": "hide"})).await.unwrap();
+        while fake.with(|s| !s.reads.is_empty()) {
+            c.script_recorder.poll(&mut c.session, Duration::from_secs(60)).await;
+        }
+        assert!(draft_text(state.path()).contains("일반"));
+        fake.with(|s| s.reads.push_back(Ok(typed("일반"))));
+        if locked_file {
+            std::fs::set_permissions(draft(state.path()), std::fs::Permissions::from_mode(0o400)).unwrap();
+        }
+        if !read_only(state.path()) {
+            eprintln!("skipped: this user writes read-only folders");
+            return;
+        }
+        c.script_recorder.poll(&mut c.session, Duration::from_secs(60)).await;
+        assert!(!c.script_recorder.live());
+        if locked_file {
+            // Nothing worked yet: retried on the next tick once it can.
+            assert!(std::fs::read_to_string(draft(state.path())).unwrap().contains("일반"));
+            writable(state.path());
+            c.tick().await;
+            assert!(names(state.path()).is_empty(), "deleted on a later tick");
+        } else {
+            // It cannot be deleted in a read-only folder: emptied in place.
+            assert_eq!(std::fs::read_to_string(draft(state.path())).unwrap(), "");
+            writable(state.path());
+        }
+        assert!(super::recover("FAKE", state.path(), dir.path()).is_empty());
+        assert!(names(dir.path()).is_empty(), "nothing published");
+        assert!(names(state.path()).is_empty());
+        let e = command(&mut c, dir.path(), json!({"action": "stop"})).await.unwrap_err();
+        assert_eq!(e.code, "write_failed");
+        assert!(!e.message.contains("일반"), "{}", e.message);
+    }
 }
 
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
-async fn start_into_a_folder_it_cannot_write_is_refused() {
+async fn start_with_a_draft_folder_it_cannot_write_is_refused() {
     let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
     let fake = phone(settings_home(), &[]);
-    let mut c = ctx(&fake);
-    if !read_only(dir.path()) {
+    // The draft folder does not exist yet and cannot be made.
+    let mut c = rec_ctx(&fake, &state.path().join("record-script"));
+    if !read_only(state.path()) {
         eprintln!("skipped: this user writes read-only folders");
         return;
     }
     let e = command(&mut c, dir.path(), json!({"action": "start", "name": "x"})).await.unwrap_err();
-    writable(dir.path());
+    writable(state.path());
     assert_eq!(e.code, "write_failed");
     assert!(!c.script_recorder.live());
-    assert!(names(dir.path()).is_empty(), "nothing is written");
-    // A file where the folder should be.
-    let blocked = dir.path().join("not-a-folder");
+    assert!(names(state.path()).is_empty(), "nothing is written");
+    assert!(names(dir.path()).is_empty());
+    // A file where the draft folder should be.
+    let blocked = state.path().join("not-a-folder");
     std::fs::write(&blocked, "").unwrap();
-    let e = command(&mut c, &blocked, json!({"action": "start"})).await.unwrap_err();
+    c.script_recorder = super::Slot::new("FAKE", blocked.join("drafts"));
+    let e = command(&mut c, dir.path(), json!({"action": "start"})).await.unwrap_err();
     assert_eq!(e.code, "write_failed");
     assert!(!c.script_recorder.live());
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_file_changed_by_someone_else_is_left_alone() {
-    let dir = tempfile::tempdir().unwrap();
-    let fake = phone(settings_home(), &[general()]);
-    let mut c = ctx(&fake);
-    command(&mut c, dir.path(), json!({"action": "start", "name": "theirs"})).await.unwrap();
-    std::fs::write(dir.path().join("theirs.js"), "// theirs").unwrap();
-    while fake.with(|s| !s.reads.is_empty()) {
-        c.script_recorder.poll(&mut c.session, Duration::from_secs(60)).await;
-    }
-    assert!(!c.script_recorder.live());
-    assert_eq!(std::fs::read_to_string(dir.path().join("theirs.js")).unwrap(), "// theirs");
-    // The next start tells it once, then starts.
-    let e = command(&mut c, dir.path(), json!({"action": "start", "name": "next"})).await.unwrap_err();
-    assert_eq!(e.code, "write_failed");
-    command(&mut c, dir.path(), json!({"action": "start", "name": "next"})).await.unwrap();
 }
 
 /// No watched value is a substring of the saved file.

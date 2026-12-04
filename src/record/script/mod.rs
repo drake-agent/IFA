@@ -1,11 +1,13 @@
 //! The daemon's one script recording (scripting.md §1.7). `start` takes a
-//! first reading and creates the recording's saved script; while it runs
-//! the daemon reads the phone every [`POLL`] (`poll`), and each settled
-//! screen change becomes one step (`infer`). The file on disk is rewritten
-//! (atomically) whenever the script it would hold changes, so a daemon that
-//! ends in any way leaves every settled step. `save` (`record-script stop`)
-//! writes the final text and may rename it; the `record_script` command
-//! (`crate::scripts`) checks the names people give.
+//! first reading; while it runs the daemon reads the phone every [`POLL`]
+//! (`poll`), and each settled screen change becomes one step (`infer`).
+//! The recording lives only in a private draft in the state folder
+//! (`<state dir>/record-script/<udid>.draft`), rewritten atomically whenever
+//! the script it would hold changes. `save` (`record-script stop`) writes the
+//! final draft and publishes it once into the scripts folder without
+//! replacing anything; a draft a daemon left behind is published by
+//! [`recover`] at the next start of that phone's daemon. The
+//! `record_script` command (`crate::scripts`) checks the names people give.
 
 pub mod infer;
 #[cfg(test)]
@@ -28,12 +30,14 @@ use infer::Step;
 pub const POLL: Duration = Duration::from_millis(500);
 
 struct Live {
-    /// The recording's saved-script name and file (`<dir>/<name>.js`).
-    name: String,
+    /// The name given at `start`, if any.
+    name: Option<String>,
+    /// The scripts folder `stop` publishes into.
     dir: PathBuf,
-    path: PathBuf,
-    /// The text last written to `path`.
+    /// The draft text last written (its name line included).
     written: String,
+    /// How much of the watch list that text was hidden against.
+    watched: usize,
     started: Instant,
     /// The last settled screen.
     settled: Screen,
@@ -54,12 +58,12 @@ struct Live {
 }
 
 impl Live {
-    fn new(name: String, dir: &Path, first: Screen) -> Live {
+    fn new(name: Option<String>, dir: &Path, first: Screen) -> Live {
         let mut live = Live {
-            path: script_path(dir, &name),
             dir: dir.to_path_buf(),
             name,
             written: String::new(),
+            watched: 0,
             started: Instant::now(),
             settled: first.clone(),
             entered: first.clone(),
@@ -133,7 +137,11 @@ impl Live {
     /// The script as it stands: every step with the watch list so far
     /// (§1.7), launches by bundle id where `apps` names one; and its counts.
     fn render(&self, apps: &[AppEntry]) -> (String, Counts) {
-        let watch = &self.watch;
+        self.render_with(apps, &self.watch)
+    }
+
+    /// The same, hidden against `watch` only.
+    fn render_with(&self, apps: &[AppEntry], watch: &[String]) -> (String, Counts) {
         let steps: Vec<Step> = self.steps.iter().cloned().map(|s| infer::hide(resolve(s, apps), watch)).collect();
         let trail: Vec<&str> =
             self.trail.iter().map(|n| if infer::shows(n, watch) { "?" } else { n.as_str() }).collect();
@@ -161,31 +169,65 @@ pub struct Saved {
     pub skipped: usize,
 }
 
-/// The daemon's one script recording.
-#[derive(Default)]
+/// A draft a daemon left behind, as [`recover`] handled it: published at
+/// `path`, or (with `error`) left at `path` in the draft folder.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Recovered {
+    pub path: PathBuf,
+    pub error: Option<String>,
+}
+
+/// The daemon's one script recording, and its phone's draft folder.
 pub struct Slot {
+    udid: String,
+    drafts: PathBuf,
     live: Option<Live>,
     /// A write that failed and ended the recording, told by the next
     /// `record_script` call.
     failed: Option<Fail>,
+    /// A failed write had to hide a new watch-list value: the draft must be
+    /// made unpublishable; retried every tick and at exit until done.
+    scrub: bool,
+    /// Drafts recovered (or left), told by the next `record_script` call.
+    recovered: Vec<Recovered>,
 }
 
 impl Slot {
+    /// The slot of phone `udid`, its draft in `drafts` (nothing is touched
+    /// on disk here).
+    pub fn new(udid: &str, drafts: PathBuf) -> Slot {
+        Slot { udid: udid.to_string(), drafts, live: None, failed: None, scrub: false, recovered: Vec::new() }
+    }
+
     /// Whether a recording runs.
     pub fn live(&self) -> bool {
         self.live.is_some()
     }
 
+    /// Drafts recovered at the daemon's start, to tell once.
+    pub fn add_recovered(&mut self, r: Vec<Recovered>) {
+        self.recovered.extend(r);
+    }
+
+    /// What recovery did since the last `record_script` call (told once).
+    pub fn take_recovered(&mut self) -> Vec<Recovered> {
+        std::mem::take(&mut self.recovered)
+    }
+
+    fn draft(&self) -> PathBuf {
+        draft_path(&self.drafts, &self.udid)
+    }
+
     /// While a recording runs, up to `max` after its start: the daemon
     /// stays and keeps reading. A recording left running longer is no longer
-    /// read; its file holds every step it settled.
+    /// read; its draft holds every step it settled.
     pub fn holds_daemon(&self, max: Duration) -> bool {
         self.live.as_ref().is_some_and(|l| l.started.elapsed() < max)
     }
 
     /// One look at the phone while recording (the daemon calls this every
     /// [`POLL`]). A reading that fails is skipped. When the script changed
-    /// (a settled step, or a field value that hides one) the file is
+    /// (a settled step, or a field value that hides one) the draft is
     /// rewritten before this returns.
     pub async fn poll(&mut self, phone: &mut Session, max: Duration) {
         if !self.holds_daemon(max) {
@@ -195,24 +237,42 @@ impl Slot {
             && let Some(live) = self.live.as_mut()
         {
             live.see(r.screen);
-            self.write(&[]);
+            self.write(&[], None);
         }
     }
 
-    /// Start recording from what the phone shows now, into `<dir>/<name>.js`
-    /// (else a generated name), created now as a new private file; the
-    /// first screen's name. A taken name or a folder it cannot write is
-    /// refused and nothing is recorded.
+    /// Start recording from what the phone shows now, into a new draft
+    /// (nothing goes to `dir`, the scripts folder, before `stop`); the
+    /// first screen's name. A leftover draft is recovered first. A draft
+    /// folder it cannot write is refused and nothing is recorded.
     pub async fn start(&mut self, phone: &mut Session, name: Option<String>, dir: &Path) -> Res<String> {
         self.check_free()?;
         let first = phone.reading(Fresh::Force, false, Default::default()).await?;
-        let name = name.unwrap_or_else(|| free_name(dir));
-        let mut live = Live::new(name, dir, first.screen);
-        let (text, _) = live.render(&[]);
-        save_new(dir, &live.name, &text)?;
-        live.written = text;
+        self.try_scrub();
+        let recovered = recover(&self.udid, &self.drafts, dir);
+        self.recovered.extend(recovered);
+        let draft = self.draft();
+        let marked = std::fs::symlink_metadata(marker_path(&self.drafts, &self.udid)).is_ok();
+        if !marked && std::fs::symlink_metadata(&draft).is_ok() {
+            return Err(write_failed(&draft, &std::io::Error::other("an earlier recording's draft is still here"))
+                .hint(t(
+                    "이전 기록을 아직 scripts 폴더에 저장하지 못했습니다. 그 폴더에 쓸 수 있는지 확인하세요.",
+                    "An earlier recording could not be saved to the scripts folder yet. Check that it can be written.",
+                )));
+        }
+        crate::paths::private_dir(&self.drafts).map_err(|e| write_failed(&self.drafts, &e))?;
+        let live = Live::new(name, dir, first.screen);
         let shown = live.trail[0].clone();
         self.live = Some(live);
+        if self.write(&[], None).is_none() {
+            // Nothing was recorded: the failure is this call's answer.
+            return Err(self.failed.take().expect("the failed write"));
+        }
+        if marked {
+            // The marked draft was just replaced by this clean one.
+            let _ = std::fs::remove_file(marker_path(&self.drafts, &self.udid));
+            let _ = crate::paths::sync_dir(&self.drafts);
+        }
         Ok(shown)
     }
 
@@ -243,13 +303,14 @@ impl Slot {
     }
 
     /// End the recording: one last reading (where the person ended),
-    /// launches by bundle id, the final text written. With `name` (other
-    /// than its own) the file is then renamed; a taken name is refused and
-    /// the file and the recording stay as they are.
+    /// launches by bundle id, the final draft written, then published once
+    /// as `<dir>/<name>.js` (`name`, else the start name, else a free one)
+    /// without replacing anything, and the draft removed. A taken name or a
+    /// publish that fails is refused: the draft and the recording stay.
     pub async fn save(&mut self, phone: &mut Session, name: Option<String>) -> Res<Saved> {
         let live = self.running()?;
-        let rename = name.filter(|n| *n != live.name);
-        if let Some(n) = &rename
+        let name = name.or_else(|| live.name.clone());
+        if let Some(n) = &name
             && exists(&live.dir, n)
         {
             return Err(taken(&live.dir, n));
@@ -263,78 +324,258 @@ impl Slot {
                 live.settle(r.screen);
             }
         }
-        let Some(counts) = self.write(&apps) else {
+        let name = name.unwrap_or_else(|| free_name(&live.dir));
+        let Some(counts) = self.write(&apps, Some(&name)) else {
             return Err(self.failed.take().expect("the failed write"));
         };
-        let live = self.live.as_mut().expect("a live recording");
-        if let Some(n) = rename {
-            let to = script_path(&live.dir, &n);
-            match crate::video::mp4::publish(&live.path, &to) {
-                Ok(()) => {
-                    live.path = to;
-                    live.name = n;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(taken(&live.dir, &n)),
-                Err(e) => return Err(write_failed(&to, &e)),
+        let live = self.live.as_ref().expect("a live recording");
+        let text = draft_text(&live.written).to_string();
+        let path = match publish_new(&live.dir, &name, &text) {
+            Ok(p) => p,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(taken(&live.dir, &name)),
+            Err(e) => {
+                return Err(write_failed(&script_path(&live.dir, &name), &e).hint(t(
+                    "기록은 계속됩니다. 폴더를 고친 뒤 다시 멈추세요.",
+                    "The recording goes on. Fix the folder, then stop again.",
+                )));
             }
+        };
+        self.live = None;
+        let draft = self.draft();
+        if let Err(e) = std::fs::remove_file(&draft).and_then(|()| crate::paths::sync_dir(&self.drafts)) {
+            // Recovery finds the same text at the target and only removes it.
+            crate::log::line(&format!("the published recording's draft stays: {}: {e}", draft.display()));
         }
-        let live = self.live.take().expect("a live recording");
-        Ok(Saved {
-            path: live.path,
-            name: live.name,
-            known: counts.known,
-            unknown: counts.unknown,
-            skipped: counts.skipped,
-        })
+        Ok(Saved { path, name, known: counts.known, unknown: counts.unknown, skipped: counts.skipped })
     }
 
-    /// Rewrite the file when its script changed. A write that fails (or
-    /// finds the file changed by something else) ends the recording,
-    /// leaves the file as it was, and is told by the next call.
-    fn write(&mut self, apps: &[AppEntry]) -> Option<Counts> {
+    /// Rewrite the draft when its script (or the name it will take) changed.
+    /// A write that fails ends the recording, leaves the last good draft for
+    /// recovery, and is told by the next call; when that write had to hide
+    /// a new watch-list value, the draft is made unpublishable instead.
+    fn write(&mut self, apps: &[AppEntry], final_name: Option<&str>) -> Option<Counts> {
+        let draft = self.draft();
+        let drafts = self.drafts.clone();
         let live = self.live.as_mut().expect("a live recording");
         let (text, counts) = live.render(apps);
-        if text == live.written {
+        let name = final_name.or(live.name.as_deref()).unwrap_or("");
+        let content = format!("{name}\n{text}");
+        if content == live.written {
+            live.watched = live.watch.len();
             return Some(counts);
         }
-        match replace(&live.path, &live.written, &text) {
+        let result = crate::paths::write_atomic_private(&draft, content.as_bytes())
+            .and_then(|()| crate::paths::sync_dir(&drafts));
+        match result {
             Ok(()) => {
-                live.written = text;
+                live.written = content;
+                live.watched = live.watch.len();
                 Some(counts)
             }
             Err(e) => {
-                let f = write_failed(&live.path, &e).hint(t(
-                    "기록은 끝났습니다. 마지막으로 저장된 단계까지는 이 파일에 남아 있습니다.",
-                    "The recording ended. The file keeps every step saved before this.",
-                ));
+                // Would the newest watch-list values have hidden anything?
+                let hides = !live.written.is_empty() && live.render_with(apps, &live.watch[..live.watched]).0 != text;
+                let hint = if hides {
+                    t(
+                        "기록은 끝났습니다. 입력한 값이 남지 않도록 이 기록은 버립니다.",
+                        "The recording ended. It is dropped so no typed value stays in it.",
+                    )
+                } else {
+                    t(
+                        "기록은 끝났습니다. 마지막으로 저장된 단계까지는 다음 시작 때 scripts 폴더에 저장됩니다.",
+                        "The recording ended. The steps saved before this go to the scripts folder at the next start.",
+                    )
+                };
+                let f = write_failed(&draft, &e).hint(hint);
                 crate::log::line(&format!("the script recording ended: {}", f.message));
                 self.live = None;
                 self.failed = Some(f);
+                if hides {
+                    self.scrub = true;
+                    self.try_scrub();
+                }
                 None
             }
         }
     }
 
-    /// The daemon is stopping: the recording ends where its file is.
+    /// Make a draft that may show a typed value unpublishable: delete it,
+    /// else empty it in place, else mark it for this phone.
+    fn try_scrub(&mut self) {
+        if !self.scrub {
+            return;
+        }
+        let draft = self.draft();
+        let gone = match std::fs::remove_file(&draft) {
+            Ok(()) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
+        let emptied = || {
+            let f = std::fs::OpenOptions::new().write(true).truncate(true).open(&draft)?;
+            f.sync_all()
+        };
+        let marked = || crate::paths::write_atomic_private(&marker_path(&self.drafts, &self.udid), b"");
+        if gone || emptied().is_ok() || marked().is_ok() {
+            let _ = crate::paths::sync_dir(&self.drafts);
+            crate::log::line(&format!("the dropped recording's draft is unpublishable: {}", draft.display()));
+            self.scrub = false;
+        }
+    }
+
+    /// Housekeeping: retry making a dropped draft unpublishable.
+    pub fn tick(&mut self) {
+        self.try_scrub();
+    }
+
+    /// The daemon is stopping: the recording ends where its draft is (the
+    /// next start of this phone's daemon publishes it).
     pub fn end(&mut self) {
-        if let Some(live) = self.live.take() {
-            crate::log::line(&format!("the script recording ended with the daemon: {}", live.path.display()));
+        self.try_scrub();
+        if self.live.take().is_some() {
+            crate::log::line(&format!("the script recording ended with the daemon: {}", self.draft().display()));
         }
     }
 }
 
-/// Replace `path` (still holding `before`, else refused) with `text`
-/// through a private temp file in the same folder (never a `.js` name).
-fn replace(path: &Path, before: &str, text: &str) -> std::io::Result<()> {
-    match std::fs::read_to_string(path) {
-        Ok(now) if now == before => {}
-        Ok(_) => return Err(std::io::Error::other("the file was changed by something else")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(std::io::Error::other("the file was removed or moved by something else"));
+/// `<drafts>/<udid>.draft`: the running recording (its name line, then the script).
+fn draft_path(drafts: &Path, udid: &str) -> PathBuf {
+    drafts.join(format!("{udid}.draft"))
+}
+
+/// `<drafts>/<udid>.hidden`: that phone's draft must never be published.
+fn marker_path(drafts: &Path, udid: &str) -> PathBuf {
+    drafts.join(format!("{udid}.hidden"))
+}
+
+/// The script part of a draft (after its name line).
+fn draft_text(content: &str) -> &str {
+    content.split_once('\n').map_or("", |(_, text)| text)
+}
+
+/// A draft taken out for publishing: `<udid>-<32 hex>.claim`.
+fn claim_path(drafts: &Path, udid: &str) -> PathBuf {
+    drafts.join(format!("{udid}-{}.claim", crate::paths::hex32()))
+}
+
+/// Whether `file` is one of `udid`'s claims.
+fn is_claim_of(file: &str, udid: &str) -> bool {
+    file.strip_suffix(".claim").and_then(|f| f.len().checked_sub(33).map(|at| f.split_at(at))).is_some_and(
+        |(owner, hex)| owner == udid && hex.starts_with('-') && hex[1..].bytes().all(|b| b.is_ascii_hexdigit()),
+    )
+}
+
+/// Publish what phone `udid`'s daemons left in `drafts` into `scripts`:
+/// a marked draft is removed, never published; an empty one is removed; any
+/// other is first taken out of its place (a claim), then published under its
+/// name if free, else a free one, and removed. A target already holding the
+/// same text means it was published: the draft is only removed. What cannot
+/// be published stays and is reported with its error. Run once at the start
+/// of the phone's daemon, before it takes any command (and before a new
+/// recording starts).
+pub fn recover(udid: &str, drafts: &Path, scripts: &Path) -> Vec<Recovered> {
+    let mut out = Vec::new();
+    let draft = draft_path(drafts, udid);
+    let marker = marker_path(drafts, udid);
+    if std::fs::symlink_metadata(&marker).is_ok() {
+        let gone = match std::fs::remove_file(&draft) {
+            Ok(()) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
+        if gone && std::fs::remove_file(&marker).is_ok() {
+            let _ = crate::paths::sync_dir(drafts);
         }
-        Err(e) => return Err(e),
+    } else {
+        match std::fs::read(&draft) {
+            Ok(bytes) if draft_text(&String::from_utf8_lossy(&bytes)).is_empty() => {
+                let _ = std::fs::remove_file(&draft);
+                let _ = crate::paths::sync_dir(drafts);
+            }
+            Ok(_) => {
+                let claim = claim_path(drafts, udid);
+                match std::fs::rename(&draft, &claim).and_then(|()| crate::paths::sync_dir(drafts)) {
+                    Ok(()) => {}
+                    Err(e) if std::fs::symlink_metadata(&draft).is_ok() => {
+                        out.push(Recovered { path: draft.clone(), error: Some(e.to_string()) });
+                    }
+                    Err(_) => {}
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => out.push(Recovered { path: draft.clone(), error: Some(e.to_string()) }),
+        }
     }
-    crate::paths::write_atomic_private(path, text.as_bytes())
+    let mut claims: Vec<PathBuf> = std::fs::read_dir(drafts)
+        .map(|rd| {
+            rd.flatten().filter(|e| is_claim_of(&e.file_name().to_string_lossy(), udid)).map(|e| e.path()).collect()
+        })
+        .unwrap_or_default();
+    claims.sort();
+    for claim in claims {
+        let r = publish_claim(&claim, scripts).and_then(|path| {
+            std::fs::remove_file(&claim)?;
+            crate::paths::sync_dir(drafts)?;
+            Ok(path)
+        });
+        match r {
+            Ok(Some(path)) => {
+                crate::log::line(&format!("a recording left behind was saved: {}", path.display()));
+                out.push(Recovered { path, error: None });
+            }
+            Ok(None) => {}
+            Err(e) => {
+                crate::log::line(&format!("a recording left behind was not saved: {}: {e}", claim.display()));
+                out.push(Recovered { path: claim, error: Some(e.to_string()) });
+            }
+        }
+    }
+    out
+}
+
+/// Publish one claimed draft; `None` when it held no script.
+fn publish_claim(claim: &Path, scripts: &Path) -> std::io::Result<Option<PathBuf>> {
+    let content = std::fs::read_to_string(claim)?;
+    let (name, text) = content.split_once('\n').unwrap_or(("", ""));
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if !name.is_empty() {
+        let target = script_path(scripts, name);
+        if std::fs::read(&target).is_ok_and(|now| now == text.as_bytes()) {
+            return Ok(Some(target));
+        }
+        match publish_new(scripts, name, text) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            other => return other.map(Some),
+        }
+    }
+    for _ in 0..100 {
+        match publish_new(scripts, &free_name(scripts), text) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            other => return other.map(Some),
+        }
+    }
+    Err(std::io::Error::other("no free name for the script"))
+}
+
+/// Put `text` at `<dir>/<name>.js` as a new private file, never over
+/// anything there (`AlreadyExists`): a private temp file of a short fixed
+/// length name in `dir`, synced, linked or renamed to the target without
+/// replacing, then the folder synced.
+fn publish_new(dir: &Path, name: &str, text: &str) -> std::io::Result<PathBuf> {
+    let target = script_path(dir, name);
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".rec-{}.tmp", crate::paths::hex32()));
+    let result = (|| {
+        let mut f = crate::paths::create_private_new(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        crate::paths::set_mode(&tmp, 0o600)?;
+        crate::video::mp4::publish(&tmp, &target)?;
+        crate::paths::sync_dir(dir)
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    result.map(|()| target)
 }
 
 fn write_failed(path: &Path, e: &std::io::Error) -> Fail {
@@ -387,22 +628,4 @@ fn free_name(dir: &Path) -> String {
         name = format!("{base}-{n}");
     }
     name
-}
-
-/// Write `<dir>/<name>.js` as a new private file; never over an existing one.
-fn save_new(dir: &Path, name: &str, text: &str) -> Res<PathBuf> {
-    let path = script_path(dir, name);
-    let fail = |e: std::io::Error| write_failed(&path, &e);
-    std::fs::create_dir_all(dir).map_err(fail)?;
-    let mut file = match crate::paths::create_private_new(&path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(taken(dir, name)),
-        Err(e) => return Err(fail(e)),
-    };
-    if let Err(e) = file.write_all(text.as_bytes()).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ = std::fs::remove_file(&path);
-        return Err(fail(e));
-    }
-    Ok(path)
 }
