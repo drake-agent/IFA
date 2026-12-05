@@ -67,7 +67,26 @@ pub fn accept_part(part: &Path, target: &Path, name: &str, want: &str) -> Result
         let _ = std::fs::remove_file(part);
         return Err(format!("{name}: checksum {got} does not match {want}"));
     }
-    std::fs::rename(part, target).map_err(|e| format!("{name}: {e}"))
+    match std::fs::rename(part, target) {
+        Ok(()) => Ok(()),
+        // Another daemon may have published the same verified file first (Windows refuses to replace a file that
+        // is open); a target that already has the right hash is as good as our own.
+        Err(_) if sha256_file(target).ok().as_deref() == Some(want) => {
+            let _ = std::fs::remove_file(part);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(part);
+            Err(format!("{name}: {e}"))
+        }
+    }
+}
+
+/// A working-file path of its own for one download, so daemons of several phones fetching at once never share one.
+fn part_path(dir: &Path, name: &str) -> std::path::PathBuf {
+    let nanos =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+    dir.join(format!("{name}.{}-{nanos}.part", std::process::id()))
 }
 
 /// Download the pinned image into `dir` (files already right are kept).
@@ -82,7 +101,7 @@ pub async fn fetch_into(dir: &Path) -> Result<(), String> {
         if good.as_deref() == Some(*want) {
             continue;
         }
-        let part = dir.join(format!("{name}.part"));
+        let part = part_path(dir, name);
         let status = tokio::process::Command::new("curl")
             .args(["--fail", "--silent", "--show-error", "--location", "--retry", "2", "--output"])
             .arg(&part)
@@ -303,6 +322,23 @@ mod tests {
             pick_identity(&manifest, 1, 2).unwrap_err(),
             "no Xcode developer disk image on this computer matches this phone model"
         );
+    }
+
+    #[test]
+    fn two_downloads_of_one_file_never_share_a_working_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (part_path(dir.path(), "Image.dmg"), part_path(dir.path(), "Image.dmg"));
+        assert_ne!(a, b);
+        let want = {
+            std::fs::write(&a, b"same bytes").unwrap();
+            sha256_file(&a).unwrap()
+        };
+        std::fs::write(&b, b"same bytes").unwrap();
+        let target = dir.path().join("Image.dmg");
+        accept_part(&a, &target, "Image.dmg", &want).unwrap();
+        accept_part(&b, &target, "Image.dmg", &want).unwrap();
+        assert_eq!(sha256_file(&target).unwrap(), want);
+        assert!(!a.exists() && !b.exists());
     }
 
     #[test]
