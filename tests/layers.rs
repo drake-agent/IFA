@@ -15,11 +15,11 @@ use source::{File, library, paths};
 /// Top to bottom. A top-level module (a file in src/ or a folder) sits in
 /// exactly one layer.
 const LAYERS: &[(&str, &[&str])] = &[
-    ("surfaces", &["main", "cli", "client", "daemon", "mcp", "script", "batch", "human"]),
+    ("surfaces", &["main", "cli", "client", "daemon", "mcp", "script", "batch", "human", "viewer"]),
     ("commands", &["registry"]),
     ("handlers", &["actions", "typing", "dnd", "listread", "doctor", "diagnose", "devices", "connect", "scripts"]),
     ("context", &["ctx"]),
-    ("streams", &["syslog", "record"]),
+    ("streams", &["syslog", "record", "view"]),
     ("device", &["device", "video", "ddi"]),
     ("reading", &["ax", "selector", "geometry", "guard", "keys"]),
     ("model", &["model"]),

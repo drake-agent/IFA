@@ -15,7 +15,7 @@ localized.
 Structure facts that must hold:
 
 - `ifa --help` lists the commands in this order: `devices`, `connect`, `diagnose`, `setup`, `doctor`, `read`, `find`,
-  `tap`, `swipe`, `pinch`, `scroll`, `type`, `key`, `button`, `launch`, `apps`, `screenshot`, `record`, `batch`,
+  `tap`, `swipe`, `pinch`, `scroll`, `type`, `key`, `button`, `launch`, `apps`, `screenshot`, `record`, `view`, `batch`,
   `script`, `run`, `scripts`, `mcp`, `dnd`, `syslog`, `stop`, then the parser's own `help`.
 - Hidden commands (not listed, still accepted): `daemon`, `debug <COMMAND>`.
 - Top level has `-h, --help` and `-V, --version`. Subcommands have `-h, --help` only.
@@ -58,6 +58,7 @@ Phone column: **no** = runs without selecting a phone; **CLI** = selects a phone
 | `apps` | — | — | daemon |
 | `screenshot` | — | `-o, --output <OUTPUT>` (path, none) | daemon |
 | `record` | `<ACTION>` (`start`/`stop`/`status`) | `-o, --output <OUTPUT>` (path, none); `--display <DISPLAY>` (i64, none) | daemon |
+| `view` | — | `--port <PORT>` (u16, default 0 = any free port, shown as `[default: 0]`); `--display <DISPLAY>` (i64, none) | CLI (serves a page on 127.0.0.1 until Ctrl-C; opens `view` streams on the daemon, `view.md`) |
 | `batch` | `<FILE>` (path or `-` for stdin) | — | daemon |
 | `script` | `<FILE>` (path or `-` for stdin) | `--arg <K=V>` (repeatable string) | daemon |
 | `run` | `<NAME>` | `--arg <K=V>` (repeatable string) | daemon (request kind `script`) |
@@ -164,7 +165,12 @@ Selects the phone first (a selection failure prints the JSON envelope and exits 
 stdio until stdin closes; tool calls go through the same daemon as the CLI. Exit 0 on a clean end; on an error it
 writes `ifa mcp: <error>` to stderr and exits 1. `--tools read,find,run` limits the offered tools. See `mcp.md`.
 
-### 3.7 Hidden commands
+### 3.7 `view`
+
+Selects the phone, listens on 127.0.0.1, prints one result with the page's `url` and serves until Ctrl-C (exit 0).
+A port it cannot listen on fails with `listen_failed` (exit 1). Everything else is in `view.md`.
+
+### 3.8 Hidden commands
 
 - `daemon` — runs the resident process for the selected phone (`daemon.md`). Exit 0 on a normal end. On a start
   failure it writes `ifa daemon: <error>` to stderr and exits 1.

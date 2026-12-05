@@ -65,7 +65,8 @@ daemon (syslog capture buffer, a recording) ends with it, with the reason
 ## 4. Wire contract
 
 One connection carries **one request line and one reply line**, then both sides close. Lines are UTF-8 JSON objects
-terminated by `\n` (the JSON itself contains no raw newline).
+terminated by `\n` (the JSON itself contains no raw newline). The one exception is `view` (`view.md` §4): after its
+reply line the daemon keeps writing records on the same connection until the view ends.
 
 Request:
 
@@ -84,7 +85,7 @@ Reply: a result envelope as in `cli.md` §4.1, except `ping`.
 | `ping` | `{"ok": true, "build": <daemon stamp>, "pid": <int>, "udid": <str>}` (no envelope); answered at once even while another command runs |
 | `shutdown` | waits for the command in flight, replies `{"ok": true}`, then exits 0 (section 7) |
 | any other name with a different build | `daemon_outdated` (3.1) |
-| `status` | session state: `udid`, `connection`, `tunnel` (bool), `accessibility` (bool: subscription open), `input_session` (bool), `connects` (int), `ax_restarts` (int), `capture` (syslog state), `recording` (recording state or null), `pid`, `build` |
+| `status` | session state: `udid`, `connection`, `tunnel` (bool), `accessibility` (bool: subscription open), `input_session` (bool), `connects` (int), `ax_restarts` (int), `capture` (syslog state), `recording` (recording state or null), `views` (int: open live views, `view.md`), `pid`, `build` |
 | `debug_drop_tunnel` | only when the daemon's env has `IFA_DEBUG=1`: closes the tunnel under the open connections (as a pulled cable would) and replies `{closed: bool}`; otherwise it is an unknown command |
 | `debug_media_status` | only with `IFA_DEBUG=1`: asks the phone about its media streams on a new connection and replies `{status: <text>}`; otherwise unknown |
 | a command of the registry (section 5) | its result |
@@ -111,6 +112,7 @@ Absent CLI options are sent as JSON `null`. The CLI builds these; MCP builds the
 | `apps` | `null` |
 | `screenshot` | `{path: <absolute path>}` |
 | `record` | `{action: str, path: <absolute path>|null, display: int|null}` |
+| `view` | `{display: int|null}`; the reply is followed by records (`view.md` §4) |
 | `dnd` | `{action: str}` |
 | `syslog` | `{action, process: [str]|null, app: [str]|null, pid, level, output: <absolute path>|null, max_mb, buffer_entries, buffer_mb, after, grep, max}` (empty lists are sent as null) |
 | `doctor` | `{no_touch_test: bool, fix_wifi: bool}` (`setup` sends `{fix_wifi}` only) |
@@ -131,7 +133,7 @@ Each command has a budget: the longest the daemon lets one request run. The auth
 | 600 s | `batch` |
 | 900 s | `script` (the longest script time, 840 s, plus 60 s, so a script stops itself first; see `[script] timeout_secs`) |
 | 120 s | `doctor` |
-| 90 s (default) | every other name: `ping`, `shutdown`, `read`, `find`, `tap`, `swipe`, `pinch`, `scroll`, `type`, `key`, `button`, `launch`, `apps`, `screenshot`, `dnd`, `syslog`, `record`, `status`, `debug_drop_tunnel`, `debug_media_status`, and any unknown name |
+| 90 s (default) | every other name: `ping`, `shutdown`, `read`, `find`, `tap`, `swipe`, `pinch`, `scroll`, `type`, `key`, `button`, `launch`, `apps`, `screenshot`, `dnd`, `syslog`, `record`, `view`, `status`, `debug_drop_tunnel`, `debug_media_status`, and any unknown name |
 
 When a command passes its budget, the daemon abandons it and **resets the session**: tunnel, accessibility and input
 connections are dropped (a syslog capture and a recording end, with a reason that starts
@@ -176,10 +178,11 @@ Every 5 s the daemon runs housekeeping, **only if no command holds the session**
 - close the input session when unused for more than `[daemon] input_idle_secs` (default 120 s);
 - stop media streams left on the phone by an earlier killed daemon (`media.md`);
 - **idle exit**: when the time since the last request is more than `max(idle_exit_secs, 30)` seconds (default 1800),
-  and no recording holds the daemon, it ends a capture/recording with the reason
+  and no recording or live view holds the daemon, it ends a capture/recording with the reason
   `the daemon exited after its idle time`, closes the session, removes socket and pid file, logs `idle, exiting` and
   exits 0. A running recording holds the daemon (it ends itself at `record_max_secs`). A recording that ended on its
-  own and was not yet reported holds the daemon for one more idle period. A syslog capture does not hold it.
+  own and was not yet reported holds the daemon for one more idle period. An open live view holds it (`view.md` §4.4);
+  the end of a view counts as a request for the idle clock. A syslog capture does not hold it.
 
 After every command: if `input_idle_secs = 0`, the input session is closed right away (the phone shows screen sharing
 only while input is sent, at 3 to 4 s more per input); abandoned connections are cleaned up.
@@ -196,8 +199,8 @@ re-sent by the daemon.
   lock).
 - `ping` never waits for the lock.
 - `shutdown` waits for the command in flight.
-- Long-lived work that runs *between* commands (a recording, a syslog capture) lives in the daemon and does not block
-  other commands; see `media.md`, `syslog.md`.
+- Long-lived work that runs *between* commands (a recording, a syslog capture, a live view) lives in the daemon and
+  does not block other commands; see `media.md`, `syslog.md`.
 - A script runs inside one `script` request; its calls are executed by the daemon in that request, not as new
   requests, so they do not queue behind other clients mid-script.
 
@@ -234,7 +237,7 @@ Request payloads, screen contents and pairing records are never written to the l
 5. After replacing the `ifa` binary, `ifa read` stops the old daemon and the reply comes from a new pid.
 6. `{"build":<ok>,"cmd":"no_such_command"}` → `invalid_argument`, ``unknown command `no_such_command` ``.
 7. `debug_drop_tunnel` without `IFA_DEBUG=1` in the daemon's env → unknown command.
-8. The budget of each name equals `acceptance-data/daemon_budget.txt` line by line (24 lines, `no_such_command 90s`).
+8. The budget of each name equals `acceptance-data/daemon_budget.txt` line by line (25 lines, `no_such_command 90s`).
 9. A fake daemon that reads one request and closes: the CLI prints `daemon_connection_lost`, `unknown`, exit 2, and no
    second connection arrives within 100 ms.
 10. A fake daemon that never replies to `read`: after 190 s the CLI prints `daemon_timeout` with

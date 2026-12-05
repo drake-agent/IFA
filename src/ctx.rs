@@ -20,6 +20,7 @@ pub struct Ctx {
     pub session: Session,
     pub capture: crate::syslog::Capture,
     pub recorder: crate::record::Slot,
+    pub viewers: crate::view::stream::Viewers,
 }
 
 impl Ctx {
@@ -30,6 +31,7 @@ impl Ctx {
             session,
             capture: crate::syslog::Capture::default(),
             recorder: crate::record::Slot::default(),
+            viewers: crate::view::stream::Viewers::default(),
         }
     }
 
@@ -45,6 +47,7 @@ impl Ctx {
             if dropped(self.recorder.tunnel()) {
                 self.recorder.end(&mut self.session, &why).await;
             }
+            self.viewers.end_dropped(reset.tunnel, &why);
         }
     }
 
@@ -52,6 +55,7 @@ impl Ctx {
     pub async fn tick(&mut self) {
         self.after_reset().await;
         self.recorder.tick(&mut self.session, &self.config).await;
+        self.viewers.tick(&mut self.session).await;
         self.session.tick().await;
         self.after_reset().await;
     }
@@ -74,7 +78,7 @@ impl Ctx {
 
     /// Whether something keeps the daemon from exiting for idleness.
     pub fn holds_daemon(&self) -> bool {
-        self.recorder.holds_daemon()
+        self.recorder.holds_daemon() || self.viewers.holds()
     }
 
     /// End capture and recording before the daemon exits.
@@ -82,6 +86,7 @@ impl Ctx {
         self.capture.end(reason).await;
         self.capture.wait_reset().await;
         self.recorder.end(&mut self.session, reason).await;
+        self.viewers.end_all(reason);
         self.session.shutdown().await;
     }
 }
