@@ -1,0 +1,218 @@
+# IFA App API — 쿠팡 · 토스 · 카카오톡
+
+PhoneUse 스타일의 **실제 아이폰 기반 App API**입니다.
+IFA의 QuickJS 레시피(빠른 경로) + 선택적 AI fallback + 머니 가드를 조합해, 봇 차단 없이 **쿠팡 / 토스 / 카카오톡**을 구조화된 JSON API로 다룹니다.
+
+## 구성
+
+- **`recipes/`** — `ifa script` / `ifa run` / MCP `ifa_run`에서 바로 실행되는 QuickJS 레시피 10종
+  - 쿠팡(읽기 전용): `coupang-search.js`, `coupang-product.js`, `coupang-orders.js`
+  - 토스(읽기 전용): `toss-accounts.js`, `toss-transactions.js`
+  - 카카오톡(읽기 + 2단계 확인 전송): `kakao-chats.js`, `kakao-read.js`, `kakao-send-prepare.js`, `kakao-send-confirm.js`, `kakao-send-cancel.js`
+- **`server.mjs`** — 의존성 0개(Node 22 내장 `node:http`) REST API 서버 (`127.0.0.1:8787`)
+  - 폰별(`udid`) 직렬 큐 + 비동기 `callId` 폴링 (`GET /v1/apps/calls/:callId`, `waitMs`)
+  - 카카오톡 2단계 확인 토큰 스토어 (단일 사용, TTL 만료, 동시 중복 전송 방지)
+  - 선택적 AI fallback (`APP_API_AI_FALLBACK_CMD`) 및 읽기 전용 `/v1/apps/:app/ask`
+- **`kakao-send.mjs`** — 터미널에서 미리보기 확인 후 `[y/N]` 승인으로 카톡 전송하는 CLI 도우미
+
+---
+
+## 1. 레시피 설치 (`ifa run` / MCP `ifa_run`에서 바로 쓰기)
+
+```bash
+./app-api/install-recipes.sh
+ifa scripts
+```
+
+설치 후 바로 실행 예시:
+
+```bash
+ifa run coupang-search --arg query="생수 2L" --arg limit=5
+ifa run toss-accounts
+ifa run kakao-chats --arg limit=10
+ifa run kakao-read --arg room="엄마" --arg limit=10
+```
+
+---
+
+## 2. 카카오톡 '보내기' 안전 설정 (`config.toml`)
+
+카카오톡의 전송 버튼이 `"전송"`이면 기본 설정에서도 동작하지만, iOS 버전/언어에 따라 `"보내기"` 또는 `"Send"`로 표시되면 IFA 머니 가드가 기본적으로 차단합니다.
+
+`~/.config/ifa/config.toml`에 아래 옵션을 **직접 추가**한 뒤 `ifa stop`으로 데몬을 재시작하세요:
+
+```toml
+[guard]
+allow_chat_send_apps = ["com.iwilab.KakaoTalk", "카카오톡"]
+```
+
+**안전 보장:**
+- `allow_chat_send_apps`는 금융앱이 아닌 지정 메신저에서 순수 채팅 전송 버튼(`보내기` / `Send`)만 허용합니다.
+- **카카오톡 안에서 카카오페이 송금·결제·선물하기·금액(`원`) 화면이 열려 있으면 자동으로 다시 차단**됩니다.
+- 쿠팡의 `구매`·`결제`·`주문하기`, 토스의 `송금`·`확인`·키패드 차단은 그대로 유지됩니다.
+
+---
+
+## 3. HTTP App API 서버 실행
+
+```bash
+node app-api/server.mjs
+# 옵션 환경변수:
+#   APP_API_HOST=127.0.0.1            # 127.0.0.1 외 바인딩 시 APP_API_TOKEN 필수
+#   APP_API_PORT=8787
+#   APP_API_TOKEN=my-secret-token     # 설정 시 Authorization: Bearer <token> 필수
+#   APP_API_CONFIRM_TOKEN=human-only  # 설정 시 /confirm 호출에 별도 X-Confirm-Token 필수 (에이전트 자가승인 차단)
+#   IFA_BIN=/path/to/ifa
+#   APP_API_AI_FALLBACK_CMD="..."     # 레시피 실패 또는 /ask용 AI fallback 커맨드
+```
+
+### 쿠팡 (읽기 전용)
+
+```bash
+curl -sS -X POST http://127.0.0.1:8787/v1/apps/coupang/search \
+  -H "Content-Type: application/json" \
+  -d '{"query":"무선 마우스","limit":5}'
+
+curl -sS -X POST http://127.0.0.1:8787/v1/apps/coupang/product-details \
+  -H "Content-Type: application/json" \
+  -d '{"query":"무선 마우스","position":1}'
+
+curl -sS -X POST http://127.0.0.1:8787/v1/apps/coupang/orders \
+  -H "Content-Type: application/json" \
+  -d '{"limit":10}'
+```
+
+### 토스 (읽기 전용)
+
+```bash
+curl -sS -X POST http://127.0.0.1:8787/v1/apps/toss/accounts \
+  -H "Content-Type: application/json" \
+  -d '{}'
+
+curl -sS -X POST http://127.0.0.1:8787/v1/apps/toss/transactions \
+  -H "Content-Type: application/json" \
+  -d '{"account":"소비","limit":15}'
+```
+
+### 카카오톡 읽기 + 2단계 확인 전송
+
+**읽기:**
+
+```bash
+curl -sS -X POST http://127.0.0.1:8787/v1/apps/kakao/chats \
+  -H "Content-Type: application/json" \
+  -d '{"limit":10}'
+
+curl -sS -X POST http://127.0.0.1:8787/v1/apps/kakao/read \
+  -H "Content-Type: application/json" \
+  -d '{"room":"엄마","limit":10}'
+```
+
+**보내기 — 1단계 (준비 & 확인 요청, 보내기 UI를 열지 않음):**
+
+`stage` 기본값은 `"verify"`입니다. 채팅방 헤더와 최근 대화만 읽기 전용으로 확인하고 **입력창/보내기 기능을 열지 않은 채** `confirmationId`를 반환합니다. (`"preview_only"`는 폰도 건드리지 않고 내용만 먼저 확인, `"draft"`는 입력창에 초안만 입력 후 정지)
+
+```bash
+curl -sS -X POST http://127.0.0.1:8787/v1/apps/kakao/send \
+  -H "Content-Type: application/json" \
+  -d '{"room":"엄마","message":"지금 출발해요","stage":"verify"}'
+```
+
+**보내기 — 2단계 (사용자 승인 후 실제 전송 또는 취소):**
+
+```bash
+# 승인 & 전송 (1회용 토큰, approve: true + 방 이름 + 메시지 정확히 일치해야 실행)
+curl -sS -X POST http://127.0.0.1:8787/v1/apps/kakao/confirmations/<confirmationId>/confirm \
+  -H "Content-Type: application/json" \
+  -H "X-Confirm-Token: $APP_API_CONFIRM_TOKEN" \
+  -d '{"approve":true,"expectedRoom":"엄마","expectedMessage":"지금 출발해요"}'
+
+# 취소 (draft 단계였다면 입력창 초안도 비움)
+curl -sS -X POST http://127.0.0.1:8787/v1/apps/kakao/confirmations/<confirmationId>/cancel \
+  -H "Content-Type: application/json" \
+  -d '{}'
+```
+
+**터미널 대화형 도우미:**
+
+```bash
+node app-api/kakao-send.mjs --room "엄마" --message "지금 출발해요"
+```
+
+---
+
+## 4. Set-of-Mark (`--som`) + `@eN` 타깃팅 + 사람 개입(`pause`/`resume`)
+
+`agent-iphone` 스타일로 **iOS 접근성 트리 + macOS Apple Vision 한/영 OCR(또는 커스텀 `IFA_SOM_VISION_CMD` 사이드카)**을 공간 결합해 화면에 `0001..00NN` (`@e1..@eN`) 번호 박스를 오버레이하고, 번호로 바로 탭/입력할 수 있습니다.
+
+- **파란 박스 (`0001 BTN`)**: 일반 AX 컨트롤/텍스트
+- **청록/보라 박스 (`0008 OCR` / `ax+vision`)**: 접근성 라벨이 없어 OCR/Vision이 보강·발견한 요소
+- **빨간 박스 (`0012 GUARD`)**: IFA 머니 가드 대상(송금·결제·구매 등) — 에이전트가 탭 시도 전 미리 확인 및 1차 차단
+
+### CLI로 바로 쓰기
+
+```bash
+# 0) OCR/Vision 환경 점검 (Tesseract kor / RapidOCR / Apple Vision)
+./app-api/som/setup-ocr.sh
+
+# 1) 화면 관찰 + OCR + 텍스트 없는 아이콘 탐지 + SoM 오버레이 PNG 저장
+node app-api/som-cli.mjs observe --som --ocr --icons --out /tmp/screen-som.png
+
+# 2) 번호(@e4 또는 0004)로 탭하고 바로 재관찰
+node app-api/som-cli.mjs tap @e4 --observe-after --som --icons
+
+# 3) 입력창(@e3)에 검색어 입력 후 재관찰
+node app-api/som-cli.mjs type @e3 "생수 2L" --submit --observe-after --som
+
+# 4) Face ID / 암호 해제 대기 후 SoM 관찰
+node app-api/som-cli.mjs wait-auth --timeout 30000 --som
+```
+
+### MCP 서버로 바로 붙이기 (Claude Code / T3 Code / Codex)
+
+`app-api/mcp-server.mjs`는 SoM(`som_observe`가 **인라인 PNG 이미지**까지 함께 반환) + 쿠팡/토스/카톡 레시피 + `device_pause`/`resume` 18개 툴을 stdio MCP로 제공합니다.
+
+```bash
+claude mcp add ifa-apps -- node /절대경로/app-api/mcp-server.mjs
+```
+
+- `kakao_send_confirm`은 AI 자가 승인을 막기 위해 **기본 비활성화**되어 있으며, `APP_API_CONFIRM_TOKEN` 환경변수를 설정한 경우에만 해당 `confirm_token`으로 승인 실행할 수 있습니다.
+
+### HTTP API 엔드포인트
+
+```bash
+# 1) SoM 관찰
+curl -sS -X POST http://127.0.0.1:8787/v1/som/observe \
+  -H "Content-Type: application/json" \
+  -d '{"som":true,"ocr":true}'
+
+# 2) @e4 탭 + 자동 재관찰
+curl -sS -X POST http://127.0.0.1:8787/v1/som/tap \
+  -H "Content-Type: application/json" \
+  -d '{"target":"@e4","observeAfter":true,"som":true}'
+
+# 3) 사람 제어 전환 (Face ID / OTP / 직접 조작 시 일시 정지 & 재개)
+curl -sS -X POST http://127.0.0.1:8787/v1/devices/default/pause -d '{"reason":"Face ID 인증 중"}'
+curl -sS -X POST http://127.0.0.1:8787/v1/devices/default/resume -d '{}'
+```
+
+---
+
+## 5. 아이폰 연결 후 화면 셀렉터 보정
+
+앱 버전이나 OS 언어에 따라 접근성 레이블이 다를 수 있습니다. 아이폰을 연결한 뒤:
+
+```bash
+ifa devices
+ifa read --full
+```
+
+출력된 요소의 `label` / `role` / `frame`을 보고 필요하면 `app-api/recipes/*.js`의 셀렉터나 정규식만 조정하면 됩니다.
+
+---
+
+## 5. 테스트 실행
+
+```bash
+node --test app-api/test/*.test.mjs
+```
