@@ -143,7 +143,7 @@ node app-api/kakao-send.mjs --room "엄마" --message "지금 출발해요"
 
 ## 4. Set-of-Mark (`--som`) + `@eN` 타깃팅 + 사람 개입(`pause`/`resume`)
 
-`agent-iphone` 스타일로 **iOS 접근성 트리 + macOS Apple Vision 한/영 OCR(또는 커스텀 `IFA_SOM_VISION_CMD` 사이드카)**을 공간 결합해 화면에 `0001..00NN` (`@e1..@eN`) 번호 박스를 오버레이하고, 번호로 바로 탭/입력할 수 있습니다.
+`agent-iphone` 스타일로 **iOS 접근성 트리 + OCR(`Apple Vision` 우선 → `PaddleOCR` 한국어 PP-OCRv5 ONNX → `Tesseract` 폴백) + 텍스트 없는 아이콘 탐지**를 공간 결합해 화면에 `0001..00NN` (`@e1..@eN`) 번호 박스를 오버레이하고, 번호로 바로 탭/입력할 수 있습니다.
 
 - **파란 박스 (`0001 BTN`)**: 일반 AX 컨트롤/텍스트
 - **청록/보라 박스 (`0008 OCR` / `ax+vision`)**: 접근성 라벨이 없어 OCR/Vision이 보강·발견한 요소
@@ -152,7 +152,7 @@ node app-api/kakao-send.mjs --room "엄마" --message "지금 출발해요"
 ### CLI로 바로 쓰기
 
 ```bash
-# 0) OCR/Vision 환경 점검 (Tesseract kor / RapidOCR / Apple Vision)
+# 0) OCR/Vision 환경 점검 (Apple Vision -> PaddleOCR Korean -> Tesseract)
 ./app-api/som/setup-ocr.sh
 
 # 1) 화면 관찰 + OCR + 텍스트 없는 아이콘 탐지 + SoM 오버레이 PNG 저장

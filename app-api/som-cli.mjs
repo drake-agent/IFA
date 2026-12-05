@@ -82,7 +82,7 @@ function parseCli(argv) {
 
 function usage() {
   console.error(`Usage:
-  node app-api/som-cli.mjs observe [--som] [--ocr] [--icons] [--vision-mode auto|rapidocr|tesseract|apple-vision] [--out <file.png>] [--udid <UDID>]
+  node app-api/som-cli.mjs observe [--som] [--ocr] [--icons] [--vision-mode auto|apple-vision|paddleocr|tesseract] [--out <file.png>] [--udid <UDID>]
   node app-api/som-cli.mjs tap <@eN|000N> [--observe-after] [--som] [--ocr] [--icons] [--udid <UDID>]
   node app-api/som-cli.mjs type <@eN|000N> <text> [--clear] [--submit] [--observe-after] [--som]
   node app-api/som-cli.mjs scroll <up|down> [--observe-after] [--som] [--ocr]

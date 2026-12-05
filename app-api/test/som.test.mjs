@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildSomMarks, parseMarkRef } from '../lib/som.mjs';
 import { renderSomImage } from '../lib/som-render.mjs';
-import { detectVisionElements } from '../lib/som-vision.mjs';
+import { detectVisionElements, resetVisionBackendCache, shutdownVisionSidecar } from '../lib/som-vision.mjs';
 import { createAppApiServer } from '../lib/http.mjs';
 
 async function startTestServer(options = {}) {
@@ -292,5 +292,63 @@ test('HTTP /v1/som/* endpoints handle observe, @eN tap with observeAfter, guarde
     assert.equal(stale.body.error.code, 'snapshot_mismatch');
   } finally {
     await srv.close();
+  }
+});
+
+test('auto OCR chain tries Apple Vision first then falls back to PaddleOCR/Tesseract cleanly', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const dir = mkdtempSync(join(tmpdir(), 'ifa-som-chain-'));
+  try {
+    const shotPng = join(dir, 'dark-ui.png');
+    execFileSync('python3', [
+      '-c',
+      `
+from PIL import Image, ImageDraw, ImageFont
+img = Image.new("RGB", (720, 220), (20, 24, 34))
+d = ImageDraw.Draw(img)
+font = None
+for fp in ("/System/Library/Fonts/AppleSDGothicNeo.ttc", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"):
+    try:
+        font = ImageFont.truetype(fp, 42)
+        break
+    except Exception:
+        pass
+d.text((32, 40), "AppleCare 보증 만료", fill=(245, 248, 255), font=font)
+d.text((32, 125), "Coupang 19,900", fill=(255, 210, 90), font=font)
+img.save(${JSON.stringify(shotPng)}, format="PNG")
+`,
+    ]);
+
+    resetVisionBackendCache();
+    // Auto mode: tries Apple Vision first on macOS (fast timeout), then PaddleOCR -> Tesseract.
+    const vis = await detectVisionElements({
+      imagePath: shotPng,
+      screen: { width: 360, height: 110 },
+      mode: 'auto',
+      ocr: true,
+      icons: false,
+      appleVisionTimeoutMs: 1200,
+    });
+    assert.match(vis.ocrBackend, /^(apple-vision|paddleocr:|rapidocr|tesseract:)/);
+    assert.ok(vis.detections.length > 0, `Expected detections from ${vis.ocrBackend}`);
+    const joined = vis.detections.map((d) => d.text).join(' ');
+    assert.match(joined, /AppleCare|Coupang|19,900/);
+
+    // Second warm call should reuse cached sidecar/cooldown quickly.
+    const t0 = Date.now();
+    const vis2 = await detectVisionElements({
+      imagePath: shotPng,
+      screen: { width: 360, height: 110 },
+      mode: 'auto',
+      ocr: true,
+      icons: false,
+      appleVisionTimeoutMs: 1200,
+    });
+    const warmMs = Date.now() - t0;
+    assert.equal(vis2.ocrBackend, vis.ocrBackend);
+    assert.ok(warmMs < 4000, `Expected warm OCR call < 4000ms, got ${warmMs}ms`);
+  } finally {
+    shutdownVisionSidecar();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

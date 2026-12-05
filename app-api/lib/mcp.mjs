@@ -16,9 +16,9 @@ export const MCP_TOOLS = [
       properties: {
         udid: { type: 'string' },
         som: { type: 'boolean', description: 'Render annotated PNG overlay (default true).' },
-        ocr: { type: 'boolean', description: 'Run OCR fusion (RapidOCR/Tesseract/Apple Vision).' },
+        ocr: { type: 'boolean', description: 'Run OCR fusion (Apple Vision -> PaddleOCR -> Tesseract).' },
         icons: { type: 'boolean', description: 'Detect textless UI icons missing from AX tree.' },
-        vision_mode: { type: 'string', enum: ['auto', 'rapidocr', 'tesseract', 'apple-vision', 'icons', 'none'] },
+        vision_mode: { type: 'string', enum: ['auto', 'apple-vision', 'paddleocr', 'rapidocr', 'tesseract', 'icons', 'none'] },
         include_image: { type: 'boolean', description: 'Attach annotated PNG inline (default true).' },
         max_marks: { type: 'integer', minimum: 1, maximum: 200 },
       },

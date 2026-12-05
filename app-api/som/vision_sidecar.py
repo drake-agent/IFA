@@ -8,19 +8,22 @@ Reads JSON from stdin:
     "screen": { "width": 390, "height": 844 },
     "ocr": true,
     "icons": true,
-    "ocrBackend": "auto" | "rapidocr" | "tesseract" | "none"
+    "ocrBackend": "auto" | "paddleocr" | "rapidocr" | "tesseract" | "none",
+    "excludeBoxes": [{ "x": 0.1, "y": 0.2, "w": 0.3, "h": 0.05 }]
   }
 
 Outputs JSON to stdout:
   {
     "ok": true,
-    "ocrBackend": "rapidocr" | "tesseract:kor+eng" | "tesseract:eng" | "none",
+    "ocrBackend": "paddleocr:korean" | "rapidocr" | "tesseract:kor+eng" | "tesseract:eng" | "none",
     "iconBackend": "omniparser" | "pil-heuristic" | "none",
     "detections": [
       { "text": "...", "kind": "ocr" | "icon", "confidence": 0.95, "normFrame": { "x", "y", "w", "h" } }
     ]
   }
 """
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -30,36 +33,146 @@ from collections import deque
 from PIL import Image, ImageFilter
 
 
+def _append_poly_detection(detections, box, text, score, img_w: int, img_h: int):
+    text = str(text).strip()
+    score = float(score)
+    if not text or score < 0.35:
+        return
+    xs = [float(p[0]) for p in box]
+    ys = [float(p[1]) for p in box]
+    x1, x2 = max(0.0, min(xs)), min(float(img_w), max(xs))
+    y1, y2 = max(0.0, min(ys)), min(float(img_h), max(ys))
+    if x2 - x1 < 2 or y2 - y1 < 2:
+        return
+    detections.append({
+        "text": text,
+        "kind": "ocr",
+        "confidence": round(score, 3),
+        "normFrame": {
+            "x": round(x1 / img_w, 5),
+            "y": round(y1 / img_h, 5),
+            "w": round((x2 - x1) / img_w, 5),
+            "h": round((y2 - y1) / img_h, 5),
+        },
+    })
+
+
+_PADDLE_CACHE = {}
+
+
+def run_paddleocr(image_path: str, img_w: int, img_h: int):
+    """
+    Run PaddleOCR (Korean + English) locally.
+
+    Preference order:
+      1) `rapidocr` v3+ running official PaddleOCR PP-OCRv5/v4 Korean ONNX models (fast, lightweight).
+      2) Official `paddleocr` Python package (`PaddleOCR(lang='korean')`).
+    """
+    lang_pref = (os.environ.get("IFA_PADDLE_OCR_LANG") or "korean").strip().lower()
+
+    # 1) RapidOCR v3+ (PaddleOCR ONNX with native Korean PP-OCRv5/v4 recognition models)
+    try:
+        from rapidocr import RapidOCR, LangRec, ModelType, OCRVersion  # type: ignore
+
+        cache_key = ("rapidocr_v3", lang_pref)
+        cached = _PADDLE_CACHE.get(cache_key)
+        with contextlib.redirect_stdout(sys.stderr):
+            if cached is not None:
+                selected_ver, engine = cached
+            else:
+                lang_map = {
+                    "korean": getattr(LangRec, "KOREAN", None),
+                    "kor": getattr(LangRec, "KOREAN", None),
+                    "ko": getattr(LangRec, "KOREAN", None),
+                    "en": getattr(LangRec, "EN", None),
+                    "ch": getattr(LangRec, "CH", None),
+                }
+                lang_rec = lang_map.get(lang_pref) or getattr(LangRec, "KOREAN", None)
+                mobile_type = getattr(ModelType, "MOBILE", "mobile")
+                candidates = []
+                for ver_name in ("PPOCRV5", "PPOCRV4"):
+                    ver = getattr(OCRVersion, ver_name, None)
+                    if ver is not None:
+                        p = {
+                            "Global.use_cls": False,
+                            "Rec.ocr_version": ver,
+                            "Rec.model_type": mobile_type,
+                        }
+                        if lang_rec is not None:
+                            p["Rec.lang_type"] = lang_rec
+                        candidates.append((str(getattr(ver, "value", ver)).lower(), p))
+
+                engine = None
+                selected_ver = "ppocr"
+                for ver_label, params in candidates:
+                    try:
+                        engine = RapidOCR(params=params)
+                        selected_ver = ver_label
+                        break
+                    except Exception:
+                        continue
+                if engine is None:
+                    engine = RapidOCR(params={"Global.use_cls": False})
+                _PADDLE_CACHE[cache_key] = (selected_ver, engine)
+            res = engine(image_path)
+
+        detections = []
+        boxes = getattr(res, "boxes", None)
+        txts = getattr(res, "txts", None) or []
+        scores = getattr(res, "scores", None) or []
+        if boxes is not None and len(txts) > 0:
+            for box, text, score in zip(boxes, txts, scores):
+                _append_poly_detection(detections, box, text, score, img_w, img_h)
+        elif isinstance(res, tuple) and res and res[0]:
+            for item in res[0]:
+                _append_poly_detection(detections, item[0], item[1], item[2], img_w, img_h)
+        label = f"paddleocr:{lang_pref}:{selected_ver}"
+        return (label, detections)
+    except ImportError:
+        pass
+    except Exception as exc:
+        sys.stderr.write(f"[vision_sidecar] rapidocr(paddleocr) failed: {exc}\n")
+
+    # 2) Official `paddleocr` package fallback
+    try:
+        from paddleocr import PaddleOCR  # type: ignore
+
+        cache_key = ("paddleocr_pkg", lang_pref)
+        with contextlib.redirect_stdout(sys.stderr):
+            ocr = _PADDLE_CACHE.get(cache_key)
+            if ocr is None:
+                ocr = PaddleOCR(lang=lang_pref, use_angle_cls=False, show_log=False)
+                _PADDLE_CACHE[cache_key] = ocr
+            raw = ocr.ocr(image_path, cls=False)
+        detections = []
+        for page in raw or []:
+            for item in page or []:
+                if not item or len(item) < 2:
+                    continue
+                box = item[0]
+                rec = item[1]
+                if isinstance(rec, (list, tuple)) and len(rec) >= 2:
+                    _append_poly_detection(detections, box, rec[0], rec[1], img_w, img_h)
+        return (f"paddleocr:{lang_pref}", detections)
+    except ImportError:
+        return None
+    except Exception as exc:
+        sys.stderr.write(f"[vision_sidecar] paddleocr failed: {exc}\n")
+        return None
+
+
 def run_rapidocr(image_path: str, img_w: int, img_h: int):
     try:
         from rapidocr_onnxruntime import RapidOCR  # type: ignore
     except Exception:
         return None
-    engine = RapidOCR()
-    result, _ = engine(image_path)
+    with contextlib.redirect_stdout(sys.stderr):
+        engine = RapidOCR()
+        result, _ = engine(image_path)
     detections = []
     if result:
         for item in result:
-            box, text, score = item[0], str(item[1]).strip(), float(item[2])
-            if not text or score < 0.35:
-                continue
-            xs = [p[0] for p in box]
-            ys = [p[1] for p in box]
-            x1, x2 = max(0.0, min(xs)), min(float(img_w), max(xs))
-            y1, y2 = max(0.0, min(ys)), min(float(img_h), max(ys))
-            if x2 - x1 < 2 or y2 - y1 < 2:
-                continue
-            detections.append({
-                "text": text,
-                "kind": "ocr",
-                "confidence": round(score, 3),
-                "normFrame": {
-                    "x": round(x1 / img_w, 5),
-                    "y": round(y1 / img_h, 5),
-                    "w": round((x2 - x1) / img_w, 5),
-                    "h": round((y2 - y1) / img_h, 5),
-                },
-            })
+            _append_poly_detection(detections, item[0], item[1], item[2], img_w, img_h)
     return ("rapidocr", detections)
 
 
@@ -295,12 +408,10 @@ def detect_textless_icons_pil(img: Image.Image, sw: float, sh: float, ocr_boxes)
     return raw_icons[:40]
 
 
-def main():
-    spec = json.loads(sys.stdin.read() or "{}")
+def handle_request(spec: dict) -> dict:
     image_path = spec.get("imagePath")
     if not image_path or not os.path.exists(image_path):
-        sys.stdout.write(json.dumps({"ok": False, "error": "imagePath missing or not found"}) + "\n")
-        return
+        return {"ok": False, "error": "imagePath missing or not found"}
 
     screen = spec.get("screen") or {}
     sw = float(screen.get("width") or 390.0)
@@ -314,18 +425,20 @@ def main():
 
     detections = []
     ocr_backend = "none"
-    ocr_boxes = []
+    ocr_boxes = [b for b in (spec.get("excludeBoxes") or []) if isinstance(b, dict)]
 
     if want_ocr and ocr_backend_pref != "none":
         res = None
-        if ocr_backend_pref in ("auto", "rapidocr"):
+        if ocr_backend_pref in ("auto", "paddleocr"):
+            res = run_paddleocr(image_path, img_w, img_h)
+        if res is None and ocr_backend_pref in ("auto", "paddleocr", "rapidocr"):
             res = run_rapidocr(image_path, img_w, img_h)
         if res is None and ocr_backend_pref in ("auto", "tesseract"):
             res = run_tesseract(image_path, img_w, img_h)
         if res is not None:
             ocr_backend, ocr_dets = res
             detections.extend(ocr_dets)
-            ocr_boxes = [d["normFrame"] for d in ocr_dets]
+            ocr_boxes.extend(d["normFrame"] for d in ocr_dets)
 
     icon_backend = "none"
     if want_icons:
@@ -333,12 +446,31 @@ def main():
         icon_backend = "pil-heuristic"
         detections.extend(icon_dets)
 
-    sys.stdout.write(json.dumps({
+    return {
         "ok": True,
         "ocrBackend": ocr_backend,
         "iconBackend": icon_backend,
         "detections": detections,
-    }) + "\n")
+    }
+
+
+def main():
+    if "--serve" in sys.argv[1:]:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                spec = json.loads(line)
+                resp = handle_request(spec)
+            except Exception as exc:
+                resp = {"ok": False, "error": str(exc)}
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+        return
+
+    spec = json.loads(sys.stdin.read() or "{}")
+    sys.stdout.write(json.dumps(handle_request(spec)) + "\n")
 
 
 if __name__ == "__main__":
