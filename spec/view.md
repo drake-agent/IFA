@@ -21,7 +21,8 @@ codes, the messages marked **exact**, the record format of §5 and the HTTP rout
    `listen_failed` (`not_sent`, exit 1), message (exact form) `cannot listen on 127.0.0.1:<port>: <OS error>`, with a
    hint to pick another `--port`.
 3. Print one result and keep running: `{"ok": true, "outcome": "done", "elapsed_ms": …, "udid": <udid>, "url":
-   "http://127.0.0.1:<port>/"}` (the actual port when 0 was given). With `--human`: `Watching <udid> at <url>` and
+   "http://127.0.0.1:<port>/?t=<token>"}` (the actual port when 0 was given; `<token>` is 32 random hex characters made
+   fresh for each run, §2 "Token"). With `--human`: `Watching <udid> at <url>` and
    `Press Ctrl-C to stop.` Nothing else is printed to stdout afterwards.
 4. Serve until Ctrl-C (SIGINT), then end every stream (§3) and exit 0.
 
@@ -38,12 +39,17 @@ A hand-written HTTP/1.1 server, one request per connection (`Connection: close`)
 - **Host check.** The `Host` header (case-insensitive name and value) must be exactly `127.0.0.1:<port>` or
   `localhost:<port>`. Anything else, or no `Host`, gets `403 Forbidden`. So a web page of another site that points one
   of its own names at 127.0.0.1 (DNS rebinding) cannot read the page or the stream. The check runs before any route.
-- Routes (query strings ignored):
+- **Token.** The stream answers only a request whose query carries `t=<token>` of this run (compared in constant
+  time); without it, or with another value, `GET /stream` gets `401 Unauthorized` and the phone is not contacted. The
+  page is served without a token and passes the one in its own URL to the stream. So another local account or
+  program that can reach 127.0.0.1 cannot watch the screen unless it has the printed URL.
+- Routes (other query parameters ignored):
 
 | Request | Answer |
 |---|---|
 | `GET /` or `GET /index.html` | `200`, the page (§6), `text/html; charset=utf-8`, `Cache-Control: no-store`, a `Content-Security-Policy` that allows only the page's own inline script and style and requests to its own origin, `frame-ancestors 'none'` |
-| `GET /stream` | `200`, `application/octet-stream`, `Cache-Control: no-store`, no length: records (§5) until the tab or the server goes away |
+| `GET /stream?t=<token>` | `200`, `application/octet-stream`, `Cache-Control: no-store`, no length: records (§5) until the tab or the server goes away |
+| `GET /stream` without this run's token | `401` |
 | another `GET` path | `404` |
 | another method | `405` |
 | a request line without a method and a path | `400` |
@@ -200,8 +206,8 @@ Tapping on the page is not part of this version.
 1. `ifa view --help` lists `--port <PORT>` (default 0) and `--display <DISPLAY>`; `ifa --help` lists `view` right after
    `record`.
 2. `ifa view --port <a port in use>` → `listen_failed`, `not_sent`, message starts `cannot listen on 127.0.0.1:`, exit 1.
-3. Routes: `GET /` with `Host: 127.0.0.1:<port>` → page; `Host: localhost:<port>` → page; `GET /stream?x=1` →
-   stream; `GET /other` → 404; `POST /` → 405; `Host: attacker.example:<port>`, `Host: 127.0.0.1:<other port>`,
+3. Routes: `GET /` with `Host: 127.0.0.1:<port>` → page; `Host: localhost:<port>` → page; `GET /stream?x=1&t=<token>` →
+   stream; `GET /stream` with no `t`, an empty `t` or another token → 401; `GET /other` → 404; `POST /` → 405; `Host: attacker.example:<port>`, `Host: 127.0.0.1:<other port>`,
    `Host: 127.0.0.1` and no `Host` → 403; a line `nonsense` → 400.
 4. Nothing is sent to the daemon before a tab opens `/stream`; the stream then carries `status connecting`, the
    daemon's setup as `config`, `status live` and the daemon's frames unchanged; the daemon got `view` with

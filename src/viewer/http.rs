@@ -17,15 +17,16 @@ const HEAD_LIMIT: Duration = Duration::from_secs(5);
 /// A write to a tab that takes longer than this drops the tab.
 const WRITE_LIMIT: Duration = Duration::from_secs(5);
 
-pub async fn serve(listener: TcpListener, port: u16, hub: Arc<Hub>) {
+pub async fn serve(listener: TcpListener, port: u16, token: String, hub: Arc<Hub>) {
+    let token: Arc<str> = token.into();
     loop {
         match listener.accept().await {
             Ok((s, peer)) => {
                 if !peer.ip().is_loopback() {
                     continue;
                 }
-                let hub = hub.clone();
-                tokio::spawn(async move { conn(s, port, hub).await });
+                let (hub, token) = (hub.clone(), token.clone());
+                tokio::spawn(async move { conn(s, port, &token, hub).await });
             }
             Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
         }
@@ -42,11 +43,13 @@ pub enum Route {
     Method,
     /// A `Host` that is not this server.
     Forbidden,
+    /// The stream asked without this run's token.
+    Unauthorized,
     Bad,
 }
 
 /// Route a request head.
-pub fn route(head: &str, port: u16) -> Route {
+pub fn route(head: &str, port: u16, token: &str) -> Route {
     let mut lines = head.split("\r\n");
     let Some(first) = lines.next() else { return Route::Bad };
     let mut parts = first.split(' ');
@@ -62,11 +65,18 @@ pub fn route(head: &str, port: u16) -> Route {
     if method != "GET" {
         return Route::Method;
     }
-    match target.split('?').next().unwrap_or("") {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    match path {
         "/" | "/index.html" => Route::Page,
-        "/stream" => Route::Stream,
+        "/stream" if query.split('&').any(|kv| kv.strip_prefix("t=").is_some_and(|t| same(t, token))) => Route::Stream,
+        "/stream" => Route::Unauthorized,
         _ => Route::NotFound,
     }
+}
+
+/// Compare without stopping at the first difference.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 async fn read_head(s: &mut TcpStream) -> Option<String> {
@@ -97,10 +107,10 @@ fn plain(status: &str, body: &str) -> String {
     )
 }
 
-async fn conn(mut s: TcpStream, port: u16, hub: Arc<Hub>) {
+async fn conn(mut s: TcpStream, port: u16, token: &str, hub: Arc<Hub>) {
     let _ = s.set_nodelay(true);
     let Some(head) = read_head(&mut s).await else { return };
-    let answer = match route(&head, port) {
+    let answer = match route(&head, port, token) {
         Route::Page => format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
              Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
@@ -121,6 +131,7 @@ async fn conn(mut s: TcpStream, port: u16, hub: Arc<Hub>) {
         Route::NotFound => plain("404 Not Found", "not found\n"),
         Route::Method => plain("405 Method Not Allowed", "only GET\n"),
         Route::Forbidden => plain("403 Forbidden", "this server answers only http://127.0.0.1 or localhost\n"),
+        Route::Unauthorized => plain("401 Unauthorized", "open the URL that `ifa view` printed\n"),
         Route::Bad => plain("400 Bad Request", "bad request\n"),
     };
     let _ = s.write_all(answer.as_bytes()).await;
@@ -159,17 +170,23 @@ mod tests {
         format!("GET {target} HTTP/1.1\r\nHost: {host}\r\nAccept: */*")
     }
 
+    const T: &str = "0123456789abcdef";
+
     #[test]
     fn routes_and_hosts() {
-        assert_eq!(route(&head("/", "127.0.0.1:7000"), 7000), Route::Page);
-        assert_eq!(route(&head("/index.html", "localhost:7000"), 7000), Route::Page);
-        assert_eq!(route(&head("/stream?x=1", "LOCALHOST:7000"), 7000), Route::Stream);
-        assert_eq!(route(&head("/other", "127.0.0.1:7000"), 7000), Route::NotFound);
-        assert_eq!(route(&head("/", "attacker.example:7000"), 7000), Route::Forbidden);
-        assert_eq!(route(&head("/", "127.0.0.1:7001"), 7000), Route::Forbidden);
-        assert_eq!(route(&head("/", "127.0.0.1"), 7000), Route::Forbidden);
-        assert_eq!(route("GET / HTTP/1.1\r\nAccept: */*", 7000), Route::Forbidden);
-        assert_eq!(route("POST / HTTP/1.1\r\nHost: 127.0.0.1:7000", 7000), Route::Method);
-        assert_eq!(route("nonsense", 7000), Route::Bad);
+        assert_eq!(route(&head("/", "127.0.0.1:7000"), 7000, T), Route::Page);
+        assert_eq!(route(&head("/index.html", "localhost:7000"), 7000, T), Route::Page);
+        assert_eq!(route(&head("/stream?x=1&t=0123456789abcdef", "LOCALHOST:7000"), 7000, T), Route::Stream);
+        assert_eq!(route(&head("/stream", "127.0.0.1:7000"), 7000, T), Route::Unauthorized);
+        assert_eq!(route(&head("/stream?t=0123456789abcdee", "127.0.0.1:7000"), 7000, T), Route::Unauthorized);
+        assert_eq!(route(&head("/stream?t=", "127.0.0.1:7000"), 7000, T), Route::Unauthorized);
+        assert_eq!(route(&head("/stream?t=0123456789abcdef", "attacker.example:7000"), 7000, T), Route::Forbidden);
+        assert_eq!(route(&head("/other", "127.0.0.1:7000"), 7000, T), Route::NotFound);
+        assert_eq!(route(&head("/", "attacker.example:7000"), 7000, T), Route::Forbidden);
+        assert_eq!(route(&head("/", "127.0.0.1:7001"), 7000, T), Route::Forbidden);
+        assert_eq!(route(&head("/", "127.0.0.1"), 7000, T), Route::Forbidden);
+        assert_eq!(route("GET / HTTP/1.1\r\nAccept: */*", 7000, T), Route::Forbidden);
+        assert_eq!(route("POST / HTTP/1.1\r\nHost: 127.0.0.1:7000", 7000, T), Route::Method);
+        assert_eq!(route("nonsense", 7000, T), Route::Bad);
     }
 }

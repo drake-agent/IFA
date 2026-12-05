@@ -37,7 +37,17 @@ fn start(sb: &Sandbox) -> (Running, Value) {
 
 fn port_of(v: &Value) -> u16 {
     let url = v["url"].as_str().unwrap();
-    url.strip_prefix("http://127.0.0.1:").unwrap().trim_end_matches('/').parse().unwrap()
+    let rest = url.strip_prefix("http://127.0.0.1:").unwrap();
+    rest.split('/').next().unwrap().parse().unwrap()
+}
+
+/// The viewing token in the printed URL.
+fn token_of(v: &Value) -> String {
+    let url = v["url"].as_str().unwrap();
+    let t = url.split_once("/?t=").expect("a token in the URL").1;
+    assert_eq!(t.len(), 32, "{url}");
+    assert!(t.bytes().all(|b| b.is_ascii_hexdigit()), "{url}");
+    t.to_string()
 }
 
 /// A raw request; the answer read until the server closes or `until` holds.
@@ -105,6 +115,7 @@ fn view_t03_routes_hosts_and_the_stream() {
     assert_eq!(v["ok"], true);
     assert_eq!(v["udid"], UDID);
     let port = port_of(&v);
+    let token = token_of(&v);
     // Nothing reaches the daemon before a tab opens the stream.
     std::thread::sleep(Duration::from_millis(300));
     assert!(daemon.requests.lock().unwrap().is_empty());
@@ -124,8 +135,15 @@ fn view_t03_routes_hosts_and_the_stream() {
     let a = get(port, &format!("POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"), closed);
     assert!(a.starts_with(b"HTTP/1.1 405"));
 
+    // The stream needs this run's token; without it nothing reaches the daemon.
+    for q in ["", "?t=", "?t=00000000000000000000000000000000"] {
+        let a = get(port, &format!("GET /stream{q} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"), closed);
+        assert!(a.starts_with(b"HTTP/1.1 401"), "{q}: {}", String::from_utf8_lossy(&a));
+    }
+    assert!(daemon.requests.lock().unwrap().is_empty());
+
     let has_frame = |got: &[u8]| records(body_of(got)).iter().any(|r| r.0 == 2);
-    let a = get(port, &format!("GET /stream HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"), has_frame);
+    let a = get(port, &format!("GET /stream?t={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"), has_frame);
     assert!(a.starts_with(b"HTTP/1.1 200"));
     let recs = records(body_of(&a));
     let kinds: Vec<u8> = recs.iter().map(|r| r.0).collect();

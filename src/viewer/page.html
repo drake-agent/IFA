@@ -134,7 +134,8 @@ async function connect() {
     controller = new AbortController();
     show("", "connecting");
     try {
-      const r = await fetch("/stream", { cache: "no-store", signal: controller.signal });
+      const token = new URLSearchParams(location.search).get("t") || "";
+      const r = await fetch("/stream?t=" + encodeURIComponent(token), { cache: "no-store", signal: controller.signal });
       const reader = r.body.getReader();
       let buf = new Uint8Array(0);
       for (;;) {

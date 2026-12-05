@@ -175,10 +175,10 @@ async fn mcp(flag: Option<&str>, tools: Option<&str>) -> i32 {
 async fn view(flag: Option<&str>, port: u16, display: Option<i64>, human: bool) -> i32 {
     let started = async {
         let udid = select_phone(flag).await?;
-        let (listener, url) = crate::viewer::listen(port).await?;
-        Ok::<_, Fail>((udid, listener, url))
+        let (listener, token, url) = crate::viewer::listen(port).await?;
+        Ok::<_, Fail>((udid, listener, token, url))
     };
-    let (udid, listener, url) = match started.await {
+    let (udid, listener, token, url) = match started.await {
         Ok(x) => x,
         Err(f) => return print_result("view", &fail_json(&f), human),
     };
@@ -188,7 +188,7 @@ async fn view(flag: Option<&str>, port: u16, display: Option<i64>, human: bool) 
     } else {
         print_result("view", &ok_fields(crate::reply::obj([("udid", json!(udid)), ("url", json!(url))])), false);
     }
-    crate::viewer::serve(listener, udid, display).await;
+    crate::viewer::serve(listener, token, udid, display).await;
     0
 }
 
