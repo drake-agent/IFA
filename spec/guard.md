@@ -241,7 +241,7 @@ under the user profile are already private). Directories are created with all pa
 | Event logs (operation record) | `<state>/events/<pid>.jsonl`, rotated to `<pid>.previous.jsonl` at 512 KiB; the 32 most recent files kept | dir 0700, files 0600 |
 | Do Not Disturb record | `<state>/<udid>.dnd.json` | 0600, rewritten in place |
 | Saved Wi-Fi address | `<state>/<udid>.addr` | 0600, written to a new temp file in the state folder then renamed over |
-| Developer disk image cache | `<state>/ddi/<12-char commit>/` | dir 0700; files downloaded to `<name>.part`, checked by SHA-256, then renamed |
+| Developer disk image cache | `<state>/ddi/<12-char commit>/` | dir 0700; files downloaded to a `<name>.<pid>-<n>.part` of their own, checked by SHA-256, then renamed |
 | Screenshots | the path given (must be absolute) | 0600 **even when replacing an existing file of another mode**; written to a new private temp file `.<name>.<32 hex>.tmp` in the same folder, synced, then renamed over the target; on failure the temp file is removed and an existing target is left untouched; parent folders are created. Error code `write_failed`, message `<path>: <io error>` |
 | Screen recordings | the path given, else `<state>/ifa-record-<stamp>.mp4` | 0600 working file; see §3.1 |
 | Syslog output file | the `output` path (must be absolute) | 0600 **even over an existing file** (mode reset after opening); truncated at start; rotated to `<file>.1` (see `syslog.md`) |

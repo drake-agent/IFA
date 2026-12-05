@@ -361,6 +361,12 @@ pub async fn select_phone(flag: Option<&str>) -> Res<String> {
     if let Some(u) = chosen(flag)? {
         return Ok(u);
     }
+    only_phone().await
+}
+
+/// Step 4 of the selection alone: the one phone usbmuxd lists, or why
+/// there is not exactly one. Never reads the flag, env or config.
+pub async fn only_phone() -> Res<String> {
     let started = Instant::now();
     let listing = match list_devices().await {
         Ok(l) => l,

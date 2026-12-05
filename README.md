@@ -43,6 +43,15 @@ claude mcp add ifa -- /path/to/ifa mcp
 
 Any other MCP client can run `/path/to/ifa mcp` as a stdio server. The tools and their schemas are in `spec/mcp.md`.
 
+## Several phones
+
+One agent session can drive several iPhones at once. Each phone gets its own daemon. On the CLI, pick the phone with
+`--udid` on each call. In MCP, `ifa_devices` lists the phones and every phone tool takes an optional `udid`; calls to
+different phones run at the same time, while calls to one phone keep their order. Without `udid` a call uses the
+server's default phone (`ifa mcp --udid <UDID>`, `IFA_UDID`, config `udid`, or the only phone connected). With several
+phones and no default, a call without `udid` fails with `multiple_devices` and nothing is sent. A script or batch runs
+on one phone. See `spec/mcp.md` ("Several phones").
+
 ## Layout
 
 - `src/` — the code: CLI, daemon, MCP server, accessibility reading, input, scripting, media and the money guard.

@@ -1,10 +1,22 @@
 [
   {
+    "name": "ifa_devices",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
     "name": "ifa_connect",
     "inputSchema": {
       "type": "object",
       "properties": {
         "ip": {
+          "type": "string"
+        },
+        "udid": {
           "type": "string"
         }
       },
@@ -30,6 +42,9 @@
         },
         "max_age_ms": {
           "type": "integer"
+        },
+        "udid": {
+          "type": "string"
         }
       },
       "required": [],
@@ -49,6 +64,9 @@
         },
         "all": {
           "type": "boolean"
+        },
+        "udid": {
+          "type": "string"
         }
       },
       "required": [
@@ -76,6 +94,9 @@
         },
         "no_wait": {
           "type": "boolean"
+        },
+        "udid": {
+          "type": "string"
         }
       },
       "required": [
@@ -119,6 +140,9 @@
         },
         "drag": {
           "type": "boolean"
+        },
+        "udid": {
+          "type": "string"
         }
       },
       "required": [],
@@ -155,6 +179,9 @@
         },
         "duration_ms": {
           "type": "integer"
+        },
+        "udid": {
+          "type": "string"
         }
       },
       "required": [],
@@ -181,6 +208,9 @@
         },
         "max": {
           "type": "integer"
+        },
+        "udid": {
+          "type": "string"
         }
       },
       "required": [
@@ -202,6 +232,9 @@
         },
         "submit": {
           "type": "boolean"
+        },
+        "udid": {
+          "type": "string"
         }
       },
       "required": [
@@ -216,6 +249,9 @@
       "type": "object",
       "properties": {
         "key": {
+          "type": "string"
+        },
+        "udid": {
           "type": "string"
         }
       },
@@ -238,6 +274,9 @@
             "volume_up",
             "volume_down"
           ]
+        },
+        "udid": {
+          "type": "string"
         }
       },
       "required": [
@@ -268,6 +307,9 @@
           "additionalProperties": {
             "type": "string"
           }
+        },
+        "udid": {
+          "type": "string"
         }
       },
       "required": [
@@ -280,7 +322,11 @@
     "name": "ifa_apps",
     "inputSchema": {
       "type": "object",
-      "properties": {},
+      "properties": {
+        "udid": {
+          "type": "string"
+        }
+      },
       "required": [],
       "additionalProperties": false
     }
@@ -297,6 +343,9 @@
             "off",
             "status"
           ]
+        },
+        "udid": {
+          "type": "string"
         }
       },
       "required": [
@@ -364,6 +413,9 @@
         },
         "max": {
           "type": "integer"
+        },
+        "udid": {
+          "type": "string"
         }
       },
       "required": [
@@ -378,6 +430,9 @@
       "type": "object",
       "properties": {
         "path": {
+          "type": "string"
+        },
+        "udid": {
           "type": "string"
         }
       },
@@ -405,6 +460,9 @@
         },
         "display": {
           "type": "integer"
+        },
+        "udid": {
+          "type": "string"
         }
       },
       "required": [
@@ -423,6 +481,9 @@
           "items": {
             "type": "object"
           }
+        },
+        "udid": {
+          "type": "string"
         }
       },
       "required": [
@@ -441,6 +502,9 @@
         },
         "args": {
           "type": "object"
+        },
+        "udid": {
+          "type": "string"
         }
       },
       "required": [
@@ -459,6 +523,9 @@
         },
         "args": {
           "type": "object"
+        },
+        "udid": {
+          "type": "string"
         }
       },
       "required": [
@@ -486,6 +553,9 @@
         },
         "fix_wifi": {
           "type": "boolean"
+        },
+        "udid": {
+          "type": "string"
         }
       },
       "required": [],

@@ -312,7 +312,8 @@ installs it when those services are missing (§16); normal commands do not.
    - Fetched: the Cryptex variant from the public repository `doronz88/DeveloperDiskImage`, pinned commit
      `a1020f81b6429f5ce40408cbe21c690512b613b5`, folder `PersonalizedImages/Xcode_iOS_DDI_Cryptex`, URL
      `https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/<commit>/<folder>/<file>`, downloaded with the
-     system `curl -fsSL --retry 2 -o <file>.part <url>`, each file checked against its SHA-256, then renamed into
+     system `curl -fsSL --retry 2 -o <file>.<pid>-<n>.part <url>` (a working file of its own, so daemons of several phones fetching at once never
+     share one), each file checked against its SHA-256, then renamed into
      place. Cache folder `<state dir>/ddi/a1020f81b642` (first 12 characters of the commit), private. Files already
      present with the right hash are not downloaded again; a wrong hash deletes the `.part` and fails with
      `<name>: checksum <got> does not match <want>`; curl failure: `download <name> failed (<status>)`. Label

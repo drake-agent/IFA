@@ -55,7 +55,13 @@ pub fn main() -> i32 {
             Err(f) => print_result("daemon", &f.to_json(elapsed_ms()), false),
         };
     }
-    rt.block_on(run(cli))
+    let is_mcp = matches!(cli.command, Command::Mcp { .. });
+    let code = rt.block_on(run(cli));
+    if is_mcp {
+        // The stdin reader may still be blocked in a read; do not wait for it.
+        rt.shutdown_background();
+    }
+    code
 }
 
 /// Print a result as JSON (pretty on a terminal) or as text; its exit code.
@@ -148,11 +154,14 @@ async fn send(flag: Option<&str>, command: &Command) -> Value {
 }
 
 async fn mcp(flag: Option<&str>, tools: Option<&str>) -> i32 {
-    let udid = match select_phone(flag).await {
-        Ok(u) => u,
+    // Several phones and no choice: start without a default; each call
+    // then names its phone with `udid` (mcp.md).
+    let default = match select_phone(flag).await {
+        Ok(u) => Some(u),
+        Err(f) if f.code == crate::codes::MULTIPLE_DEVICES => None,
         Err(f) => return print_result("mcp", &fail_json(&f), false),
     };
-    match crate::mcp::serve(&udid, tools).await {
+    match crate::mcp::serve(default, tools).await {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("ifa mcp: {e}");

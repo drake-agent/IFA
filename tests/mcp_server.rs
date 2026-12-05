@@ -127,7 +127,22 @@ fn mcp6_16_19_tool_schemas() {
     let schema = |name: &str| &advertised.iter().find(|tool| tool["name"] == name).unwrap()["inputSchema"];
     let pinch_fields: std::collections::BTreeSet<&str> =
         schema("ifa_pinch")["properties"].as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(pinch_fields.into_iter().collect::<Vec<_>>(), ["at", "direction", "duration_ms", "rotate", "scale"]);
+    assert_eq!(
+        pinch_fields.into_iter().collect::<Vec<_>>(),
+        ["at", "direction", "duration_ms", "rotate", "scale", "udid"]
+    );
+
+    // mcp.md 21: every phone tool takes an optional string `udid`.
+    for tool in &advertised {
+        let name = tool["name"].as_str().unwrap();
+        let udid = tool["inputSchema"].pointer("/properties/udid");
+        if matches!(name, "ifa_devices" | "ifa_scripts") {
+            assert!(udid.is_none(), "{name}");
+        } else {
+            assert_eq!(udid.map(|u| &u["type"]), Some(&json!("string")), "{name}");
+            assert!(!tool["inputSchema"]["required"].as_array().unwrap().contains(&json!("udid")), "{name}");
+        }
+    }
 
     for (tool, pointer, expected) in [
         ("ifa_pinch", "/required", json!([])),
@@ -272,8 +287,10 @@ fn mcp13_14_saved_scripts() {
     assert_eq!(req[0]["args"]["script"], "settings-version");
     assert_eq!(req[0]["args"]["source"], "builtin:settings-version");
     assert!(req[0]["args"]["code"].as_str().unwrap().contains("launch("));
-    assert_eq!(inner(&r[1])["error"]["code"], "script_not_found");
-    let list = inner(&r[2]);
+    // `ifa_scripts` needs no phone, so its reply may come before the phone calls'.
+    let by_id = |id: i64| r.iter().find(|v| v["id"] == id).unwrap();
+    assert_eq!(inner(by_id(2))["error"]["code"], "script_not_found");
+    let list = inner(by_id(3));
     assert!(list["count"].as_u64().unwrap() >= 4);
     for name in ["settings-version", "calculator-multiply", "clock-world-list", "settings-list"] {
         let s = list["scripts"].as_array().unwrap().iter().find(|s| s["name"] == name).unwrap();

@@ -140,7 +140,7 @@ Windows the profile folders are private already.
 | `<udid>.touchscreens` | daemon | Number of touchscreens the phone reported (more than 1 on a two-display phone), decimal text; read at daemon start (`media.md`). |
 | `<udid>.dnd.json` | daemon (`dnd on`) | `{"previous": <Focus name or null>, "at": <UTC time>}`: what `dnd on` replaced, so `dnd off` can put it back, across daemons; removed by `dnd off`. |
 | `events/<pid>.jsonl` | CLI and daemon | Section 4. |
-| `ddi/<12-char commit>/` | daemon / doctor | Downloaded developer disk image files (`BuildManifest.plist`, `Image.dmg`, `Image.dmg.cryptex_info`, `Image.dmg.root_hash`, `Image.dmg.trustcache`, with `.part` while downloading), checked by SHA-256 (`device-protocol.md`). |
+| `ddi/<12-char commit>/` | daemon / doctor | Downloaded developer disk image files (`BuildManifest.plist`, `Image.dmg`, `Image.dmg.cryptex_info`, `Image.dmg.root_hash`, `Image.dmg.trustcache`, with `<name>.<pid>-<n>.part`, one per download, while downloading), checked by SHA-256 (`device-protocol.md`). |
 | `ifa-record-<stamp>.mp4` | daemon | A recording started by a script, which cannot name a file (`media.md`). |
 
 ### 3.3 Other paths
