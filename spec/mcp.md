@@ -29,7 +29,8 @@ one plain line each. Defaults that a client needs to know (they are not in the s
   (see "Several phones"), and `ifa_devices` / `ifa_scripts` run at once. Calls to one phone run one at a time in
   arrival order and are answered in that order; calls to different phones run at the same time, so their replies may
   come in any order (match them by `id`). At end of stdin the server finishes and answers every call it read, then
-  exits 0. Once a reply cannot be written (stdout closed), the server sends no further queued call to any phone, stops
+  exits 0. A call to a phone is sent only after the reply to the previous call to that phone is
+  written. Once a reply cannot be written (stdout closed), the server sends no further queued call to any phone, stops
   the running ones, and exits 1.
 - A line that is not valid JSON gets `{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}`.
 - A message without a string `method`, or without an `id` (a notification), gets no reply at all.

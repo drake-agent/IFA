@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use crate::i18n::t;
@@ -50,16 +50,20 @@ pub fn offered(filter: Option<&str>) -> Vec<&'static str> {
 /// uses; `None` when the server started with several phones and no choice.
 pub async fn serve(default: Option<String>, filter: Option<&str>) -> Result<(), String> {
     let server = Arc::new(Server { default, tools: offered(filter) });
-    let (out, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    // A reply, and who to tell once it is on stdout.
+    let (out, mut out_rx) = mpsc::unbounded_channel::<(Value, Option<oneshot::Sender<()>>)>();
     // Plain blocking writes, so a closed stdout fails on the very write
     // that hits it and the server stops reading at once.
     let writer = tokio::task::spawn_blocking(move || {
         use std::io::Write;
         let mut stdout = std::io::stdout().lock();
-        while let Some(reply) = out_rx.blocking_recv() {
+        while let Some((reply, written)) = out_rx.blocking_recv() {
             let text = format!("{reply}\n");
             stdout.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
             stdout.flush().map_err(|e| e.to_string())?;
+            if let Some(w) = written {
+                let _ = w.send(());
+            }
         }
         Ok::<(), String>(())
     });
@@ -87,7 +91,7 @@ pub async fn serve(default: Option<String>, filter: Option<&str>) -> Result<(), 
         }
         let sent = match server.route(&line) {
             None => true,
-            Some(Routed::Reply(v)) => out.send(v).is_ok(),
+            Some(Routed::Reply(v)) => out.send((v, None)).is_ok(),
             Some(Routed::Call(mut call)) => {
                 // Choose the phone now, so the call joins that phone's queue
                 // in arrival order with calls that name it.
@@ -98,7 +102,7 @@ pub async fn serve(default: Option<String>, filter: Option<&str>) -> Result<(), 
                     None => {
                         let (server, out) = (server.clone(), out.clone());
                         tasks.spawn(async move {
-                            let _ = out.send(server.run(*call).await);
+                            let _ = out.send((server.run(*call).await, None));
                         });
                         true
                     }
@@ -108,11 +112,14 @@ pub async fn serve(default: Option<String>, filter: Option<&str>) -> Result<(), 
                             let (server, out) = (server.clone(), out.clone());
                             tasks.spawn(async move {
                                 while let Some(call) = rx.recv().await {
-                                    // Nobody reads answers any more: send nothing more.
-                                    if out.is_closed() {
+                                    let reply = server.run(call).await;
+                                    // The next call to this phone goes out only once
+                                    // this answer is on stdout; if it cannot be
+                                    // written, nothing more is sent to the phone.
+                                    let (written, ack) = oneshot::channel();
+                                    if out.send((reply, Some(written))).is_err() || ack.await.is_err() {
                                         break;
                                     }
-                                    let _ = out.send(server.run(call).await);
                                 }
                             });
                             tx
