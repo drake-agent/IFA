@@ -16,8 +16,8 @@ use crate::model::display::{ActiveDisplay, Rotation};
 use crate::model::link::{Fresh, VideoFeed};
 use crate::reply::{Fail, Res};
 use crate::video::mp4::{Writer, matrix};
-use crate::video::recorder::{Recorder, params};
-use crate::video::rtp::Assembler;
+use crate::video::recorder::{Params, Recorder, params};
+use crate::video::rtp::{Assembler, Frame};
 use crate::video::{marker, stop};
 
 /// The time limits of a start (tests shorten them).
@@ -118,6 +118,52 @@ fn no_video_hint() -> String {
 
 /// Open the recording on the first display that sends video of the right shape.
 pub async fn start(phone: &mut Session, target: &Path, named: Option<i64>, limits: Limits) -> Res<Started> {
+    let (o, writer) = open_first(phone, Some(target), named, limits, "start").await?;
+    let writer = writer.expect("a writer for the target");
+    let display = o.display;
+    let m = matrix(o.turn.unwrap_or(Rotation::R0), o.width, o.height);
+    let (width, height, scale) = (o.width, o.height, o.scale);
+    let mut rec = Recorder::start(writer, &o.key, o.params, m, o.last_datagram).map_err(|e| {
+        Fail::not_sent(codes::RECORD_FAILED, format!("writing the file failed: {e}")).with("display", display)
+    })?;
+    let early_end = o.rest.iter().find_map(|f| rec.frame(f));
+    Ok(Started { feed: o.feed, asm: o.asm, rec, display, width, height, scale, early_end })
+}
+
+/// A display's video up to its first usable keyframe, shape-checked.
+pub struct Opened {
+    pub feed: VideoFeed,
+    pub asm: Assembler,
+    pub key: Frame,
+    /// Frames completed right behind the keyframe.
+    pub rest: Vec<Frame>,
+    pub params: Params,
+    pub last_datagram: Instant,
+    pub display: i64,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f64,
+    /// The turn the picture plays with (two-display phones only).
+    pub turn: Option<Rotation>,
+    /// The display in use it was checked against (two-display phones only).
+    pub active: Option<ActiveDisplay>,
+}
+
+/// Open the first display that sends video of the right shape, without a
+/// file (the live view). `what` names the command in the time-limit message.
+pub async fn open(phone: &mut Session, named: Option<i64>, limits: Limits, what: &str) -> Res<Opened> {
+    open_first(phone, None, named, limits, what).await.map(|(o, _)| o)
+}
+
+/// The candidates in order under the start limit; with a target, each
+/// candidate creates its working file once its video opened.
+async fn open_first(
+    phone: &mut Session,
+    target: Option<&Path>,
+    named: Option<i64>,
+    limits: Limits,
+    what: &str,
+) -> Res<(Opened, Option<Writer>)> {
     let shape = if phone.several_displays() {
         Shape::Panel(phone.active_display().await?)
     } else {
@@ -138,12 +184,12 @@ pub async fn start(phone: &mut Session, target: &Path, named: Option<i64>, limit
             if let Some(id) = tries.current.take() {
                 stop_on_phone(phone, &id).await;
             }
-            Err(Fail::not_sent(codes::START_TIMEOUT, "`start` gave up after 45 s before any display sent video")
-                .hint(t(
-                    "폰 잠금을 풀고 화면을 켠 뒤 다시 시도하세요.",
-                    "Unlock the phone, wake its screen and try again.",
-                ))
-                .with("tried", Value::Array(tries.tried)))
+            Err(Fail::not_sent(
+                codes::START_TIMEOUT,
+                format!("`{what}` gave up after 45 s before any display sent video"),
+            )
+            .hint(t("폰 잠금을 풀고 화면을 켠 뒤 다시 시도하세요.", "Unlock the phone, wake its screen and try again."))
+            .with("tried", Value::Array(tries.tried)))
         }
     }
 }
@@ -159,13 +205,13 @@ struct Tries {
 
 async fn try_all(
     phone: &mut Session,
-    target: &Path,
+    target: Option<&Path>,
     order: &[i64],
     named: bool,
     shape: &Shape,
     limits: Limits,
     tries: &mut Tries,
-) -> Res<Started> {
+) -> Res<(Opened, Option<Writer>)> {
     let Tries { tried, current } = tries;
     let mut last: Option<Fail> = None;
     for &display in order {
@@ -206,12 +252,12 @@ async fn try_all(
 /// dropped on failure (the caller stops the stream on the phone).
 async fn attempt(
     phone: &mut Session,
-    target: &Path,
+    target: Option<&Path>,
     display: i64,
     id: &str,
     shape: &Shape,
     limits: Limits,
-) -> Res<Started> {
+) -> Res<(Opened, Option<Writer>)> {
     let mut feed = match tokio::time::timeout(limits.open, phone.video_start(display, id)).await {
         Ok(r) => r?,
         Err(_) => {
@@ -220,9 +266,12 @@ async fn attempt(
             );
         }
     };
-    let writer = Writer::create(target).map_err(|e| {
-        Fail::not_sent(codes::WRITE_FAILED, format!("{}: {e}", target.display())).with("display", display)
-    })?;
+    let writer = match target {
+        Some(target) => Some(Writer::create(target).map_err(|e| {
+            Fail::not_sent(codes::WRITE_FAILED, format!("{}: {e}", target.display())).with("display", display)
+        })?),
+        None => None,
+    };
     let no_video = || {
         Fail::not_sent(codes::NO_VIDEO, format!("display {display} sent no video"))
             .hint(no_video_hint())
@@ -245,13 +294,14 @@ async fn attempt(
         }
     };
     let (scale, turn) = check_shape(shape, p.width, p.height).map_err(|f| f.with("display", display))?;
+    let active = match shape {
+        Shape::Panel(d) => Some(d.clone()),
+        Shape::Screen(..) => None,
+    };
     let (width, height) = (p.width, p.height);
-    let m = matrix(turn.unwrap_or(Rotation::R0), width, height);
-    let mut rec = Recorder::start(writer, &key, p, m, last_dg).map_err(|e| {
-        Fail::not_sent(codes::RECORD_FAILED, format!("writing the file failed: {e}")).with("display", display)
-    })?;
-    let early_end = rest.iter().find_map(|f| rec.frame(f));
-    Ok(Started { feed, asm, rec, display, width, height, scale, early_end })
+    let opened =
+        Opened { feed, asm, key, rest, params: p, last_datagram: last_dg, display, width, height, scale, turn, active };
+    Ok((opened, writer))
 }
 
 /// Whether no datagram came for more than 2.5 s.

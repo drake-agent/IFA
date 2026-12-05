@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ifa view</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #111; color: #ddd; font: 13px/1.4 -apple-system, system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  #bar { flex: none; padding: 6px 10px; display: flex; gap: 12px; align-items: center; border-bottom: 1px solid #222; }
+  #dot { width: 9px; height: 9px; border-radius: 50%; background: #777; flex: none; }
+  #dot.live { background: #3c3; }
+  #dot.lost { background: #d33; }
+  #state { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #fps { margin-left: auto; font-variant-numeric: tabular-nums; color: #999; white-space: nowrap; }
+  #stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 8px; box-sizing: border-box; }
+  canvas { max-width: 100%; max-height: 100%; background: #000; border-radius: 6px; }
+</style>
+</head>
+<body>
+<div id="bar"><span id="dot"></span><span id="state">connecting</span><span id="fps"></span></div>
+<div id="stage"><canvas id="screen" width="1" height="1"></canvas></div>
+<script>
+"use strict";
+const CONFIG = 1, FRAME = 2, STATUS = 3, TURN = 4, KEY = 1;
+const canvas = document.getElementById("screen");
+const g = canvas.getContext("2d");
+const dotEl = document.getElementById("dot");
+const stateEl = document.getElementById("state");
+const fpsEl = document.getElementById("fps");
+
+let decoder = null;
+let setup = null;
+let needKey = true;
+let decoded = 0;
+let lastCount = 0;
+let fps = 0;
+let clock = 0;
+let live = false;
+
+// Shown for tests and for people: frames decoded, frames per second, state.
+window.ifaView = { get decoded() { return decoded; }, get fps() { return fps; }, get state() { return stateEl.textContent; } };
+
+function show(kind, text) {
+  dotEl.className = kind;
+  stateEl.textContent = text;
+  live = kind === "live";
+}
+
+function hexBytes(hex) {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+  return out;
+}
+
+// Play the W x H frame turned by the display's rotation (the file matrix of media.md §2.6).
+function place(w, h, turn) {
+  const quarter = turn === "rot90" || turn === "rot270";
+  canvas.width = quarter ? h : w;
+  canvas.height = quarter ? w : h;
+  const m = { rot0: [1, 0, 0, 1, 0, 0], rot90: [0, 1, -1, 0, h, 0], rot180: [-1, 0, 0, -1, w, h], rot270: [0, -1, 1, 0, 0, w] }[turn] || [1, 0, 0, 1, 0, 0];
+  g.setTransform(m[0], m[1], m[2], m[3], m[4], m[5]);
+}
+
+function draw(frame) {
+  const w = frame.displayWidth, h = frame.displayHeight;
+  if (setup && (setup._w !== w || setup._h !== h || setup._turn !== setup.turn)) {
+    setup._w = w; setup._h = h; setup._turn = setup.turn;
+    place(w, h, setup.turn);
+  }
+  g.drawImage(frame, 0, 0, w, h);
+  frame.close();
+  decoded++;
+}
+
+function dropDecoder() {
+  if (decoder && decoder.state !== "closed") { try { decoder.close(); } catch (e) {} }
+  decoder = null;
+  needKey = true;
+}
+
+async function configure(cfg) {
+  dropDecoder();
+  setup = cfg;
+  if (!("VideoDecoder" in window)) { show("lost", "this browser cannot decode video (no WebCodecs); use Chrome, Edge or Safari"); return; }
+  const config = { codec: cfg.codec, description: hexBytes(cfg.description), codedWidth: cfg.width, codedHeight: cfg.height, optimizeForLatency: true };
+  try {
+    const s = await VideoDecoder.isConfigSupported(config);
+    if (!s.supported) { show("lost", "this browser cannot decode " + cfg.codec + " (HEVC)"); return; }
+  } catch (e) { show("lost", "decoder check failed: " + e.message); return; }
+  if (setup !== cfg) return;
+  decoder = new VideoDecoder({ output: draw, error: e => { show("lost", "decode error: " + e.message); dropDecoder(); restart(); } });
+  decoder.configure(config);
+  place(cfg.width, cfg.height, cfg.turn);
+  setup._w = cfg.width; setup._h = cfg.height; setup._turn = cfg.turn;
+}
+
+function frame(p) {
+  if (!decoder || decoder.state !== "configured") return;
+  const key = (p[0] & KEY) !== 0;
+  if (needKey && !key) return;
+  needKey = false;
+  clock += 1000;
+  decoder.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: clock, data: p.subarray(5) }));
+}
+
+const text = new TextDecoder();
+let pendingConfig = Promise.resolve();
+
+function record(kind, p) {
+  if (kind === CONFIG) {
+    const cfg = JSON.parse(text.decode(p));
+    pendingConfig = configure(cfg);
+  } else if (kind === FRAME) {
+    const copy = p.slice();
+    pendingConfig.then(() => frame(copy));
+  } else if (kind === STATUS) {
+    const s = JSON.parse(text.decode(p));
+    if (s.state === "live") show("live", "live · " + (setup ? setup.width + "x" + setup.height + " · display " + setup.display : ""));
+    else if (s.state === "lost") { show("lost", "phone lost: " + (s.message || "") + " · retrying"); needKey = true; }
+    else show("", "connecting");
+  } else if (kind === TURN) {
+    const t = JSON.parse(text.decode(p));
+    if (setup) setup.turn = t.turn;
+  }
+}
+
+let controller = null;
+function restart() { if (controller) controller.abort(); }
+
+async function connect() {
+  for (;;) {
+    controller = new AbortController();
+    show("", "connecting");
+    try {
+      const r = await fetch("/stream", { cache: "no-store", signal: controller.signal });
+      const reader = r.body.getReader();
+      let buf = new Uint8Array(0);
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const joined = new Uint8Array(buf.length + value.length);
+        joined.set(buf); joined.set(value, buf.length);
+        buf = joined;
+        let at = 0;
+        while (buf.length - at >= 5) {
+          const len = new DataView(buf.buffer, buf.byteOffset + at + 1, 4).getUint32(0);
+          if (buf.length - at < 5 + len) break;
+          record(buf[at], buf.subarray(at + 5, at + 5 + len));
+          at += 5 + len;
+        }
+        buf = buf.slice(at);
+      }
+      show("lost", "ifa view stopped · retrying");
+    } catch (e) {
+      if (!controller.signal.aborted) show("lost", "ifa view is not reachable · retrying");
+    }
+    dropDecoder();
+    await new Promise(r => setTimeout(r, 1000));
+  }
+}
+
+setInterval(() => {
+  fps = decoded - lastCount;
+  lastCount = decoded;
+  fpsEl.textContent = live ? fps + " fps" + (fps === 0 ? " (screen still)" : "") : "";
+}, 1000);
+
+connect();
+</script>
+</body>
+</html>

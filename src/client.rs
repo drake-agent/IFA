@@ -191,6 +191,40 @@ pub async fn request_at(ep: &Endpoint, cmd: &str, args: Value, opts: &Opts) -> R
     Err(unreachable("the daemon keeps reporting an older build"))
 }
 
+/// Open a long-lived request (`view`): send it like any other (starting the
+/// daemon, replacing an outdated one), read its reply line, and hand back the
+/// connection for what follows the reply.
+pub async fn open_stream(udid: &str, cmd: &str, args: Value) -> Res<(Value, BufReader<Conn>)> {
+    let ep = Endpoint::for_udid(udid);
+    let stamp = crate::build::stamp();
+    let line = request_line(&stamp, cmd, &args);
+    for attempt in 1..=BUILD_ATTEMPTS {
+        let mut conn = connect_or_start(&ep).await?;
+        conn.write_all(line.as_bytes()).await.map_err(|e| unreachable(format!("write: {e}")))?;
+        let _ = conn.flush().await;
+        let mut reader = BufReader::new(conn);
+        let mut buf = Vec::new();
+        let read = tokio::time::timeout(patience(cmd), reader.read_until(b'\n', &mut buf)).await;
+        let reply = match read {
+            Err(_) => return Err(unreachable(format!("the daemon did not answer `{cmd}` in time"))),
+            Ok(Ok(n)) if n > 0 => match serde_json::from_slice::<Value>(&buf) {
+                Ok(v @ Value::Object(_)) => v,
+                _ => return Err(connection_lost()),
+            },
+            Ok(_) => return Err(connection_lost()),
+        };
+        let outdated = reply.get("ok") != Some(&Value::Bool(true))
+            && reply.pointer("/error/code").and_then(Value::as_str) == Some(crate::codes::DAEMON_OUTDATED);
+        if !outdated {
+            return Ok((reply, reader));
+        }
+        if attempt < BUILD_ATTEMPTS {
+            stop_at(&ep).await;
+        }
+    }
+    Err(unreachable("the daemon keeps reporting an older build"))
+}
+
 /// One reply line as a JSON object; `None` when the connection ended without
 /// one or the line was not a JSON object.
 async fn read_reply(conn: Conn) -> Option<Value> {

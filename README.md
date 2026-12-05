@@ -1,8 +1,9 @@
 # IFA — iPhone for Agents
 
 IFA lets an agent read and operate a real iPhone over USB or Wi-Fi: it reads the screen's accessibility tree,
-taps, swipes, types, presses keys and buttons, launches apps, takes screenshots, records the screen to MP4, captures
-the system log, and runs JavaScript scripts or JSON batches of steps.
+taps, swipes, types, presses keys and buttons, launches apps, takes screenshots, records the screen to MP4, shows
+the screen live in a browser (`ifa view`), captures the system log, and runs JavaScript scripts or JSON batches of
+steps.
 
 The command is `ifa`. It comes as one binary with three faces:
 
