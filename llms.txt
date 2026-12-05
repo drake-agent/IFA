@@ -1,0 +1,45 @@
+# IFA
+
+> IFA (iPhone for Agents) is a Rust CLI, per-phone resident daemon, and stdio MCP server that lets AI agents read and operate real iPhones over USB or Wi-Fi without XCUITest, WebDriverAgent, or Xcode signing.
+
+- Build: `cargo build --release` (outputs `target/release/ifa`)
+- First-time device setup: `ifa setup` then `ifa doctor --human`
+- CLI contract: one JSON object per call (`--human` for plain text); exit codes `0` (ok), `1` (`not_sent`, safe to retry), `2` (`unknown`, read screen before retrying, or CLI parse error)
+- MCP server: `ifa mcp [--tools <LIST>] [--udid <UDID>]` over JSON-RPC 2.0 stdio; exposes 22 tools (`ifa_devices` lists connected phones; pass `udid` on phone tools for concurrent multi-phone control)
+- Safety: every touch, key, typed string, and submit passes one input gate with a money guard enabled by default (`[guard]` in `config.toml`; cannot be disabled by CLI flags, env vars, MCP args, or scripts)
+- Full single-file doc bundle: [`llms-full.txt`](llms-full.txt)
+
+## Tutorials
+
+- [Getting Started with IFA](docs/tutorials/getting-started.md): Build `ifa`, pair a real iPhone, run `ifa setup` and `ifa doctor`, read the accessibility tree, tap an element, take a screenshot, and connect over Wi-Fi.
+
+## How-to Guides
+
+- [Connect MCP Agents](docs/how-to/connect-mcp-agents.md): Register `ifa mcp` in Claude Code or JSON MCP clients, filter tools with `--tools`, drive multiple iPhones in parallel with `udid`, and handle `unknown` / `guarded_action` outcomes.
+- [Write Automation Scripts and Batches](docs/how-to/write-automation-scripts.md): Write sandboxed QuickJS scripts (`ifa script` / `ifa run`), save personal scripts, read lists with `readList`, and build JSON step batches (`ifa batch`) with date templates and `when` conditions.
+- [Configure the Safety Guard and Private Outputs](docs/how-to/configure-safety-guard.md): Understand money-guard rules in normal and finance apps, customize `[guard]` in `config.toml`, apply changes with `ifa stop`, and review `0600`/`0700` and never-overwrite file guarantees.
+
+## Reference
+
+- [IFA Reference Index](docs/reference/index.md): Quick lookup for global flags, exit codes, all 26 visible CLI commands, all 22 MCP tools, selector syntax, keys/buttons, `config.toml`, `IFA_*` environment variables, and daemon time budgets.
+- [Documentation Hub](docs/README.md): Four-quadrant Diátaxis overview and links into the behavior specs.
+- [Behavior Spec Overview](spec/README.md): Contract boundaries, dependencies, vendored `jktcp` rationale, and acceptance fixtures.
+- [CLI Surface Spec](spec/cli.md): Exact CLI flags, JSON result envelope, phone selection precedence, and `--human` output rules.
+- [MCP Server Spec](spec/mcp.md): JSON-RPC 2.0 stdio transport, tool schemas, per-phone FIFO lanes, `ifa_launch`, and `ifa_dnd`.
+- [Daemon & IPC Spec](spec/daemon.md): Socket/named-pipe transport, build-stamp replacement, per-command budgets, and idle exit.
+- [Configuration & Environment Spec](spec/config-env.md): `config.toml`, environment variables, state directory layout, and `events/<pid>.jsonl`.
+- [Scripts, Batches & Actions Spec](spec/scripting.md): QuickJS globals, 13 batch step kinds, selector matching, clipboard typing, and list strides.
+- [Money Guard & Privacy Spec](spec/guard.md): Input gate rules, finance-app detection, private file modes, and never-overwrite outputs.
+
+## Explanation
+
+- [Architecture & Design](docs/explanation/architecture.md): One-way 10-layer module architecture, single command registry, input gate flow, resident daemon lifecycle, CoreDevice tunnel with vendored `jktcp`, and multi-phone isolation.
+
+## Optional
+
+- [Device Protocol Spec](spec/device-protocol.md): `usbmuxd` discovery, pairing, DDI mount, CoreDevice tunnel, RSD, and HID touch sessions.
+- [Accessibility Spec](spec/accessibility.md): `axAuditDaemon` DTX messages, `NSKeyedArchiver` decoding, and two-pass tree dumps.
+- [Media & Displays Spec](spec/media.md): PNG screenshots, HEVC-to-MP4 screen recording, rotation, and iPhone Duo displays.
+- [Syslog Capture Spec](spec/syslog.md): Background `os_trace_relay` capture, app/process filters, ring buffer, and JSONL output.
+- [Real-Phone Integration Tests](REAL-PHONE.md): `#[ignore]` hardware verification suite (`IFA_REAL_UDID=<udid> cargo test -- --ignored --test-threads=1`).
+- [README](README.md): Project front page, system overview diagram, quick start, and origins.
