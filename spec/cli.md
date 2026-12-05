@@ -232,6 +232,10 @@ Used by every command marked CLI or daemon in section 3. First match wins:
    - usbmuxd unreachable → `usbmuxd_unreachable` with the connection error text.
 
 All are `not_sent`, exit 1. Selection writes a `device_selection` event (`config-env.md` §4) when it had to list.
+`ifa mcp` uses this selection for its default phone, but starts with no default instead of failing on
+`multiple_devices`; its calls then pick a phone with a `udid` argument (`mcp.md` "Several phones"). Separate CLI calls
+with different `--udid` values run at the same time, each against its own phone's daemon.
+
 A UDID given by flag, env or config is used as is; it need not be connected (the request may then fail on the phone
 side). Selection does not consult saved Wi-Fi addresses; the connection layer does (`device-protocol.md`).
 
@@ -380,3 +384,5 @@ its own language the same way in its own process (its environment is inherited f
 17. `IFA_LANG=ko ifa read` with no phone → `error.hint` is Korean, `error.message` is `no iPhone is connected`.
 18. `ifa screenshot -o shot.png` run in `/tmp/x` sends `path` `/tmp/x/shot.png`.
 19. stdout piped: the JSON is a single line; stdout a terminal: pretty-printed.
+20. Two phones A and B, each daemon taking 1.5 s per request: `ifa --udid A read` and `ifa --udid B read` started
+    together each answer from their own phone, and their requests overlap in time.

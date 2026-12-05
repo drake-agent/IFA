@@ -50,6 +50,10 @@ fn schema(props: Vec<(&str, Value)>, required: &[&str]) -> Value {
 /// Description and input schema of one tool.
 pub fn tool(name: &str) -> Option<(&'static str, Value)> {
     let t = match name {
+        "ifa_devices" => (
+            "List the connected iPhones with their UDIDs and whether each is ready; pass a UDID as `udid` to other tools.",
+            schema(vec![], &[]),
+        ),
         "ifa_connect" => (
             "Check a USB-paired iPhone at an IP address and remember that address for later calls.",
             schema(vec![("ip", str_p("The phone's IP address; link-local IPv6 needs %<interface number>."))], &["ip"]),
@@ -273,9 +277,29 @@ pub fn tool(name: &str) -> Option<(&'static str, Value)> {
     Some(t)
 }
 
+/// The `udid` property every phone tool takes.
+fn udid_p() -> Value {
+    str_p("The phone to use (a UDID from ifa_devices); omit for the server's default phone.")
+}
+
+/// Description and input schema of one tool as offered: a phone tool also
+/// takes `udid`.
+pub fn offered_tool(name: &str) -> Option<(&'static str, Value)> {
+    let (d, mut s) = tool(name)?;
+    if !crate::mcp::PHONELESS.contains(&name)
+        && let Some(props) = s.get_mut("properties").and_then(Value::as_object_mut)
+    {
+        props.insert("udid".into(), udid_p());
+    }
+    Some((d, s))
+}
+
 /// `{name, description, inputSchema}` for each named tool.
 pub fn listing(names: &[&str]) -> Vec<Value> {
-    names.iter().filter_map(|n| tool(n).map(|(d, s)| json!({"name": n, "description": d, "inputSchema": s}))).collect()
+    names
+        .iter()
+        .filter_map(|n| offered_tool(n).map(|(d, s)| json!({"name": n, "description": d, "inputSchema": s})))
+        .collect()
 }
 
 #[cfg(test)]

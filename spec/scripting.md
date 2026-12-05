@@ -5,6 +5,9 @@ This file fixes the behavior shared by `ifa script` / `ifa run` (MCP `ifa_script
 exit codes are in `cli.md`; screen readings and element fields are in `accessibility.md`; the money guard that every
 key, type and submit passes is in `guard.md`.
 
+A script or a batch runs on one phone: the one the call addresses (`--udid` or the MCP `udid` argument). No step,
+global or argument names another phone; to drive two phones at once, send two calls (`mcp.md` "Several phones").
+
 Terms used below:
 
 - **reading**: one accessibility snapshot of the screen. A reading "≤ 1.5 s old" may be reused instead of asking the

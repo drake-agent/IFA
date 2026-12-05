@@ -1,7 +1,7 @@
 # MCP server (`ifa mcp`)
 
-`ifa mcp` exposes the phone commands as Model Context Protocol tools. Every tool except `ifa_scripts` and `ifa_connect`
-is forwarded to the same resident daemon the CLI uses (see `daemon.md`), so a tool returns exactly the JSON object the
+`ifa mcp` exposes the phone commands as Model Context Protocol tools. Every tool except `ifa_devices`, `ifa_scripts`
+and `ifa_connect` is forwarded to the same resident daemon the CLI uses (see `daemon.md`), so a tool returns exactly the JSON object the
 CLI command of the same name prints (see `cli.md` for the shared result envelope and exit codes).
 
 Authoritative input schemas: `spec/acceptance-data/mcp_tools_schema.json` (names, property types, `required`, enums,
@@ -15,14 +15,21 @@ one plain line each. Defaults that a client needs to know (they are not in the s
 - `--tools` takes a comma-separated list. An entry matches a tool by its full name (`ifa_read`) or by the name without
   the `ifa_` prefix (`read`). An empty list (flag absent) offers every tool. The offered tools keep the canonical order
   below, whatever order the list gives.
-- `--udid` selects the phone exactly as for every other command (see `cli.md`).
+- `--udid` selects the server's default phone exactly as for every other command (see `cli.md` §5). One exception:
+  when the selection ends in `multiple_devices` (several phones, none chosen), the server starts anyway with no default
+  phone, and each phone call names its phone with `udid` (see "Several phones"). Every other selection failure prints
+  the failure envelope on stdout and exits 1, as before.
 - On a fatal stdio error the process prints `ifa mcp: <error>` to stderr and exits 1; on end of stdin it exits 0.
 
 ## Transport
 
 - JSON-RPC 2.0 over stdio. One message per line on stdin, one reply per line on stdout, flushed after each line.
 - Blank (whitespace-only) lines are ignored.
-- Requests are handled one at a time, in arrival order: the next line is read only after the previous reply is written.
+- Lines are read and answered in arrival order, except `tools/call`: a phone tool call waits in its phone's queue
+  (see "Several phones"), and `ifa_devices` / `ifa_scripts` run at once. Calls to one phone run one at a time in
+  arrival order and are answered in that order; calls to different phones run at the same time, so their replies may
+  come in any order (match them by `id`). At end of stdin the server finishes and answers every call it read, then
+  exits 0.
 - A line that is not valid JSON gets `{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}`.
 - A message without a string `method`, or without an `id` (a notification), gets no reply at all.
 - `params` that is absent or not an object is treated as `{}`.
@@ -78,6 +85,7 @@ The result object is the common envelope (`cli.md`): `{ok, outcome, elapsed_ms, 
 | `ifa_script` | `code` (string) required; `args` must be an object, `null` or absent | ``ifa_script needs `code` ``; `` `args` takes an object `` |
 | `ifa_run` | `name` (string) required; `args` as above; the saved script must exist | ``ifa_run needs `name` ``; see `scripting.md` for saved-script errors (`script_not_found` etc.) |
 | `ifa_apps` | any arguments are dropped | — |
+| every phone tool | `udid` | see "Several phones" |
 
 `ifa_script` also accepts the code under the key `script` instead of `code`, but only when `code` is absent (models
 that guess the key from the tool name send that). With both present, `code` is used.
@@ -86,9 +94,35 @@ that guess the key from the tool name send that). With both present, `code` is u
 `source` (where it was loaded from: the personal file's path, or `builtin:<name>`). The saved script is read by the MCP
 server process, not by the daemon. The result then carries `script` and `source` as well (see `scripting.md`).
 
+## Several phones
+
+One server can drive several iPhones at once.
+
+- Every tool except `ifa_devices` and `ifa_scripts` takes an optional `udid` string: the phone this call is for. The
+  server removes it before anything else looks at the arguments, so the daemon never sees it and the checks below
+  apply to the rest.
+- `udid` absent, `null` or `""`: the server's default phone (`--udid`, `IFA_UDID`, config `udid`, or the one phone
+  connected when the server started). With no default, the phone is chosen when the call runs, as `cli.md` §5 step 4
+  does: exactly one phone connected → that phone; several → `not_sent` `multiple_devices` with message
+  `<n> iPhones are connected`, the `devices` list, and a hint to pass `udid` (a UDID from `ifa_devices`); none →
+  `no_device`.
+- `udid` that is not a string → `invalid_argument` `` `udid` takes a string ``; a string that is not 1..128 ASCII
+  letters, digits and hyphens → `invalid_argument` `UDID must contain only ASCII letters, digits and hyphens` (exact).
+  Both are answered before any daemon is contacted.
+- A well-formed `udid` is used as is, like `--udid`: it need not be connected; the call then fails on that phone's own
+  daemon (for example `tunnel_failed`, `not_sent`) and never reaches another phone.
+- Each phone has its own queue, keyed by UDID ignoring ASCII case. A call to a phone waits until the calls to that phone
+  read before it have answered; calls to different phones never wait for each other. Each phone's commands still run in
+  that phone's own daemon (`daemon.md`), so the money guard, outcomes, exit-code meaning, the recording slot and the
+  syslog capture are per phone and unchanged.
+- A script, saved script or batch runs on one phone: the one its call addresses. To drive two phones side by side,
+  send two calls.
+- `ifa_devices` (no arguments; any are ignored) lists the phones exactly as `ifa devices` with no phone chosen
+  (`cli.md` §7.1: every listed phone is probed) and adds `default`: the server's default UDID, or `null`.
+
 ## Tools
 
-Canonical order (also the `tools/list` order): `ifa_connect`, `ifa_read`, `ifa_find`, `ifa_tap`, `ifa_swipe`,
+Canonical order (also the `tools/list` order): `ifa_devices`, `ifa_connect`, `ifa_read`, `ifa_find`, `ifa_tap`, `ifa_swipe`,
 `ifa_pinch`, `ifa_scroll`, `ifa_type`, `ifa_key`, `ifa_button`, `ifa_launch`, `ifa_apps`, `ifa_dnd`, `ifa_syslog`,
 `ifa_screenshot`, `ifa_record`, `ifa_batch`, `ifa_script`, `ifa_run`, `ifa_scripts`, `ifa_doctor`.
 
@@ -101,6 +135,7 @@ launch and dnd. The argument parsing of syslog, record and doctor is specified i
 
 | Tool | Required | Inputs and defaults | What it does | Success fields (besides `ok`, `outcome`, `elapsed_ms`) |
 |---|---|---|---|---|
+| `ifa_devices` | — | none | List the phones (see "Several phones"). | as `ifa devices` (`count`, `selected`, `devices`, `discovery_error`, `discovery_warnings`) plus `default` |
 | `ifa_connect` | `ip` | `ip` string; link-local IPv6 needs `%<numeric interface index>` | Verify a paired phone at that address (paired session + reported UDID) and save the address for later commands. Does not repair discovery. Details: `device-protocol.md`, `cli.md` (`ifa connect`). | per `cli.md` |
 | `ifa_read` | — | `app` bool (only the front app's elements), `all` bool (include off-screen), `full` bool (wait for identifiers, ~0.6 s more), `max_age_ms` int (accept a cached reading this young; absent = always a fresh reading, ~1.2 s) | Read the screen. | `screen {width, height}`, `apps`, `count`, `pass` (`"full"` or `"initial"`), `seq`, `elements`, optional `warning` (`display_unknown`). Element shape: `accessibility.md`. |
 | `ifa_find` | `selector` | `selector`, `all` bool | Fresh reading, then every element the selector matches (no ambiguity error). | `selector` (normalized description), `count`, `elements` (full element objects); `note` when the selector uses `id` but the reading carried no identifiers: `this reading came without identifiers, so id= could not match; try again` |
@@ -213,7 +248,7 @@ REAL-PHONE: Control Center layout, labels and the 800 ms hold opening the list w
 14. `ifa_scripts` → `count` ≥ 4 and the four built-in names present with non-empty descriptions.
 15. A successful tool result → `content[0].type == "text"`, its text parses to an object with `ok: true`,
     `isError: false`.
-16. `ifa_pinch` schema properties are exactly `at, direction, duration_ms, rotate, scale`, none required,
+16. `ifa_pinch` schema properties are exactly `at, direction, duration_ms, rotate, scale, udid`, none required,
     `direction` enum `["in","out"]`.
 17. `ifa_syslog` schema requires only `action` with enum `start, read, stop, status` and has `after, grep, max,
     output, max_mb, buffer_entries, buffer_mb, app, process, pid, level`; `app` items are strings.
@@ -221,3 +256,18 @@ REAL-PHONE: Control Center layout, labels and the 800 ms hold opening the list w
 19. `ifa_launch` schema: `arguments.items.type == "string"`, `environment.additionalProperties.type == "string"`.
 20. `ifa_launch {"app":"x","environment":{"A=B":"1"}}` → `invalid_argument` before anything is sent;
     `{"app":"x","environment":{"A":"1=2"}}` passes validation.
+21. Every tool's schema except `ifa_devices` and `ifa_scripts` has a string property `udid`, not required.
+22. Two phones A and B, each daemon taking 1.5 s per request, server started with neither chosen: `ifa_read
+    {"udid": A}` then `ifa_find {"udid": B, ...}` on back-to-back lines → each lands on its own phone's daemon, the
+    daemon requests carry no `udid`, the two requests overlap in time and the session takes less than 3 s.
+23. Same phones: `ifa_read {"udid": A}`, `ifa_key {"udid": A, ...}`, `ifa_read {"udid": B}` → A's daemon gets `read`
+    then `key`, one after the other, and the reply to the first comes before the reply to the second; B's request
+    runs while A's first runs.
+24. Same phones, no default: `ifa_tap {"target": "OK"}` → `not_sent` `multiple_devices`, `2 iPhones are connected`,
+    `devices` lists both, the hint mentions `udid`; no daemon contacted.
+25. `ifa mcp --udid B`: a call without `udid` (or with `""` or `null`) lands on B; with `"udid": A` on A.
+26. `udid` `"../x"`, `7` or `"a b"` → `invalid_argument`, no daemon contacted, no socket created. A well-formed UDID of a
+    phone that is not connected → `ok: false`, `not_sent`, neither A's nor B's daemon contacted.
+27. `ifa_devices` → `count: 2`, both UDIDs, `default: null`; under `--udid A` → `default: A`.
+28. A guard refusal on A (`guarded_action`, `not_sent`) and a success on B for the same tap sent side by side: each
+    reply carries its own phone's result.

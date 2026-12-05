@@ -365,9 +365,11 @@ pub fn budget(name: &str) -> Duration {
     Duration::from_secs(budget_secs(name))
 }
 
-/// MCP tools in canonical order (also the `tools/list` order). `connect`,
-/// `run` and `scripts` are answered by the MCP process or map to `script`.
+/// MCP tools in canonical order (also the `tools/list` order). `devices`,
+/// `connect`, `run` and `scripts` are answered by the MCP process or map to
+/// `script`.
 pub const TOOLS: &[&str] = &[
+    "ifa_devices",
     "ifa_connect",
     "ifa_read",
     "ifa_find",
@@ -475,7 +477,7 @@ mod tests {
     #[test]
     fn every_forwarded_tool_is_a_command() {
         // Answered by the MCP process, or mapped to `script`.
-        const LOCAL_TOOLS: &[&str] = &["ifa_connect", "ifa_run", "ifa_scripts"];
+        const LOCAL_TOOLS: &[&str] = &["ifa_devices", "ifa_connect", "ifa_run", "ifa_scripts"];
         for t in TOOLS {
             let name = t.strip_prefix("ifa_").unwrap();
             if !LOCAL_TOOLS.contains(t) {
