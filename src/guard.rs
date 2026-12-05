@@ -61,6 +61,10 @@ const KO_VIEW: &[&str] = &[
     "합계",
     "명세",
     "예정일",
+    "했던",
+    "이력",
+    "후기",
+    "리뷰",
 ];
 
 /// English money verbs, as whole words: "Pay ₩30,000", "Buy now",
@@ -106,6 +110,7 @@ const CONFIRM_ENDINGS: &[&str] = &["확인", "승인", "동의", "완료", "동�
 /// Banks, cards, brokers, exchanges and pay apps, by bundle id prefix.
 const FINANCE_BUNDLES: &[&str] = &[
     "viva.republica.toss",
+    "com.vivarepublica.cash",
     "com.kakaobank",
     "com.kakaopay",
     "com.kbstar",
@@ -205,6 +210,66 @@ const SUBMIT_KEYS: &[&str] = &[
     "다음",
 ];
 
+/// Exact (whitespace-squashed, lowercased) labels of a plain chat send button
+/// that may be exempted inside an `allow_chat_send_apps` messenger when no
+/// money or payment UI is visible anywhere on screen.
+const CHAT_SEND_EXACT: &[&str] = &["보내기", "send"];
+
+/// Extra money/transfer phrases on screen that disable the chat-send exemption
+/// (for example KakaoPay 송금 opened inside KakaoTalk). Matched WITHOUT the
+/// `KO_VIEW` exemption so phrases like "송금 금액" or "보낼까요" still trigger.
+const CHAT_MONEY_CONTEXT: &[&str] = &[
+    "카카오페이",
+    "kakaopay",
+    "송금",
+    "이체",
+    "결제",
+    "보낼까요",
+    "보낼금액",
+    "얼마를보낼까요",
+    "받는분",
+    "받는사람",
+    "정산하기",
+    "계좌번호",
+    "잔액",
+    "선물하기",
+    "출금",
+    "충전",
+    "환전",
+    "transfer",
+    "payment",
+    "checkout",
+];
+
+/// Whether `text` (squashed, lowercased) contains a currency amount such as
+/// `50,000원`, `₩30,000`, `$12.50`, `10000krw`, or `50usd`.
+fn has_currency_amount(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    // Symbol followed by digit: ₩1000, $50, €10, £20, ¥500
+    for sym in ["₩", "$", "€", "£", "¥"] {
+        let mut from = 0;
+        while let Some(pos) = text[from..].find(sym) {
+            let after = from + pos + sym.len();
+            if text[after..].chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                return true;
+            }
+            from = after;
+        }
+    }
+    // Digit followed by unit: 50,000원, 1000krw, 50usd, 100jpy, 20eur
+    for unit in ["원", "krw", "usd", "jpy", "eur"] {
+        let mut from = 0;
+        while let Some(pos) = text[from..].find(unit) {
+            let idx = from + pos;
+            if idx > 0 && bytes[idx - 1].is_ascii_digit() {
+                return true;
+            }
+            from = idx + unit.len();
+        }
+    }
+    false
+}
+
 fn squash(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect()
 }
@@ -256,6 +321,27 @@ impl GuardConfig {
                 .map(|p| p.to_string())
                 .chain(extra.iter().map(|e| squash(e)))
                 .any(|p| !p.is_empty() && n.contains(&p))
+        });
+        by_bundle || by_name
+    }
+
+    /// Whether the app in front is explicitly listed in `allow_chat_send_apps`
+    /// and is NOT itself a finance app. Uses exact bundle id (or dot prefix)
+    /// or exact whitespace-squashed app name to avoid over-broad matches.
+    pub fn is_chat_send_app(&self, bundle: Option<&str>, name: Option<&str>) -> bool {
+        if self.allow_chat_send_apps.is_empty() || self.is_finance_app(bundle, name) {
+            return false;
+        }
+        let by_bundle = bundle.is_some_and(|b| {
+            let b = b.to_lowercase();
+            self.allow_chat_send_apps
+                .iter()
+                .map(|s| s.to_lowercase())
+                .any(|p| !p.is_empty() && (b == p || b.starts_with(&format!("{p}."))))
+        });
+        let by_name = name.is_some_and(|n| {
+            let n = squash(n);
+            self.allow_chat_send_apps.iter().map(|s| squash(s)).any(|p| !p.is_empty() && n == p)
         });
         by_bundle || by_name
     }
@@ -337,34 +423,99 @@ fn names(el: &Element) -> impl Iterator<Item = &String> {
     [&el.label, &el.value, &el.hint].into_iter().flatten().filter(|n| !n.trim().is_empty())
 }
 
+fn is_plain_chat_send(label: &str) -> bool {
+    CHAT_SEND_EXACT.contains(&squash(label).as_str())
+}
+
+/// Whether the screen shows any money, payment, currency amount, or transfer
+/// UI (such as KakaoPay 송금 inside KakaoTalk). When true, the
+/// `allow_chat_send_apps` exemption never applies.
+pub fn screen_has_money_context(cfg: &GuardConfig, screen: &Screen) -> bool {
+    for el in screen.elements.iter().filter(|e| e.on_screen && e.role != "application") {
+        for name in names(el) {
+            let sq = squash(name);
+            if is_plain_chat_send(name) {
+                continue;
+            }
+            if has_currency_amount(&sq) {
+                return true;
+            }
+            if CHAT_MONEY_CONTEXT.iter().any(|w| sq.contains(w)) {
+                return true;
+            }
+            if FINANCE_NAMES.iter().any(|w| !w.is_empty() && sq.contains(w)) {
+                return true;
+            }
+            if cfg.refuses_label(name, false).is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Why an element's names (label, value, hint) make pressing it refused.
 fn money_in(cfg: &GuardConfig, el: &Element, finance: bool) -> Option<String> {
     names(el).find_map(|n| cfg.refuses_label(n, finance))
 }
 
+/// Same as [`money_in`], except a plain chat-send label (`보내기` / `Send`)
+/// passes when `allow_chat_send` is true.
+fn money_in_ctx(cfg: &GuardConfig, el: &Element, finance: bool, allow_chat_send: bool) -> Option<String> {
+    names(el).find_map(|n| {
+        if allow_chat_send && !finance && is_plain_chat_send(n) {
+            return None;
+        }
+        cfg.refuses_label(n, finance)
+    })
+}
+
 /// What a touch at (x, y) on `screen` would press, judged at the point and
 /// at each point the rounding could move it to ([`around`]).
 pub fn check_point(cfg: &GuardConfig, screen: &Screen, finance: bool, x: f64, y: f64) -> Result<(), Fail> {
+    let (bundle, name) = front_app(screen);
+    let chat_app = !finance && cfg.is_chat_send_app(bundle, name);
+    check_point_ctx(cfg, screen, finance, chat_app, x, y)
+}
+
+/// Like [`check_point`], with `chat_send_app` resolved by the caller (which
+/// can also match the front app's bundle id via the installed apps list).
+pub fn check_point_ctx(
+    cfg: &GuardConfig,
+    screen: &Screen,
+    finance: bool,
+    chat_send_app: bool,
+    x: f64,
+    y: f64,
+) -> Result<(), Fail> {
     if !cfg.enabled {
         return Ok(());
     }
-    around(screen, (x, y)).into_iter().try_for_each(|(x, y)| check_exact(cfg, screen, finance, x, y))
+    let allow_chat_send = !finance && chat_send_app && !screen_has_money_context(cfg, screen);
+    around(screen, (x, y)).into_iter().try_for_each(|(x, y)| check_exact(cfg, screen, finance, allow_chat_send, x, y))
 }
 
 /// What a touch exactly at (x, y) would press, judged. The smallest element
 /// under the point and every control around it count: a tap on a button's
 /// text presses the button.
-fn check_exact(cfg: &GuardConfig, screen: &Screen, finance: bool, x: f64, y: f64) -> Result<(), Fail> {
+fn check_exact(
+    cfg: &GuardConfig,
+    screen: &Screen,
+    finance: bool,
+    allow_chat_send: bool,
+    x: f64,
+    y: f64,
+) -> Result<(), Fail> {
     let hits = hits(screen, x, y);
     let pressed: Vec<&Element> =
         hits.iter().enumerate().filter(|(i, e)| *i == 0 || is_control(e)).map(|(_, e)| *e).collect();
     for el in &pressed {
-        if let Some(why) = money_in(cfg, el, finance) {
+        if let Some(why) = money_in_ctx(cfg, el, finance, allow_chat_send) {
             return Err(refusal(&why, Some(el)));
         }
         // The keyboard's Go or Return submits like the Return key.
         if el.role == "key" && el.label.as_deref().is_some_and(|l| SUBMIT_KEYS.contains(&squash(l).as_str())) {
-            check_submit(cfg, screen, finance)?;
+            check_submit_allowed(cfg, screen, finance, allow_chat_send)?;
         }
     }
     // In a finance app the control pressed must name itself; a hint, or the
@@ -466,6 +617,25 @@ fn is_control(e: &Element) -> bool {
 /// Return, Enter or Space submit what is on screen: refuse them in a finance
 /// app, and anywhere a money control is showing (a web checkout form).
 pub fn check_submit(cfg: &GuardConfig, screen: &Screen, finance: bool) -> Result<(), Fail> {
+    let (bundle, name) = front_app(screen);
+    let chat_app = !finance && cfg.is_chat_send_app(bundle, name);
+    check_submit_ctx(cfg, screen, finance, chat_app)
+}
+
+/// Like [`check_submit`], with `chat_send_app` resolved by the caller.
+pub fn check_submit_ctx(cfg: &GuardConfig, screen: &Screen, finance: bool, chat_send_app: bool) -> Result<(), Fail> {
+    if !cfg.enabled {
+        return Ok(());
+    }
+    let money_context = chat_send_app && screen_has_money_context(cfg, screen);
+    if money_context {
+        return Err(refusal("submitting while money context is on screen", None));
+    }
+    let allow_chat_send = !finance && chat_send_app && !money_context;
+    check_submit_allowed(cfg, screen, finance, allow_chat_send)
+}
+
+fn check_submit_allowed(cfg: &GuardConfig, screen: &Screen, finance: bool, allow_chat_send: bool) -> Result<(), Fail> {
     if !cfg.enabled {
         return Ok(());
     }
@@ -473,10 +643,8 @@ pub fn check_submit(cfg: &GuardConfig, screen: &Screen, finance: bool) -> Result
         return Err(refusal("submitting in a finance app", None));
     }
     for el in screen.elements.iter().filter(|e| e.on_screen && is_control(e)) {
-        for name in names(el) {
-            if let Some(why) = cfg.refuses_label(name, false) {
-                return Err(refusal(&format!("submitting while {why} is on screen"), Some(el)));
-            }
+        if let Some(why) = money_in_ctx(cfg, el, false, allow_chat_send) {
+            return Err(refusal(&format!("submitting while {why} is on screen"), Some(el)));
         }
     }
     Ok(())

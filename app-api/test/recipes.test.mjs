@@ -1,0 +1,372 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const RECIPES_DIR = path.resolve(__dirname, '..', 'recipes');
+
+/**
+ * Helper matching real IFA `read()` output shape (`src/actions.rs:262`):
+ * `{ screen: { width, height }, elements: [...] }`.
+ */
+function makeReading(elements, width = 390, height = 844) {
+  return { screen: { width, height }, elements };
+}
+
+function runRecipeMock(recipeName, args, phone) {
+  const code = fs.readFileSync(path.join(RECIPES_DIR, `${recipeName}.js`), 'utf8');
+  const calls = [];
+  const logs = [];
+  const outputs = {};
+
+  const record = (cmd, payload) => calls.push({ cmd, payload });
+
+  const sandbox = {
+    args: args || {},
+    launch(app, opts = {}) {
+      record('launch', { app, opts });
+      if (phone.onLaunch) phone.onLaunch(app, opts);
+      return { ok: true, outcome: 'done', foreground: true, app };
+    },
+    read(opts = {}) {
+      record('read', opts);
+      const reading = phone.currentScreen();
+      return { ok: true, outcome: 'done', ...reading };
+    },
+    tap(target, opts = {}) {
+      record('tap', { target, opts });
+      if (phone.onTap) {
+        const res = phone.onTap(target, opts);
+        if (res) return { ok: true, outcome: 'done', ...res };
+      }
+      return { ok: true, outcome: 'done', screen_changed: true };
+    },
+    type(text, opts = {}) {
+      record('type', { text, opts });
+      if (phone.onType) {
+        const res = phone.onType(text, opts);
+        if (res) return { ok: true, outcome: 'done', ...res };
+      }
+      return { ok: true, outcome: 'done', value: text, value_changed: true };
+    },
+    key(name, opts = {}) {
+      record('key', { name, opts });
+      if (phone.onKey) {
+        const res = phone.onKey(name, opts);
+        if (res) return { ok: true, outcome: 'done', ...res };
+      }
+      return { ok: true, outcome: 'done', key: name, screen_changed: true };
+    },
+    scroll(direction, opts = {}) {
+      record('scroll', { direction, opts });
+      const changed = phone.onScroll ? phone.onScroll(direction, opts) : false;
+      return { ok: true, outcome: 'done', screen_changed: Boolean(changed) };
+    },
+    waitFor(selector, opts = {}) {
+      record('wait_for', { selector, opts });
+      if (phone.onWaitFor) phone.onWaitFor(selector, opts);
+      return { ok: true, outcome: 'done', element: { id: 'w1', role: 'text', label: 'ok' } };
+    },
+    sleep() {},
+    log(...xs) {
+      logs.push(xs.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join(' '));
+    },
+    output(k, v) {
+      outputs[String(k)] = v === undefined ? null : v;
+    },
+    console: {
+      log(...xs) {
+        logs.push(xs.join(' '));
+      },
+    },
+  };
+
+  const wrapped = `(function(args) { "use strict";\n${code}\n})(args)`;
+  const result = vm.runInNewContext(wrapped, sandbox, { filename: `${recipeName}.js` });
+  const merged = result && typeof result === 'object' ? { ...outputs, ...result } : outputs;
+  return { outputs: merged, calls, logs };
+}
+
+test('coupang-search dismisses popup, searches, and parses product cards', () => {
+  let state = 'popup';
+  const screens = {
+    popup: makeReading([
+      { id: 'p1', role: 'button', label: '닫기', frame: { x: 320, y: 120, w: 40, h: 40 } },
+      { id: 's1', role: 'search_field', label: '쿠팡에서 검색하세요', frame: { x: 20, y: 100, w: 300, h: 40 } },
+    ]),
+    home: makeReading([
+      { id: 's1', role: 'search_field', label: '쿠팡에서 검색하세요', frame: { x: 20, y: 100, w: 300, h: 40 } },
+    ]),
+    results: makeReading([
+      {
+        id: 'r1',
+        role: 'cell',
+        label: '탐사수 무라벨 생수 2L 12개, 8,900원, 로켓배송, 별점 4.9 (124,500)',
+        frame: { x: 12, y: 180, w: 366, h: 120 },
+      },
+      {
+        id: 'r2',
+        role: 'cell',
+        label: '광고, 프리미엄 미네랄 워터 2L 6개, 12,500원, 로켓와우, 별점 4.7 (312)',
+        frame: { x: 12, y: 320, w: 366, h: 120 },
+      },
+    ]),
+  };
+
+  const { outputs, calls } = runRecipeMock(
+    'coupang-search',
+    { query: '생수 2L', limit: 5, maxScrolls: 1 },
+    {
+      currentScreen: () => screens[state],
+      onTap(target) {
+        if (state === 'popup' && target.x >= 320) state = 'home';
+      },
+      onType(text, opts) {
+        assert.equal(text, '생수 2L');
+        assert.equal(opts.submit, false);
+      },
+      onKey(name) {
+        assert.equal(name, 'Return');
+        state = 'results';
+      },
+      onScroll: () => false,
+    },
+  );
+
+  assert.equal(outputs.app, 'coupang');
+  assert.equal(outputs.count, 2);
+  assert.equal(outputs.results[0].title, '탐사수 무라벨 생수 2L 12개');
+  assert.equal(outputs.results[0].price, 8900);
+  assert.equal(outputs.results[0].rocket, true);
+  assert.equal(outputs.results[0].rating, 4.9);
+  assert.equal(outputs.results[0].reviewCount, 124500);
+  assert.equal(outputs.results[0].sponsored, false);
+  assert.equal(outputs.results[1].sponsored, true);
+  assert.equal(calls.filter((c) => c.cmd === 'launch').length, 1);
+});
+
+test('coupang-product opens first result and respects openResult="false" string arg', () => {
+  let state = 'list';
+  const screens = {
+    list: makeReading([
+      { id: 'c1', role: 'cell', label: '로지텍 무소음 마우스 M331, 24,900원, 로켓배송', frame: { x: 10, y: 200, w: 370, h: 100 } },
+    ]),
+    detail: makeReading([
+      { id: 't1', role: 'text', label: '로지텍 무소음 무선 마우스 M331 블랙', frame: { x: 16, y: 150, w: 350, h: 40 } },
+      { id: 't2', role: 'text', label: '24,900원', frame: { x: 16, y: 210, w: 120, h: 30 } },
+      { id: 't3', role: 'text', label: '내일(일) 새벽 도착 보장 로켓배송', frame: { x: 16, y: 260, w: 280, h: 24 } },
+      { id: 't4', role: 'text', label: '판매자: 쿠팡(주)', frame: { x: 16, y: 300, w: 200, h: 24 } },
+      { id: 't5', role: 'text', label: '별점 4.8 (8,410)', frame: { x: 16, y: 340, w: 160, h: 24 } },
+    ]),
+  };
+
+  // String "false" from CLI --arg openResult=false must NOT tap the card.
+  const noTap = runRecipeMock(
+    'coupang-product',
+    { openResult: 'false', maxScrolls: 0 },
+    { currentScreen: () => screens.detail },
+  );
+  assert.equal(noTap.calls.filter((c) => c.cmd === 'tap').length, 0);
+
+  const { outputs } = runRecipeMock(
+    'coupang-product',
+    { position: 1, maxScrolls: 0 },
+    {
+      currentScreen: () => screens[state],
+      onTap() {
+        state = 'detail';
+      },
+    },
+  );
+
+  assert.equal(outputs.price, 24900);
+  assert.equal(outputs.rocket, true);
+  assert.equal(outputs.rating, 4.8);
+  assert.equal(outputs.reviewCount, 8410);
+  assert.equal(outputs.stock, 'in_stock');
+});
+
+test('coupang-orders reads order history without touching purchase buttons', () => {
+  const screen = makeReading([
+    { id: 'd1', role: 'text', label: '2026. 12. 03 주문', frame: { x: 16, y: 140, w: 200, h: 24 } },
+    { id: 'o1', role: 'cell', label: '배송완료, 탐사수 2L 12개, 8,900원', frame: { x: 16, y: 180, w: 350, h: 80 } },
+  ]);
+
+  const { outputs } = runRecipeMock(
+    'coupang-orders',
+    { limit: 5, maxScrolls: 0 },
+    { currentScreen: () => screen },
+  );
+
+  assert.equal(outputs.count, 1);
+  assert.equal(outputs.orders[0].status, '배송완료');
+  assert.equal(outputs.orders[0].price, 8900);
+});
+
+test('toss-accounts is strictly read-only and toss-transactions fails cleanly if target row missing', () => {
+  const home = makeReading([
+    { id: 'a1', role: 'cell', label: '토스뱅크 통장, 1,234,500원', frame: { x: 16, y: 200, w: 358, h: 64 } },
+    { id: 'a2', role: 'button', label: '송금', frame: { x: 310, y: 210, w: 60, h: 36 } },
+    { id: 'a3', role: 'cell', label: 'KB국민 주거래 통장, 450,000원', frame: { x: 16, y: 280, w: 358, h: 64 } },
+  ]);
+
+  const { outputs, calls } = runRecipeMock(
+    'toss-accounts',
+    { maxScrolls: 0 },
+    { currentScreen: () => home },
+  );
+  assert.equal(outputs.readOnly, true);
+  assert.equal(outputs.count, 2);
+  assert.equal(calls.filter((c) => c.cmd === 'tap' || c.cmd === 'type').length, 0);
+
+  // Must NOT silently parse home balances as transactions when account row isn't found.
+  assert.throws(
+    () => runRecipeMock('toss-transactions', { account: '없는통장', maxScrolls: 0 }, { currentScreen: () => home }),
+    /찾을 수 없습니다/,
+  );
+
+  let state = 'home';
+  const screens = {
+    home: makeReading([
+      { id: 'c1', role: 'cell', label: '이번 달 쓴 금액 320,000원', frame: { x: 16, y: 400, w: 358, h: 64 } },
+    ]),
+    spending: makeReading([
+      { id: 'd1', role: 'text', label: '12월 5일', frame: { x: 16, y: 160, w: 120, h: 20 } },
+      { id: 't1', role: 'cell', label: '스타벅스, -5,600원', frame: { x: 16, y: 200, w: 358, h: 56 } },
+      { id: 't2', role: 'cell', label: '스타벅스, -5,600원', frame: { x: 16, y: 270, w: 358, h: 56 } },
+    ]),
+  };
+  const tx = runRecipeMock(
+    'toss-transactions',
+    { maxScrolls: 0 },
+    {
+      currentScreen: () => screens[state],
+      onTap() {
+        state = 'spending';
+      },
+    },
+  );
+  assert.equal(tx.outputs.count, 2);
+});
+
+test('kakao-send-prepare and kakao-send-confirm enforce exact room matching (never partial match)', () => {
+  const wrongRoomScreen = makeReading([
+    { id: 'h1', role: 'header', label: '엄마 모임 4', frame: { x: 120, y: 54, w: 150, h: 28 } },
+    { id: 'm1', role: 'text', label: '엄마', frame: { x: 20, y: 118, w: 60, h: 24 } },
+    { id: 'in1', role: 'text_field', label: '메시지 입력', value: '', frame: { x: 20, y: 760, w: 280, h: 40 } },
+    { id: 's1', role: 'button', label: '보내기', frame: { x: 312, y: 760, w: 66, h: 40 } },
+  ]);
+
+  // "엄마" must NOT match "엄마 모임 4" header or a message bubble saying "엄마" at y=118!
+  assert.throws(
+    () => runRecipeMock('kakao-send-prepare', { room: '엄마', message: '안녕' }, { currentScreen: () => wrongRoomScreen }),
+    /찾을 수 없습니다/,
+  );
+  assert.throws(
+    () =>
+      runRecipeMock(
+        'kakao-send-confirm',
+        { confirmed: true, room: '엄마', message: '안녕' },
+        { currentScreen: () => wrongRoomScreen },
+      ),
+    /유일하게 찾을 수 없어/,
+  );
+});
+
+test('kakao-send-prepare verify vs draft, overwrite protection, KakaoPay block, and post-send check', () => {
+  let drafted = '';
+  let clearedOnSend = true;
+  const makeRoom = () =>
+    makeReading([
+      { id: 'h1', role: 'header', label: '엄마', frame: { x: 150, y: 54, w: 90, h: 28 } },
+      { id: 'm1', role: 'text', label: '집에 도착했어?', frame: { x: 20, y: 220, w: 240, h: 40 } },
+      { id: 'in1', role: 'text_field', label: '메시지 입력', value: drafted, frame: { x: 20, y: 760, w: 280, h: 40 } },
+      { id: 's1', role: 'button', label: '보내기', frame: { x: 312, y: 760, w: 66, h: 40 } },
+    ]);
+
+  // Verify stage: never touches input or send button.
+  const verify = runRecipeMock('kakao-send-prepare', { room: '엄마', message: '도착했어요' }, { currentScreen: makeRoom });
+  assert.equal(verify.outputs.sendUiOpened, false);
+  assert.equal(verify.outputs.sent, false);
+  assert.equal(verify.calls.filter((c) => c.cmd === 'type' || c.cmd === 'tap').length, 0);
+
+  // Draft stage refuses to overwrite an existing different draft unless overwriteDraft=true.
+  drafted = '사람이 쓰고 있던 글';
+  assert.throws(
+    () => runRecipeMock('kakao-send-prepare', { room: '엄마', message: '새 메시지', stage: 'draft' }, { currentScreen: makeRoom }),
+    /이미 작성 중인 초안/,
+  );
+
+  // Draft with overwriteDraft=true succeeds without tapping Send.
+  const draftRes = runRecipeMock(
+    'kakao-send-prepare',
+    { room: '엄마', message: '새 메시지', stage: 'draft', overwriteDraft: true },
+    {
+      currentScreen: makeRoom,
+      onType(text, opts) {
+        assert.equal(opts.submit, false);
+        drafted = text;
+        return { value: drafted };
+      },
+    },
+  );
+  assert.equal(draftRes.outputs.typedValue, '새 메시지');
+  assert.equal(draftRes.calls.some((c) => c.cmd === 'tap' && c.payload.target.x >= 310), false);
+
+  // Cancel refuses to wipe if draft doesn't match expected message.
+  const skipCancel = runRecipeMock(
+    'kakao-send-cancel',
+    { room: '엄마', message: '다른 메시지' },
+    { currentScreen: makeRoom },
+  );
+  assert.equal(skipCancel.outputs.cleared, false);
+  assert.equal(skipCancel.outputs.skippedReason, 'draft_mismatch');
+
+  // Minimal KakaoPay confirmation sheet ("50,000원을 보낼까요?") is blocked in both prepare and confirm.
+  const kakaopayMinimal = makeReading([
+    { id: 'h1', role: 'header', label: '엄마', frame: { x: 150, y: 54, w: 90, h: 28 } },
+    { id: 'q', role: 'text', label: '홍길동님에게 50,000원을 보낼까요?', frame: { x: 30, y: 200, w: 300, h: 40 } },
+    { id: 's1', role: 'button', label: '보내기', frame: { x: 312, y: 760, w: 66, h: 40 } },
+  ]);
+  assert.throws(
+    () => runRecipeMock('kakao-send-confirm', { confirmed: true, room: '엄마', message: 'hi' }, { currentScreen: () => kakaopayMinimal }),
+    /안전 차단/,
+  );
+
+  // Confirm checks post-send effect (throws if neither screen_changed nor inputCleared).
+  drafted = '도착했어요!';
+  clearedOnSend = false;
+  assert.throws(
+    () =>
+      runRecipeMock(
+        'kakao-send-confirm',
+        { confirmed: true, room: '엄마', message: '도착했어요!' },
+        {
+          currentScreen: makeRoom,
+          onTap() {
+            return { screen_changed: false };
+          },
+        },
+      ),
+    /확인되지 않았습니다/,
+  );
+
+  // Happy path confirm clears input and reports sent: true.
+  clearedOnSend = true;
+  const sent = runRecipeMock(
+    'kakao-send-confirm',
+    { confirmed: true, room: '엄마', message: '도착했어요!' },
+    {
+      currentScreen: makeRoom,
+      onTap(target) {
+        if (target.x >= 310 && clearedOnSend) drafted = '';
+        return { screen_changed: true };
+      },
+    },
+  );
+  assert.equal(sent.outputs.sent, true);
+  assert.equal(sent.outputs.inputCleared, true);
+});
