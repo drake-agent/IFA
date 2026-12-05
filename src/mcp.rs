@@ -108,6 +108,10 @@ pub async fn serve(default: Option<String>, filter: Option<&str>) -> Result<(), 
                             let (server, out) = (server.clone(), out.clone());
                             tasks.spawn(async move {
                                 while let Some(call) = rx.recv().await {
+                                    // Nobody reads answers any more: send nothing more.
+                                    if out.is_closed() {
+                                        break;
+                                    }
                                     let _ = out.send(server.run(call).await);
                                 }
                             });
@@ -125,12 +129,18 @@ pub async fn serve(default: Option<String>, filter: Option<&str>) -> Result<(), 
         }
     };
     drop(lanes);
-    if out.is_closed() {
-        // Nobody can read the answers any more.
-        tasks.abort_all();
+    // Let every queued and running call finish and answer, unless stdout
+    // fails meanwhile: then nobody can read the answers, so stop them all.
+    loop {
+        tokio::select! {
+            joined = tasks.join_next() => if joined.is_none() { break },
+            _ = out.closed() => {
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
+                break;
+            }
+        }
     }
-    // Let every queued and running call finish and answer.
-    while tasks.join_next().await.is_some() {}
     drop(out);
     let written = writer.await.map_err(|e| e.to_string())?;
     written?;
@@ -338,7 +348,9 @@ async fn select(phone: &Phone) -> Phone {
     if *phone != Phone::Select {
         return phone.clone();
     }
-    match crate::usbmux::select_phone(None).await {
+    // Only the listing: the server's choice from flag, env and config was
+    // made at start, and a config edited since must not pick a phone.
+    match crate::usbmux::only_phone().await {
         Ok(u) => Phone::Udid(u),
         Err(f) if f.code == crate::codes::MULTIPLE_DEVICES => Phone::Bad(f.hint(pass_udid_hint())),
         Err(f) => Phone::Bad(f),

@@ -29,7 +29,8 @@ one plain line each. Defaults that a client needs to know (they are not in the s
   (see "Several phones"), and `ifa_devices` / `ifa_scripts` run at once. Calls to one phone run one at a time in
   arrival order and are answered in that order; calls to different phones run at the same time, so their replies may
   come in any order (match them by `id`). At end of stdin the server finishes and answers every call it read, then
-  exits 0.
+  exits 0. Once a reply cannot be written (stdout closed), the server sends no further queued call to any phone, stops
+  the running ones, and exits 1.
 - A line that is not valid JSON gets `{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}`.
 - A message without a string `method`, or without an `id` (a notification), gets no reply at all.
 - `params` that is absent or not an object is treated as `{}`.
@@ -103,7 +104,8 @@ One server can drive several iPhones at once.
   apply to the rest.
 - `udid` absent, `null` or `""`: the server's default phone (`--udid`, `IFA_UDID`, config `udid`, or the one phone
   connected when the server started). With no default, the phone is chosen when the server reads the call (so the call
-  takes its place in that phone's queue in arrival order), as `cli.md` §5 step 4 does: exactly one phone connected → that phone; several → `not_sent` `multiple_devices` with message
+  takes its place in that phone's queue in arrival order) from the phone list alone, as `cli.md` §5 step 4 does (flag,
+  env and config were read at start and are not read again): exactly one phone connected → that phone; several → `not_sent` `multiple_devices` with message
   `<n> iPhones are connected`, the `devices` list, and a hint to pass `udid` (a UDID from `ifa_devices`); none →
   `no_device`.
 - `udid` that is not a string → `invalid_argument` `` `udid` takes a string ``; a string that is not 1..128 ASCII
@@ -274,3 +276,6 @@ REAL-PHONE: Control Center layout, labels and the 800 ms hold opening the list w
 29. Started with A and B, B then gone, no default: `ifa_read {}` then `ifa_key {"udid": A, ...}`, with a slow
     usbmuxd → A's daemon gets `read` then `key`, and the replies come in that order.
 30. stdout closed by the client while stdin stays open: after the next input line the server exits 1.
+31. Started with A and B and no default, then `udid = B` written to the config: a call without `udid` →
+    `multiple_devices`; no daemon contacted.
+32. Two slow calls to A queued, stdin closed, then stdout closed: A's daemon gets only the first; exit 1.

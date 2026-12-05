@@ -307,6 +307,55 @@ fn mcp_exits_when_stdout_closes() {
     drop(stdin);
 }
 
+/// A server that started with no default does not pick up a phone from a
+/// config written while it runs: a call without `udid` still fails with
+/// `multiple_devices`, and nothing reaches either phone.
+#[test]
+fn mcp_config_edited_later_does_not_pick_a_phone() {
+    use std::io::{BufRead, BufReader};
+    let p = two_phones();
+    let mut child = p.cmd().arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n").unwrap();
+    stdout.read_line(&mut line).unwrap();
+    assert!(line.contains("\"id\":1"), "{line}");
+    std::fs::write(p.sb.config().join("config.toml"), format!("udid = \"{B}\"\n")).unwrap();
+    stdin.write_all(format!("{}\n", call(2, "ifa_key", json!({"key": "home"}))).as_bytes()).unwrap();
+    drop(stdin);
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    let r: Value = serde_json::from_str(&line).unwrap();
+    let v: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(v["error"]["code"], "multiple_devices", "{v}");
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    assert_eq!(p.a.connections() + p.b.connections(), 0);
+}
+
+/// stdin and then stdout close while a call to A runs and another waits:
+/// the waiting one is never sent once its answer cannot be written.
+#[test]
+fn mcp_queued_calls_are_dropped_when_stdout_closes() {
+    let p = two_phones();
+    let mut child = p.cmd().arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        for l in [call(1, "ifa_read", json!({"udid": A})), call(2, "ifa_key", json!({"udid": A, "key": "home"}))] {
+            stdin.write_all(format!("{l}\n").as_bytes()).unwrap();
+        }
+    }
+    drop(child.stdout.take());
+    let exited = wait_until(WORK * 3, || child.try_wait().unwrap().is_some());
+    if !exited {
+        let _ = child.kill();
+    }
+    assert!(exited, "the server kept running with stdout closed");
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+    let cmds: Vec<Value> = p.a.requests().iter().map(|q| q["cmd"].clone()).collect();
+    assert_eq!(cmds, [json!("read")], "a call was sent after its answer could no longer be written");
+}
+
 /// Two CLI processes with different `--udid` run against their own daemons
 /// at the same time.
 #[test]
