@@ -89,8 +89,36 @@ async fn view_t10_damage_opens_a_fresh_stream_at_most_every_5_s() {
     s.up(2, Up::Ready(json!({})), now);
     s.up(2, frame(true), now + Duration::from_secs(1));
     assert_eq!(opened(&s), vec![1, 2]);
-    s.up(2, frame(true), now + Duration::from_secs(5));
+    s.tick(now + Duration::from_millis(4900));
+    assert_eq!(opened(&s), vec![1, 2]);
+    s.tick(now + Duration::from_secs(5));
     assert_eq!(opened(&s), vec![1, 2, 3]);
+}
+
+#[tokio::test]
+async fn view_t10_a_failed_fresh_stream_is_tried_again() {
+    let now = Instant::now();
+    let mut s = state();
+    let _a = tab(&mut s);
+    s.up(1, Up::Ready(json!({})), now);
+    s.up(1, frame(true), now);
+    assert_eq!(opened(&s), vec![1, 2]);
+    // The fresh stream fails while the damaged one goes on: it is tried again.
+    s.up(2, Up::Ended("display 1 sent no video".into()), now);
+    s.tick(now + Duration::from_secs(5));
+    assert_eq!(opened(&s), vec![1, 2, 3]);
+}
+
+#[tokio::test]
+async fn view_t10_a_new_setup_mid_stream_opens_a_fresh_stream() {
+    let now = Instant::now();
+    let mut s = state();
+    let mut a = tab(&mut s);
+    s.up(1, Up::Ready(json!({"width": 1})), now);
+    let cfg = crate::view::json_record(CONFIG, &json!({"width": 2}));
+    s.up(1, Up::Record { kind: CONFIG, payload_first: cfg[5], bytes: Arc::new(cfg) }, now);
+    assert_eq!(opened(&s), vec![1, 2]);
+    assert_eq!(kinds(&drain(&mut a)).last(), Some(&CONFIG));
 }
 
 #[tokio::test]

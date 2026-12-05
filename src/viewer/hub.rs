@@ -131,6 +131,9 @@ struct State {
     retry_at: Option<Instant>,
     backoff: Duration,
     last_fresh: Option<Instant>,
+    /// The current stream's picture needs a fresh stream (damage, a new
+    /// setup mid-stream): kept until one is ready, so a failed try is retried.
+    want_fresh: bool,
 }
 
 impl State {
@@ -145,6 +148,7 @@ impl State {
             retry_at: None,
             backoff: Duration::from_secs(1),
             last_fresh: None,
+            want_fresh: false,
         }
     }
 
@@ -179,6 +183,7 @@ impl State {
             Up::Ready(setup) if is_pending => {
                 self.current = self.pending.take();
                 self.backoff = Duration::from_secs(1);
+                self.want_fresh = false;
                 let mut first = json_record(CONFIG, &setup);
                 first.extend(status_record("live", None));
                 self.setup = Some(setup);
@@ -202,15 +207,19 @@ impl State {
                     s["turn"] = v["turn"].clone();
                 }
                 self.send_where(|t| t.on == Some(generation), &bytes);
+                // A damaged picture, or a new setup the page's decoder must
+                // restart on (it waits for a keyframe the phone does not send
+                // again): ask for a fresh stream.
                 let damaged = kind == FRAME && payload_first & DAMAGED != 0;
-                if damaged && self.pending.is_none() && self.last_fresh.is_none_or(|at| now - at >= FRESH_EVERY) {
-                    self.last_fresh = Some(now);
-                    self.open();
+                if (damaged || kind == CONFIG) && !self.want_fresh {
+                    self.want_fresh = true;
+                    self.fresh(now);
                 }
             }
             Up::Ended(why) if is_current => {
                 self.current = None;
                 self.setup = None;
+                self.want_fresh = false;
                 self.send_where(|t| t.on == Some(generation), &status_record("lost", Some(&why)));
                 for t in &mut self.tabs {
                     t.on = None;
@@ -224,6 +233,24 @@ impl State {
             }
             // A stream that was replaced or dropped.
             _ => {}
+        }
+    }
+
+    /// Open a fresh stream now, or (within 5 s of the last) at the next
+    /// retry time.
+    fn fresh(&mut self, now: Instant) {
+        if self.pending.is_some() {
+            return;
+        }
+        match self.last_fresh {
+            Some(at) if now - at < FRESH_EVERY => {
+                let at = at + FRESH_EVERY;
+                self.retry_at = Some(self.retry_at.map_or(at, |r| r.min(at)));
+            }
+            _ => {
+                self.last_fresh = Some(now);
+                self.open();
+            }
         }
     }
 
@@ -247,7 +274,8 @@ impl State {
         let waiting = self.tabs.iter().any(|t| t.on.is_none());
         if self.pending.is_none() && self.retry_at.is_some_and(|at| now >= at) {
             self.retry_at = None;
-            if waiting || self.current.is_none() {
+            if waiting || self.current.is_none() || self.want_fresh {
+                self.last_fresh = Some(now);
                 self.open();
             }
         }

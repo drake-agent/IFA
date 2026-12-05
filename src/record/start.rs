@@ -118,17 +118,14 @@ fn no_video_hint() -> String {
 
 /// Open the recording on the first display that sends video of the right shape.
 pub async fn start(phone: &mut Session, target: &Path, named: Option<i64>, limits: Limits) -> Res<Started> {
-    let (o, writer) = open_first(phone, Some(target), named, limits, "start").await?;
-    let writer = writer.expect("a writer for the target");
-    let display = o.display;
-    let m = matrix(o.turn.unwrap_or(Rotation::R0), o.width, o.height);
-    let (width, height, scale) = (o.width, o.height, o.scale);
-    let mut rec = Recorder::start(writer, &o.key, o.params, m, o.last_datagram).map_err(|e| {
-        Fail::not_sent(codes::RECORD_FAILED, format!("writing the file failed: {e}")).with("display", display)
-    })?;
-    let early_end = o.rest.iter().find_map(|f| rec.frame(f));
+    let (o, rec) = open_first(phone, Some(target), named, limits, "start").await?;
+    let (rec, early_end) = rec.expect("a recorder for the target");
+    let (display, width, height, scale) = (o.display, o.width, o.height, o.scale);
     Ok(Started { feed: o.feed, asm: o.asm, rec, display, width, height, scale, early_end })
 }
+
+/// A started file and an end a frame right behind its keyframe caused.
+type Begun = (Recorder, Option<crate::video::recorder::End>);
 
 /// A display's video up to its first usable keyframe, shape-checked.
 pub struct Opened {
@@ -163,7 +160,7 @@ async fn open_first(
     named: Option<i64>,
     limits: Limits,
     what: &str,
-) -> Res<(Opened, Option<Writer>)> {
+) -> Res<(Opened, Option<Begun>)> {
     let shape = if phone.several_displays() {
         Shape::Panel(phone.active_display().await?)
     } else {
@@ -211,7 +208,7 @@ async fn try_all(
     shape: &Shape,
     limits: Limits,
     tries: &mut Tries,
-) -> Res<(Opened, Option<Writer>)> {
+) -> Res<(Opened, Option<Begun>)> {
     let Tries { tried, current } = tries;
     let mut last: Option<Fail> = None;
     for &display in order {
@@ -257,7 +254,7 @@ async fn attempt(
     id: &str,
     shape: &Shape,
     limits: Limits,
-) -> Res<(Opened, Option<Writer>)> {
+) -> Res<(Opened, Option<Begun>)> {
     let mut feed = match tokio::time::timeout(limits.open, phone.video_start(display, id)).await {
         Ok(r) => r?,
         Err(_) => {
@@ -299,9 +296,22 @@ async fn attempt(
         Shape::Screen(..) => None,
     };
     let (width, height) = (p.width, p.height);
+    // The file starts here, so a failed first write counts against this
+    // display like any other failure of it.
+    let begun = match writer {
+        Some(writer) => {
+            let m = matrix(turn.unwrap_or(Rotation::R0), width, height);
+            let mut rec = Recorder::start(writer, &key, p.clone(), m, last_dg).map_err(|e| {
+                Fail::not_sent(codes::RECORD_FAILED, format!("writing the file failed: {e}")).with("display", display)
+            })?;
+            let early_end = rest.iter().find_map(|f| rec.frame(f));
+            Some((rec, early_end))
+        }
+        None => None,
+    };
     let opened =
         Opened { feed, asm, key, rest, params: p, last_datagram: last_dg, display, width, height, scale, turn, active };
-    Ok((opened, writer))
+    Ok((opened, begun))
 }
 
 /// Whether no datagram came for more than 2.5 s.

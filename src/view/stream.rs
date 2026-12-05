@@ -285,15 +285,16 @@ impl Setup {
             }
             self.sets = p.sets.clone();
         }
-        if !f.has_picture() {
-            return;
-        }
+        // A loss marks the picture damaged even when it took the whole frame.
         let key = f.is_keyframe();
         if key {
             self.damaged = false;
         }
         if f.lost() > 0 {
             self.damaged = true;
+        }
+        if !f.has_picture() {
+            return;
         }
         out.extend(frame_record(key, self.damaged, f.ts, &f.sample()));
     }

@@ -111,6 +111,12 @@ async fn view_t08_pump_frames_damage_setup_and_client_leaving() {
     assert_eq!(kind, CONFIG);
     assert_eq!(json_of(&p)["width"], 1206);
     assert_eq!(next(&mut client).await.1[0], KEY);
+    // A frame whose middle fragment was lost leaves no picture, yet the frames
+    // after it are damaged.
+    tx.send((Instant::now(), rtp(7, 3000, false, &[49 << 1, 1, 0x81, 0xaa]))).await.unwrap();
+    tx.send((Instant::now(), rtp(9, 3000, true, &[49 << 1, 1, 0x41, 0xcc]))).await.unwrap();
+    tx.send((Instant::now(), p_frame(10, 3400))).await.unwrap();
+    assert_eq!(next(&mut client).await.1[0], DAMAGED);
 
     // A turn is passed on as a record.
     viewers.tell(Event::Turn(crate::model::display::Rotation::R90));

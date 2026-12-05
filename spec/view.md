@@ -66,8 +66,10 @@ when no frame is being sent (a still screen). A write to a tab that does not fin
   tab (each gets `config` then `status live` and from then on only that stream's records), and the old current
   stream is closed. So a tab joining makes all tabs restart on a fresh keyframe, with no gap in between (make before
   break).
-- **Damage.** A frame marked damaged (§5; a packet was lost) opens a fresh stream the same way, at most once per 5 s,
-  so a damaged picture heals on the next stream.
+- **Damage and new setups.** A frame marked damaged (§5; a packet was lost), or a `config` record in the middle of the
+  current stream (the decoder restarts on it and would wait for a keyframe the phone does not send again), asks for a
+  fresh stream the same way. Fresh streams for this open at most once per 5 s (a later ask waits for that time); the
+  ask stays until a fresh stream is ready, so a fresh stream that fails is tried again at the next retry time.
 - **A stream ends** (the daemon or the phone went away, the daemon refused, the view was ended, §4.4): its tabs get
   `status lost` with the reason, and a new stream is tried after 1 s, then 2 s, 4 s and 5 s from then on, while any
   tab is open. A ready stream resets the wait to 1 s. If the daemon is not running, opening a stream starts it as any
@@ -168,7 +170,8 @@ The daemon→`ifa view` stream (after the reply line) and the `ifa view`→tab s
 | 4 | `turn` | JSON object `{"turn": "rot0" \| "rot90" \| "rot180" \| "rot270"}` |
 
 - Only frames with a picture are sent (`media.md` §2.5); the timestamps are the RTP clock (24 000 per second).
-- **Damaged**: from the first frame a lost packet touched until the next keyframe (with one keyframe per stream: until
+- **Damaged**: from the first frame a lost packet touched (also when the loss left that frame without a picture, so it
+  is not sent) until the next keyframe (with one keyframe per stream: until
   the stream ends). The keyframe itself is damaged when a packet inside it was lost.
 - A record longer than 16 MiB is refused by the reader (`ifa view` ends that stream).
 - The daemon sends `status` only to end a view (`lost`); `ifa view` adds `connecting` and `live` for its tabs and does
@@ -213,13 +216,14 @@ Tapping on the page is not part of this version.
    `{"display": null}` → no display named.
 8. Pump (fake phone): a keyframe then a P-frame → the client reads a key `frame` record then a delta one; a loss before
    the second P-frame marks it and every later frame damaged until a keyframe; a frame with a changed PPS is preceded
-   by a `config` record; the client closing its side ends the pump with `stop_phone: true`; a `Turn(rot90)` event
+   by a `config` record; a frame whose slice was lost entirely marks the next frame damaged; the client closing its side ends the pump with `stop_phone: true`; a `Turn(rot90)` event
    writes a `turn` record; an `End(reason)` event writes `status lost` with the reason and ends without stopping.
 9. Holding: a daemon context with an open view `holds_daemon()`; after the client went away it does not; a reset of
    the view's tunnel ends it with the reset reason; `end_all` ends every view.
 10. Hub: a tab joining opens a stream; a second tab joining while it runs opens a pending one; when that is ready both
     tabs get its `config` and only its frames, and the first stream is closed; a damaged frame opens a fresh stream
-    at most once per 5 s; a stream that ends sends `status lost` to its tabs and retries after 1 s, then 2 s; with
+    at most once per 5 s, and a fresh stream that fails is tried again; a mid-stream `config` opens a fresh stream; a
+    stream that ends sends `status lost` to its tabs and retries after 1 s, then 2 s; with
     no tab left both streams are closed and no retry is scheduled.
 11. `view` with `display_unknown` / `no_video` / `start_timeout` replies an error envelope and closes; the message of
     `start_timeout` names `view`.
