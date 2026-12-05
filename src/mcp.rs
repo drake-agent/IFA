@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
@@ -51,12 +51,15 @@ pub fn offered(filter: Option<&str>) -> Vec<&'static str> {
 pub async fn serve(default: Option<String>, filter: Option<&str>) -> Result<(), String> {
     let server = Arc::new(Server { default, tools: offered(filter) });
     let (out, mut out_rx) = mpsc::unbounded_channel::<Value>();
-    let writer = tokio::spawn(async move {
-        let mut stdout = tokio::io::stdout();
-        while let Some(reply) = out_rx.recv().await {
+    // Plain blocking writes, so a closed stdout fails on the very write
+    // that hits it and the server stops reading at once.
+    let writer = tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let mut stdout = std::io::stdout().lock();
+        while let Some(reply) = out_rx.blocking_recv() {
             let text = format!("{reply}\n");
-            stdout.write_all(text.as_bytes()).await.map_err(|e| e.to_string())?;
-            stdout.flush().await.map_err(|e| e.to_string())?;
+            stdout.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+            stdout.flush().map_err(|e| e.to_string())?;
         }
         Ok::<(), String>(())
     });
@@ -67,7 +70,12 @@ pub async fn serve(default: Option<String>, filter: Option<&str>) -> Result<(), 
     let read_error = loop {
         line.clear();
         // Reading zero bytes means stdin has closed.
-        match input.read_line(&mut line).await {
+        // Stop reading as soon as the writer stops (stdout failed).
+        let read = tokio::select! {
+            r = input.read_line(&mut line) => r,
+            _ = out.closed() => break None,
+        };
+        match read {
             Ok(0) => break None,
             Ok(_) => {}
             Err(e) => break Some(e.to_string()),
@@ -80,37 +88,48 @@ pub async fn serve(default: Option<String>, filter: Option<&str>) -> Result<(), 
         let sent = match server.route(&line) {
             None => true,
             Some(Routed::Reply(v)) => out.send(v).is_ok(),
-            Some(Routed::Call(call)) => match call.lane() {
-                None => {
-                    let (server, out) = (server.clone(), out.clone());
-                    tasks.spawn(async move {
-                        let _ = out.send(server.run(*call).await);
-                    });
-                    true
+            Some(Routed::Call(mut call)) => {
+                // Choose the phone now, so the call joins that phone's queue
+                // in arrival order with calls that name it.
+                if call.phone == Phone::Select {
+                    call.phone = select(&Phone::Select).await;
                 }
-                Some(key) => {
-                    let lane = lanes.entry(key).or_insert_with(|| {
-                        let (tx, mut rx) = mpsc::unbounded_channel::<Call>();
+                match call.lane() {
+                    None => {
                         let (server, out) = (server.clone(), out.clone());
                         tasks.spawn(async move {
-                            while let Some(call) = rx.recv().await {
-                                let _ = out.send(server.run(call).await);
-                            }
+                            let _ = out.send(server.run(*call).await);
                         });
-                        tx
-                    });
-                    let _ = lane.send(*call);
-                    true
+                        true
+                    }
+                    Some(key) => {
+                        let lane = lanes.entry(key).or_insert_with(|| {
+                            let (tx, mut rx) = mpsc::unbounded_channel::<Call>();
+                            let (server, out) = (server.clone(), out.clone());
+                            tasks.spawn(async move {
+                                while let Some(call) = rx.recv().await {
+                                    let _ = out.send(server.run(call).await);
+                                }
+                            });
+                            tx
+                        });
+                        let _ = lane.send(*call);
+                        true
+                    }
                 }
-            },
+            }
         };
         // The writer stopped (stdout failed): stop reading.
         if !sent {
             break None;
         }
     };
-    // Let every queued and running call finish and answer.
     drop(lanes);
+    if out.is_closed() {
+        // Nobody can read the answers any more.
+        tasks.abort_all();
+    }
+    // Let every queued and running call finish and answer.
     while tasks.join_next().await.is_some() {}
     drop(out);
     let written = writer.await.map_err(|e| e.to_string())?;
@@ -136,7 +155,7 @@ pub enum Phone {
     Udid(String),
     /// No `udid` and no default: chosen when the call runs.
     Select,
-    /// The call's `udid` argument was malformed.
+    /// The call's `udid` argument was malformed, or no phone could be chosen.
     Bad(Fail),
 }
 
@@ -150,7 +169,7 @@ pub struct Call {
 
 impl Call {
     /// The queue the call waits in: one per phone (by UDID, any case), one
-    /// for calls that choose their phone when they run; `None` runs at once.
+    /// for calls still to choose their phone; `None` runs at once.
     pub fn lane(&self) -> Option<String> {
         match &self.phone {
             Phone::Udid(u) => Some(u.to_ascii_lowercase()),
@@ -276,12 +295,10 @@ impl Server {
             Phone::None => None,
             Phone::Udid(u) => Some(u),
             Phone::Bad(f) => return tool_reply(call.id, envelope(Err(f), started.elapsed().as_millis() as u64)),
-            Phone::Select => match crate::usbmux::select_phone(None).await {
-                Ok(u) => Some(u),
-                Err(f) => {
-                    let f = if f.code == crate::codes::MULTIPLE_DEVICES { f.hint(pass_udid_hint()) } else { f };
-                    return tool_reply(call.id, envelope(Err(f), started.elapsed().as_millis() as u64));
-                }
+            Phone::Select => match select(&Phone::Select).await {
+                Phone::Udid(u) => Some(u),
+                Phone::Bad(f) => return tool_reply(call.id, envelope(Err(f), started.elapsed().as_millis() as u64)),
+                _ => None,
             },
         };
         let result = self.call(phone.as_deref(), call.name, call.args, started).await;
@@ -311,6 +328,20 @@ impl Server {
                 Err(f) => local(Err(f)),
             },
         }
+    }
+}
+
+/// `Phone::Select` resolved the way `cli.md` §5 step 4 picks a phone: the
+/// one connected phone, or the failure (with a hint to pass `udid`). Any
+/// other `phone` is returned as is.
+async fn select(phone: &Phone) -> Phone {
+    if *phone != Phone::Select {
+        return phone.clone();
+    }
+    match crate::usbmux::select_phone(None).await {
+        Ok(u) => Phone::Udid(u),
+        Err(f) if f.code == crate::codes::MULTIPLE_DEVICES => Phone::Bad(f.hint(pass_udid_hint())),
+        Err(f) => Phone::Bad(f),
     }
 }
 

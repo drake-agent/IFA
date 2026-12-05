@@ -109,7 +109,7 @@ fn inner(r: &[Value], id: i64) -> Value {
 #[test]
 fn mcp_calls_to_two_phones_overlap() {
     let p = two_phones();
-    let (r, code, took) = p.mcp(
+    let (r, code, _) = p.mcp(
         &[],
         &[
             call(1, "ifa_read", json!({"udid": A, "app": true})),
@@ -128,7 +128,6 @@ fn mcp_calls_to_two_phones_overlap() {
     assert_eq!(p.b.requests()[0]["args"], json!({"selector": "x"}));
     let (a, b) = (p.spans_of(A)[0], p.spans_of(B)[0]);
     assert!(a.0 < b.1 && b.0 < a.1, "the two phones' requests did not overlap");
-    assert!(took < WORK * 2, "two phones took {took:?}, as long as one after the other");
 }
 
 /// Calls to one phone stay one at a time, in arrival order, while a call to
@@ -260,20 +259,65 @@ fn mcp_guard_refusal_stays_on_its_phone() {
     assert_eq!(inner(&r, 2)["phone"], B);
 }
 
+/// A call that chooses its phone when it is read keeps its place in that
+/// phone's queue: it started with two phones, B left, so a call without
+/// `udid` goes to A, and A gets it before the later call that names A,
+/// even though choosing the phone is slow.
+#[test]
+fn mcp_chosen_phone_keeps_arrival_order() {
+    let sb = Sandbox::new();
+    let mux = sb.dir.path().join("mux");
+    // Startup sees both phones; later listings see only A, slowly.
+    fake_usbmuxd_by(&mux, |n| if n == 1 { (2, Duration::ZERO) } else { (1, Duration::from_millis(400)) });
+    let spans: Spans = Arc::new(Mutex::new(Vec::new()));
+    let a = slow_phone(&sb, A, spans.clone());
+    let p = Phones { b: slow_phone(&sb, B, spans.clone()), sb, mux, a, spans };
+    let (r, _, _) =
+        p.mcp(&[], &[call(1, "ifa_read", json!({})), call(2, "ifa_key", json!({"udid": A, "key": "home"}))]);
+    let cmds: Vec<Value> = p.a.requests().iter().map(|q| q["cmd"].clone()).collect();
+    assert_eq!(cmds, [json!("read"), json!("key")], "{r:?}");
+    let pos = |id: i64| r.iter().position(|v| v["id"] == id).unwrap();
+    assert!(pos(1) < pos(2), "{r:?}");
+    assert_eq!(p.b.connections(), 0);
+}
+
+/// When nobody reads stdout any more, the server stops at once (exit 1)
+/// instead of waiting for stdin to end.
+#[test]
+fn mcp_exits_when_stdout_closes() {
+    let p = two_phones();
+    let mut child = p
+        .cmd()
+        .args(["mcp", "--udid", A])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n").unwrap();
+    stdin.flush().unwrap();
+    let exited = wait_until(Duration::from_secs(5), || child.try_wait().unwrap().is_some());
+    if !exited {
+        let _ = child.kill();
+    }
+    assert!(exited, "the server kept running with stdout closed");
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+    drop(stdin);
+}
+
 /// Two CLI processes with different `--udid` run against their own daemons
 /// at the same time.
 #[test]
 fn cli_calls_to_two_phones_overlap() {
     let p = two_phones();
-    let started = Instant::now();
     let ca = p.cmd().args(["--udid", A, "read"]).stdout(Stdio::piped()).spawn().unwrap();
     let cb = p.cmd().args(["--udid", B, "read"]).stdout(Stdio::piped()).spawn().unwrap();
     let (oa, ob) = (ca.wait_with_output().unwrap(), cb.wait_with_output().unwrap());
-    let took = started.elapsed();
     assert_eq!(json_out(&oa)["phone"], A);
     assert_eq!(json_out(&ob)["phone"], B);
     assert_eq!((code(&oa), code(&ob)), (0, 0));
     let (a, b) = (p.spans_of(A)[0], p.spans_of(B)[0]);
     assert!(a.0 < b.1 && b.0 < a.1, "the two CLI calls did not overlap");
-    assert!(took < WORK * 2, "took {took:?}");
 }

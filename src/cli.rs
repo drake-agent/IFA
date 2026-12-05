@@ -55,7 +55,13 @@ pub fn main() -> i32 {
             Err(f) => print_result("daemon", &f.to_json(elapsed_ms()), false),
         };
     }
-    rt.block_on(run(cli))
+    let is_mcp = matches!(cli.command, Command::Mcp { .. });
+    let code = rt.block_on(run(cli));
+    if is_mcp {
+        // The stdin reader may still be blocked in a read; do not wait for it.
+        rt.shutdown_background();
+    }
+    code
 }
 
 /// Print a result as JSON (pretty on a terminal) or as text; its exit code.

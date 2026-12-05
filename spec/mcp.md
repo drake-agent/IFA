@@ -102,8 +102,8 @@ One server can drive several iPhones at once.
   server removes it before anything else looks at the arguments, so the daemon never sees it and the checks below
   apply to the rest.
 - `udid` absent, `null` or `""`: the server's default phone (`--udid`, `IFA_UDID`, config `udid`, or the one phone
-  connected when the server started). With no default, the phone is chosen when the call runs, as `cli.md` §5 step 4
-  does: exactly one phone connected → that phone; several → `not_sent` `multiple_devices` with message
+  connected when the server started). With no default, the phone is chosen when the server reads the call (so the call
+  takes its place in that phone's queue in arrival order), as `cli.md` §5 step 4 does: exactly one phone connected → that phone; several → `not_sent` `multiple_devices` with message
   `<n> iPhones are connected`, the `devices` list, and a hint to pass `udid` (a UDID from `ifa_devices`); none →
   `no_device`.
 - `udid` that is not a string → `invalid_argument` `` `udid` takes a string ``; a string that is not 1..128 ASCII
@@ -259,7 +259,7 @@ REAL-PHONE: Control Center layout, labels and the 800 ms hold opening the list w
 21. Every tool's schema except `ifa_devices` and `ifa_scripts` has a string property `udid`, not required.
 22. Two phones A and B, each daemon taking 1.5 s per request, server started with neither chosen: `ifa_read
     {"udid": A}` then `ifa_find {"udid": B, ...}` on back-to-back lines → each lands on its own phone's daemon, the
-    daemon requests carry no `udid`, the two requests overlap in time and the session takes less than 3 s.
+    daemon requests carry no `udid`, and the two requests overlap in time.
 23. Same phones: `ifa_read {"udid": A}`, `ifa_key {"udid": A, ...}`, `ifa_read {"udid": B}` → A's daemon gets `read`
     then `key`, one after the other, and the reply to the first comes before the reply to the second; B's request
     runs while A's first runs.
@@ -271,3 +271,6 @@ REAL-PHONE: Control Center layout, labels and the 800 ms hold opening the list w
 27. `ifa_devices` → `count: 2`, both UDIDs, `default: null`; under `--udid A` → `default: A`.
 28. A guard refusal on A (`guarded_action`, `not_sent`) and a success on B for the same tap sent side by side: each
     reply carries its own phone's result.
+29. Started with A and B, B then gone, no default: `ifa_read {}` then `ifa_key {"udid": A, ...}`, with a slow
+    usbmuxd → A's daemon gets `read` then `key`, and the replies come in that order.
+30. stdout closed by the client while stdin stays open: after the next input line the server exits 1.

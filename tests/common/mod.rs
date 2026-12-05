@@ -393,11 +393,21 @@ pub async fn fake_mux(handler: Handler, lockdown: Option<LockdownHandler>) -> Fa
 /// A usbmuxd on the unix socket `path` for tests that run the binary: it
 /// answers every request with a listing of `count` USB phones.
 pub fn fake_usbmuxd(path: &Path, count: usize) {
+    fake_usbmuxd_by(path, move |_| (count, Duration::ZERO));
+}
+
+/// As [`fake_usbmuxd`], but the `n`th request (from 1) is answered after a
+/// delay with a listing of the first phones: `plan(n) = (count, delay)`.
+pub fn fake_usbmuxd_by(path: &Path, plan: impl Fn(usize) -> (usize, Duration) + Send + 'static) {
     let _ = std::fs::remove_file(path);
     let l = UnixListener::bind(path).unwrap();
     std::thread::spawn(move || {
+        let mut n = 0;
         for s in l.incoming() {
             let Ok(mut s) = s else { break };
+            n += 1;
+            let (count, delay) = plan(n);
+            std::thread::sleep(delay);
             let mut header = [0u8; 16];
             if s.read_exact(&mut header).is_err() {
                 continue;
