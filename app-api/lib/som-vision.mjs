@@ -131,6 +131,119 @@ export function parseTesseractTsv(tsv, imgWidth, imgHeight) {
 }
 
 let compilePromise = null;
+let appleVisionUnavailableUntil = 0;
+let sidecarWorker = null;
+let sidecarQueue = Promise.resolve();
+
+export function resetVisionBackendCache() {
+  appleVisionUnavailableUntil = 0;
+}
+
+export function shutdownVisionSidecar() {
+  if (sidecarWorker && !sidecarWorker.killed) {
+    try {
+      sidecarWorker.kill('SIGTERM');
+    } catch {}
+  }
+  sidecarWorker = null;
+}
+
+function getOrStartSidecar(pythonBin) {
+  if (sidecarWorker && sidecarWorker.exitCode === null && !sidecarWorker.killed && sidecarWorker._pythonBin === pythonBin) {
+    return sidecarWorker;
+  }
+  shutdownVisionSidecar();
+  const child = spawn(pythonBin, [SIDECAR_SCRIPT, '--serve'], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  child._pythonBin = pythonBin;
+  child._buf = '';
+  child._pending = null;
+  child.stdout.on('data', (chunk) => {
+    child._buf += chunk.toString('utf8');
+    let nl;
+    while ((nl = child._buf.indexOf('\n')) !== -1) {
+      const line = child._buf.slice(0, nl).trim();
+      child._buf = child._buf.slice(nl + 1);
+      if (line && child._pending) {
+        const pending = child._pending;
+        child._pending = null;
+        pending.resolve(line);
+      }
+    }
+  });
+  child.on('error', (err) => {
+    if (child._pending) {
+      const pending = child._pending;
+      child._pending = null;
+      pending.reject(err);
+    }
+    if (sidecarWorker === child) sidecarWorker = null;
+  });
+  child.on('close', (code) => {
+    if (child._pending) {
+      const pending = child._pending;
+      child._pending = null;
+      pending.reject(new Error(`vision_sidecar exited unexpectedly (code ${code})`));
+    }
+    if (sidecarWorker === child) sidecarWorker = null;
+  });
+  // Drain stderr so long-lived OCR workers never block on a full OS pipe buffer.
+  child.stderr.resume();
+  // Allow short-lived CLI / test processes to exit cleanly when no OCR request is in flight.
+  child.unref();
+  child.stdin.unref?.();
+  child.stdout.unref?.();
+  child.stderr.unref?.();
+  sidecarWorker = child;
+  return child;
+}
+
+function sendSidecarRequest(pythonBin, payload, timeoutMs = 45_000) {
+  const run = () =>
+    new Promise((resolvePromise, rejectPromise) => {
+      const child = getOrStartSidecar(pythonBin);
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        child._pending = null;
+        shutdownVisionSidecar();
+        rejectPromise(new Error(`Vision sidecar timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      child._pending = {
+        resolve: (line) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolvePromise(line);
+        },
+        reject: (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          rejectPromise(err);
+        },
+      };
+
+      try {
+        child.stdin.write(`${JSON.stringify(payload)}\n`);
+      } catch (err) {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          child._pending = null;
+          shutdownVisionSidecar();
+          rejectPromise(err);
+        }
+      }
+    });
+
+  const resultPromise = sidecarQueue.then(run, run);
+  sidecarQueue = resultPromise.catch(() => {});
+  return resultPromise;
+}
 
 async function ensureAppleVisionBinary() {
   mkdirSync(CACHE_DIR, { recursive: true, mode: 0o700 });
@@ -148,13 +261,41 @@ async function ensureAppleVisionBinary() {
   return compilePromise;
 }
 
-async function runPythonSidecar({ imagePath, screen, ocr, icons, ocrBackend = 'auto' }) {
+async function runAppleVisionOcr({ imagePath, screen, icons, timeoutMs }) {
+  const bin = await ensureAppleVisionBinary();
+  const res = await execFilePromise(bin, [imagePath], { timeoutMs });
+  const ocrDets = JSON.parse(res.stdout.trim() || '[]');
+  const detections = Array.isArray(ocrDets) ? [...ocrDets] : [];
+  let iconBackend = 'none';
+  if (icons) {
+    const excludeBoxes = detections.map((d) => d.normFrame).filter(Boolean);
+    const ico = await runPythonSidecar({
+      imagePath,
+      screen,
+      ocr: false,
+      icons: true,
+      ocrBackend: 'none',
+      excludeBoxes,
+    });
+    iconBackend = ico.iconBackend;
+    detections.push(...ico.detections);
+  }
+  return {
+    backend: iconBackend !== 'none' ? `apple-vision+${iconBackend}` : 'apple-vision',
+    ocrBackend: 'apple-vision',
+    iconBackend,
+    detections,
+  };
+}
+
+async function runPythonSidecar({ imagePath, screen, ocr, icons, ocrBackend = 'auto', excludeBoxes = [] }) {
   const pythonBin = process.env.PYTHON_BIN || 'python3';
-  const { stdout } = await execFilePromise(pythonBin, [SIDECAR_SCRIPT], {
-    stdinText: JSON.stringify({ imagePath, screen, ocr, icons, ocrBackend }),
-    timeoutMs: 25_000,
-  });
-  const parsed = JSON.parse(stdout.trim() || '{}');
+  const line = await sendSidecarRequest(
+    pythonBin,
+    { imagePath, screen, ocr, icons, ocrBackend, excludeBoxes },
+    45_000,
+  );
+  const parsed = JSON.parse(line || '{}');
   if (!parsed.ok) {
     throw new Error(parsed.error || 'vision_sidecar failed');
   }
@@ -173,10 +314,13 @@ async function runPythonSidecar({ imagePath, screen, ocr, icons, ocrBackend = 'a
  * Run optional Vision/OCR/Textless-Icon perception on a screenshot PNG.
  *
  * Modes:
- *   - 'auto' / 'sidecar': custom `IFA_SOM_VISION_CMD` if set, else `vision_sidecar.py`
- *     (RapidOCR -> Tesseract kor+eng/eng, plus Pillow textless icon detector when `icons: true`).
- *   - 'tesseract' / 'rapidocr': force specific OCR backend inside `vision_sidecar.py`.
- *   - 'apple-vision': native macOS Vision.framework Korean+English OCR (+ optional icon pass).
+ *   - 'auto' (default): custom `IFA_SOM_VISION_CMD` if set, else:
+ *       1) macOS Apple Vision (`VNRecognizeTextRequest` ko-KR/en-US, fast timeout with fallback cooldown)
+ *       2) PaddleOCR Korean (`rapidocr` PP-OCRv5/v4 Korean ONNX or native `paddleocr`)
+ *       3) Tesseract (`kor+eng` / `eng`) as last-resort fallback
+ *       (+ Pillow textless icon detector when `icons: true`).
+ *   - 'apple-vision': force native macOS Vision.framework Korean+English OCR (+ optional icon pass).
+ *   - 'paddleocr' / 'rapidocr' / 'tesseract': force specific OCR backend inside `vision_sidecar.py`.
  *   - 'icons': textless icon detection only (no OCR).
  *   - 'none': disabled.
  */
@@ -187,6 +331,7 @@ export async function detectVisionElements({
   ocr = true,
   icons = false,
   customCmd = process.env.IFA_SOM_VISION_CMD || null,
+  appleVisionTimeoutMs = Number(process.env.IFA_APPLE_VISION_TIMEOUT_MS || 2500),
 } = {}) {
   if (!imagePath || !existsSync(imagePath) || mode === 'none' || (!ocr && !icons && mode !== 'icons')) {
     return { backend: 'none', ocrBackend: 'none', iconBackend: 'none', detections: [] };
@@ -204,26 +349,34 @@ export async function detectVisionElements({
   }
 
   if (mode === 'apple-vision' && process.platform === 'darwin') {
-    const bin = await ensureAppleVisionBinary();
-    const res = await execFilePromise(bin, [imagePath], { timeoutMs: 20_000 });
-    const ocrDets = JSON.parse(res.stdout.trim() || '[]');
-    const detections = Array.isArray(ocrDets) ? [...ocrDets] : [];
-    let iconBackend = 'none';
-    if (icons) {
-      const ico = await runPythonSidecar({ imagePath, screen, ocr: false, icons: true, ocrBackend: 'none' });
-      iconBackend = ico.iconBackend;
-      detections.push(...ico.detections);
-    }
-    return {
-      backend: iconBackend !== 'none' ? `apple-vision+${iconBackend}` : 'apple-vision',
-      ocrBackend: 'apple-vision',
-      iconBackend,
-      detections,
-    };
+    return runAppleVisionOcr({ imagePath, screen, icons, timeoutMs: Math.max(appleVisionTimeoutMs, 20_000) });
   }
 
   const wantOcr = mode === 'icons' ? false : ocr;
   const wantIcons = mode === 'icons' ? true : icons;
-  const ocrBackend = mode === 'tesseract' || mode === 'rapidocr' ? mode : 'auto';
+
+  // On macOS in 'auto' mode: try Apple Vision first, then fall back to PaddleOCR -> Tesseract.
+  if (
+    mode === 'auto' &&
+    wantOcr &&
+    process.platform === 'darwin' &&
+    process.env.IFA_DISABLE_APPLE_VISION !== '1' &&
+    Date.now() >= appleVisionUnavailableUntil
+  ) {
+    try {
+      return await runAppleVisionOcr({
+        imagePath,
+        screen,
+        icons: wantIcons,
+        timeoutMs: Math.max(500, appleVisionTimeoutMs),
+      });
+    } catch {
+      // Headless/sandboxed XPC environments may block Vision; cool down for 5m and use PaddleOCR.
+      appleVisionUnavailableUntil = Date.now() + 5 * 60_000;
+    }
+  }
+
+  const ocrBackend =
+    mode === 'paddleocr' || mode === 'tesseract' || mode === 'rapidocr' ? mode : 'auto';
   return runPythonSidecar({ imagePath, screen, ocr: wantOcr, icons: wantIcons, ocrBackend });
 }
