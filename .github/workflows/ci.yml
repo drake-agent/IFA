@@ -1,14 +1,23 @@
 name: ci
 
 on:
+  push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
+  # Skip DWARF debuginfo in CI dev/test builds: faster codegen/linking and ~2x smaller rust-cache.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
   linux:
@@ -18,10 +27,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - uses: taiki-e/install-action@nextest
       - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
+      - run: cargo nextest run --locked --profile ci
+      - run: cargo test --doc --locked
 
   windows:
     runs-on: windows-latest
@@ -29,8 +42,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --locked
-      - run: cargo test --locked --lib
+        with:
+          cache-on-failure: true
+      - uses: taiki-e/install-action@nextest
+      - run: cargo nextest run --locked --lib --bins --profile ci
 
   macos:
     runs-on: macos-latest
@@ -38,5 +53,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --locked
-      - run: cargo test --locked
+        with:
+          cache-on-failure: true
+      - uses: taiki-e/install-action@nextest
+      - run: cargo nextest run --locked --profile ci
+      - run: cargo test --doc --locked
