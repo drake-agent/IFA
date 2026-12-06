@@ -170,7 +170,7 @@ node app-api/som-cli.mjs wait-auth --timeout 30000 --som
 
 ### MCP 서버로 바로 붙이기 (Claude Code / T3 Code / Codex)
 
-`app-api/mcp-server.mjs`는 SoM(`som_observe`가 **인라인 PNG 이미지**까지 함께 반환) + 쿠팡/토스/카톡 레시피 + `device_pause`/`resume` 18개 툴을 stdio MCP로 제공합니다.
+`app-api/mcp-server.mjs`는 SoM(`som_observe`가 **인라인 PNG 이미지**까지 함께 반환) + 쿠팡/토스/카톡 레시피 + `device_pause`/`resume` + 멀티 아이폰 플릿(`fleet_*` 7종) **총 25개 툴**을 stdio MCP로 제공합니다.
 
 ```bash
 claude mcp add ifa-apps -- node /절대경로/app-api/mcp-server.mjs
