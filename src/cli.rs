@@ -97,6 +97,7 @@ async fn run(cli: Cli) -> i32 {
         }
         Command::Setup { fix_wifi } => return setup::run(flag, *fix_wifi).await,
         Command::Mcp { tools } => return mcp(flag, tools.as_deref()).await,
+        Command::View { port, display } => return view(flag, *port, *display, human).await,
         Command::Stop => match select_phone(flag).await {
             Ok(udid) => {
                 let stopped = crate::client::stop(&udid).await;
@@ -168,6 +169,27 @@ async fn mcp(flag: Option<&str>, tools: Option<&str>) -> i32 {
             1
         }
     }
+}
+
+/// `view`: listen, print the page's URL, serve until Ctrl-C.
+async fn view(flag: Option<&str>, port: u16, display: Option<i64>, human: bool) -> i32 {
+    let started = async {
+        let udid = select_phone(flag).await?;
+        let (listener, token, url) = crate::viewer::listen(port).await?;
+        Ok::<_, Fail>((udid, listener, token, url))
+    };
+    let (udid, listener, token, url) = match started.await {
+        Ok(x) => x,
+        Err(f) => return print_result("view", &fail_json(&f), human),
+    };
+    if human {
+        println!("Watching {udid} at {url}\nPress Ctrl-C to stop.");
+        let _ = std::io::stdout().flush();
+    } else {
+        print_result("view", &ok_fields(crate::reply::obj([("udid", json!(udid)), ("url", json!(url))])), false);
+    }
+    crate::viewer::serve(listener, token, udid, display).await;
+    0
 }
 
 /// Success envelope with the process's elapsed time.
