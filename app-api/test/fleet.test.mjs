@@ -1,0 +1,805 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawn } from 'node:child_process';
+import { FleetManager } from '../lib/fleet.mjs';
+import { createAppApiServer } from '../lib/http.mjs';
+import { createAppApiMcpHandler } from '../lib/mcp.mjs';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const FLEET_CLI = resolve(__dirname, '..', 'fleet-cli.mjs');
+
+function makeTempDir() {
+  return mkdtempSync(join(tmpdir(), 'ifa-fleet-test-'));
+}
+
+test('one stuck iPhone auto-pauses with screenshot while other iPhones finish uninterrupted, then resumes cleanly', async () => {
+  const dir = makeTempDir();
+  try {
+    let failPhone2Once = true;
+    const executed = [];
+
+    const runner = {
+      async runRecipe(recipe, args, { udid }) {
+        executed.push({ udid, recipe, step: args.step || null });
+        await new Promise((r) => setTimeout(r, 15));
+        if (udid === 'IPHONE-02' && recipe === 'step-b' && failPhone2Once) {
+          failPhone2Once = false;
+          return {
+            ok: false,
+            outcome: 'not_sent',
+            error: { code: 'element_not_found', message: 'unexpected popup blocking button' },
+          };
+        }
+        return { ok: true, outcome: 'done', outputs: { udid, recipe, ok: true } };
+      },
+      async screenshot({ outputPath }) {
+        writeFileSync(outputPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+        return { ok: true, path: outputPath };
+      },
+    };
+
+    const fleet = new FleetManager({ runner, stateDir: dir });
+    fleet.registerDevice({ udid: 'IPHONE-01', alias: 'phone-01', ready: true });
+    fleet.registerDevice({ udid: 'IPHONE-02', alias: 'phone-02', ready: true });
+    fleet.registerDevice({ udid: 'IPHONE-03', alias: 'phone-03', ready: true });
+
+    const wf = {
+      name: 'multi-step-post',
+      steps: [
+        { id: 'open', kind: 'script', recipe: 'step-a' },
+        { id: 'publish', kind: 'script', recipe: 'step-b' },
+      ],
+    };
+
+    const j1 = fleet.enqueue({ device: 'phone-01', workflow: wf });
+    const j2 = fleet.enqueue({ device: 'phone-02', workflow: wf });
+    const j2Followup = fleet.enqueue({ device: 'phone-02', workflow: { name: 'followup', recipe: 'step-a' } });
+    const j3 = fleet.enqueue({ device: 'phone-03', workflow: wf });
+
+    const [r1, r2, r3] = await Promise.all([
+      fleet.waitForJob(j1.jobId),
+      fleet.waitForJob(j2.jobId),
+      fleet.waitForJob(j3.jobId),
+    ]);
+
+    // Phone 01 and Phone 03 finished completely despite Phone 02 getting stuck!
+    assert.equal(r1.state, 'done');
+    assert.equal(r3.state, 'done');
+    assert.equal(r2.state, 'paused_stuck');
+    assert.ok(r2.stuckScreenshotPath && existsSync(r2.stuckScreenshotPath));
+
+    // Phone 02's follow-up job stays safely queued behind the stuck job.
+    assert.equal(fleet.getJob(j2Followup.jobId).state, 'queued');
+
+    // Status board reflects exact per-device isolation
+    const board = fleet.getStatus();
+    assert.equal(board.summary.total, 3);
+    assert.equal(board.summary.paused, 1);
+    assert.equal(board.summary.free, 2);
+    const row2 = board.devices.find((d) => d.alias === 'phone-02');
+    assert.equal(row2.state, 'paused');
+    assert.equal(row2.queueDepth, 1);
+    assert.ok(row2.activeJob.screenshotPath);
+
+    // Per-device logs exist separately for each phone
+    const logs2 = fleet.readDeviceLogs('phone-02');
+    assert.ok(logs2.entries.some((e) => e.event === 'device_paused_stuck'));
+    const logs1 = fleet.readDeviceLogs('phone-01');
+    assert.ok(logs1.entries.some((e) => e.event === 'job_done'));
+    assert.ok(!logs1.entries.some((e) => e.event === 'device_paused_stuck'));
+
+    // Resume ONLY phone-02 with action='retry' -> finishes stuck job + queued follow-up
+    const resumed = fleet.resumeDevice('phone-02', { action: 'retry' });
+    assert.equal(resumed.paused, false);
+    const [r2Done, r2FollowDone] = await Promise.all([
+      fleet.waitForJob(j2.jobId),
+      fleet.waitForJob(j2Followup.jobId),
+    ]);
+    assert.equal(r2Done.state, 'done');
+    assert.equal(r2FollowDone.state, 'done');
+    assert.equal(fleet.getStatus().summary.paused, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('hybrid script -> vision recovery handles popup and mandatory verify confirms post went live', async () => {
+  const dir = makeTempDir();
+  try {
+    let popupPresent = true;
+    let visionCalled = 0;
+
+    const runner = {
+      async runRecipe(recipe) {
+        if (recipe === 'tap-post' && popupPresent) {
+          return { ok: false, outcome: 'not_sent', error: { code: 'selector_not_found', message: 'modal popup blocking' } };
+        }
+        return { ok: true, outcome: 'done', outputs: { tapped: true } };
+      },
+      async readScreen() {
+        return {
+          ok: true,
+          apps: [{ bundle_id: 'com.example.social', name: 'Social' }],
+          elements: [{ role: 'static_text', label: '게시 완료 · 방금 전' }],
+        };
+      },
+    };
+
+    const fleet = new FleetManager({
+      runner,
+      stateDir: dir,
+      visionHandler: async ({ step }) => {
+        visionCalled += 1;
+        assert.equal(step.id, 'post');
+        popupPresent = false;
+        return { ok: true, retryStep: true };
+      },
+    });
+    fleet.registerDevice({ udid: 'IPHONE-V1', alias: 'vision-phone', ready: true });
+
+    // requireVerify=true rejects workflow without a verify step
+    assert.throws(
+      () =>
+        fleet.enqueue({
+          device: 'vision-phone',
+          workflow: { name: 'no-verify', recipe: 'tap-post', requireVerify: true },
+        }),
+      (err) => err.code === 'verify_step_required',
+    );
+
+    const job = fleet.enqueue({
+      device: 'vision-phone',
+      workflow: {
+        name: 'hybrid-publish',
+        requireVerify: true,
+        steps: [
+          { id: 'post', kind: 'script', recipe: 'tap-post', fallback: 'vision' },
+          { id: 'check-live', kind: 'verify', expectText: '게시 완료', retries: 1, delayMs: 5 },
+        ],
+      },
+    });
+
+    const settled = await fleet.waitForJob(job.jobId);
+    assert.equal(settled.state, 'done');
+    assert.equal(visionCalled, 1);
+    assert.equal(settled.stepResults[0].via, 'vision+script');
+    assert.equal(settled.stepResults[1].via, 'verify');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('network IP stability gate pauses ONLY the phone whose IP changes mid-session', async () => {
+  const dir = makeTempDir();
+  try {
+    const checks = { 'IPHONE-NET-1': 0, 'IPHONE-NET-2': 0 };
+    const runner = {
+      async runRecipe() {
+        return { ok: true, outcome: 'done', outputs: { ok: true } };
+      },
+    };
+
+    const fleet = new FleetManager({
+      runner,
+      stateDir: dir,
+      captureScreenshotOnStuck: false,
+      networkChecker: async ({ udid }) => {
+        checks[udid] += 1;
+        if (udid === 'IPHONE-NET-1') {
+          return { ip: '203.0.113.41', region: 'KR' };
+        }
+        // Phone 2 changes IP mid-session!
+        return checks[udid] === 1
+          ? { ip: '203.0.113.55', region: 'KR' }
+          : { ip: '198.51.100.99', region: 'KR' };
+      },
+    });
+
+    fleet.registerDevice({ udid: 'IPHONE-NET-1', alias: 'net-1', ready: true, network: { expectedRegion: 'KR' } });
+    fleet.registerDevice({ udid: 'IPHONE-NET-2', alias: 'net-2', ready: true, network: { expectedRegion: 'KR' } });
+
+    const j1 = fleet.enqueue({ device: 'net-1', workflow: { name: 'check', recipe: 'noop' } });
+    const j2 = fleet.enqueue({ device: 'net-2', workflow: { name: 'check', recipe: 'noop' } });
+
+    const [r1, r2] = await Promise.all([fleet.waitForJob(j1.jobId), fleet.waitForJob(j2.jobId)]);
+    assert.equal(r1.state, 'done');
+    assert.equal(r1.sessionNetwork.stable, true);
+    assert.equal(r2.state, 'paused_stuck');
+    assert.equal(r2.error.code, 'ip_changed_mid_session');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('canary gate requires 1-phone pass before rollout and one-change experiment pinpoints breaking change', async () => {
+  const dir = makeTempDir();
+  try {
+    const runner = {
+      async doctor() {
+        return { ok: true, ready: true };
+      },
+      async runRecipe(recipe, args) {
+        if (args.locale === 'broken-XX') {
+          return { ok: false, outcome: 'not_sent', error: { code: 'locale_broke_ui', message: 'label mismatch' } };
+        }
+        return { ok: true, outcome: 'done', outputs: { ok: true } };
+      },
+      async readScreen() {
+        return { ok: true, apps: [{ name: 'App' }], elements: [{ label: 'LIVE' }] };
+      },
+    };
+
+    const fleet = new FleetManager({ runner, stateDir: dir, captureScreenshotOnStuck: false });
+    fleet.registerDevice({ udid: 'IPHONE-C1', alias: 'canary-01', tags: ['canary'], ready: true });
+    fleet.registerDevice({ udid: 'IPHONE-C2', alias: 'farm-02', tags: ['prod'], ready: true });
+    fleet.registerDevice({ udid: 'IPHONE-C3', alias: 'farm-03', tags: ['prod'], ready: true });
+
+    const workflow = {
+      name: 'daily-task',
+      steps: [
+        { id: 'act', kind: 'script', recipe: 'do-work', args: { locale: 'ko-KR' } },
+        { id: 'ver', kind: 'verify', expectText: 'LIVE', retries: 0 },
+      ],
+    };
+
+    // Rollout without canary fails
+    assert.throws(() => fleet.rollout({ workflow }), (err) => err.code === 'canary_required');
+
+    // Run canary on 1 phone first
+    const canaryRes = await fleet.runCanary({ device: 'canary-01', workflow, requireVerify: true });
+    assert.equal(canaryRes.ok, true);
+    assert.ok(canaryRes.canary.canaryId);
+
+    // Modifying workflow after canary fails with canary_hash_mismatch
+    assert.throws(
+      () =>
+        fleet.rollout({
+          canaryId: canaryRes.canary.canaryId,
+          workflow: { ...workflow, name: 'tampered-workflow' },
+        }),
+      (err) => err.code === 'canary_hash_mismatch',
+    );
+
+    // Rollout identical workflow to prod fleet (skipping canary phone)
+    const rollout = fleet.rollout({
+      canaryId: canaryRes.canary.canaryId,
+      workflow,
+      skipCanaryDevice: true,
+    });
+    assert.equal(rollout.ok, true);
+    assert.equal(rollout.count, 2);
+    const settled = await Promise.all(rollout.jobs.map((j) => fleet.waitForJob(j.jobId)));
+    assert.ok(settled.every((j) => j.state === 'done'));
+
+    // Slide 05: one change, one run, then the next
+    const exp = await fleet.runExperiment({
+      device: 'canary-01',
+      workflow,
+      changes: [
+        { label: 'timezone=Asia/Tokyo', patchArgs: { tz: 'Asia/Tokyo' } },
+        { label: 'locale=broken-XX', patchArgs: { locale: 'broken-XX' } },
+        { label: 'never-reached', patchArgs: { tz: 'UTC' } },
+      ],
+    });
+    assert.equal(exp.ok, false);
+    assert.equal(exp.failedAt, 'locale=broken-XX');
+    assert.equal(exp.runs.length, 3); // baseline ok, tz ok, broken-XX failed -> stopped
+    assert.equal(exp.runs[0].ok, true);
+    assert.equal(exp.runs[1].ok, true);
+    assert.equal(exp.runs[2].ok, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('fleet persists state across restarts and safely marks crash-interrupted jobs as paused_stuck', () => {
+  const dir = makeTempDir();
+  try {
+    const f1 = new FleetManager({ runner: {}, stateDir: dir });
+    f1.registerDevice({ udid: 'IPHONE-CRASH', alias: 'crash-01', ready: true });
+    // Simulate a job that was mid-flight when the server crashed
+    writeFileSync(
+      join(dir, 'state.json'),
+      JSON.stringify({
+        version: 1,
+        jobs: [
+          {
+            jobId: 'job_inflight',
+            udid: 'IPHONE-CRASH',
+            alias: 'crash-01',
+            workflow: { name: 'send', steps: [{ id: 's1', kind: 'script', recipe: 'x', args: {} }] },
+            state: 'running',
+            currentStepIndex: 0,
+            stepResults: [],
+          },
+        ],
+        deviceQueues: { 'iphone-crash': [] },
+        activeJobs: { 'iphone-crash': 'job_inflight' },
+        paused: {},
+        canaries: [],
+      }),
+    );
+
+    const f2 = new FleetManager({ runner: {}, stateDir: dir });
+    const recovered = f2.getJob('job_inflight');
+    assert.equal(recovered.state, 'paused_stuck');
+    assert.equal(recovered.stuckReason, 'interrupted_before_completion');
+    assert.equal(f2.pauseController.status('IPHONE-CRASH').paused, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('HTTP /v1/fleet/*, MCP fleet_* tools, and fleet-cli.mjs --server work end-to-end', async () => {
+  const dir = makeTempDir();
+  const runner = {
+    async listDevices() {
+      return {
+        ok: true,
+        devices: [
+          { udid: 'IPHONE-HTTP-1', ready: true, connection: 'usb', model: 'iPhone16,1', ios_version: '18.2' },
+          { udid: 'IPHONE-HTTP-2', ready: true, connection: 'wifi', model: 'iPhone15,2', ios_version: '18.2' },
+        ],
+      };
+    },
+    async doctor() {
+      return { ok: true, ready: true };
+    },
+    async runRecipe(recipe, args, { udid }) {
+      return { ok: true, outcome: 'done', outputs: { udid, recipe, args } };
+    },
+  };
+
+  const { server, fleet } = createAppApiServer({
+    runner,
+    fleetOptions: { stateDir: dir, captureScreenshotOnStuck: false },
+  });
+
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1) Sync devices via HTTP
+    const syncRes = await fetch(`${baseUrl}/v1/fleet/devices/sync`, { method: 'POST' });
+    assert.equal(syncRes.status, 200);
+    const syncBody = await syncRes.json();
+    assert.equal(syncBody.count, 2);
+
+    // 2) Enqueue job via HTTP & wait
+    const jobRes = await fetch(`${baseUrl}/v1/fleet/jobs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ device: 'any_free', workflow: { name: 'ping-job', recipe: 'demo' }, waitMs: 5000 }),
+    });
+    assert.equal(jobRes.status, 200);
+    const jobBody = await jobRes.json();
+    assert.equal(jobBody.job.state, 'done');
+
+    // 3) Run fleet-cli.mjs status --server
+    const cliOut = await new Promise((resolveCli, rejectCli) => {
+      const child = spawn(process.execPath, [FLEET_CLI, 'status', '--server', baseUrl], { stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (c) => (out += c.toString('utf8')));
+      child.stderr.on('data', (c) => (err += c.toString('utf8')));
+      child.on('close', (code) => (code === 0 ? resolveCli(out) : rejectCli(new Error(err || `exit ${code}`))));
+    });
+    assert.match(cliOut, /FLEET LOG/);
+    assert.match(cliOut, /phone-01/);
+    assert.match(cliOut, /phone-02/);
+
+    // 4) MCP fleet_* tools work against the same FleetManager
+    const mcp = createAppApiMcpHandler({ runner, fleet });
+    const stReply = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 101,
+      method: 'tools/call',
+      params: { name: 'fleet_status', arguments: {} },
+    });
+    assert.equal(stReply.result.isError, false);
+    const stJson = JSON.parse(stReply.result.content[0].text);
+    assert.equal(stJson.summary.total, 2);
+
+    const canaryReply = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 102,
+      method: 'tools/call',
+      params: {
+        name: 'fleet_canary',
+        arguments: { device: 'phone-01', workflow: { name: 'mcp-wf', recipe: 'demo' } },
+      },
+    });
+    assert.equal(canaryReply.result.isError, false);
+    const canaryId = JSON.parse(canaryReply.result.content[0].text).canary.canaryId;
+
+    const rolloutReply = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 103,
+      method: 'tools/call',
+      params: {
+        name: 'fleet_rollout',
+        arguments: { canary_id: canaryId, workflow: { name: 'mcp-wf', recipe: 'demo' } },
+      },
+    });
+    assert.equal(rolloutReply.result.isError, false);
+    assert.equal(JSON.parse(rolloutReply.result.content[0].text).count, 2);
+  } finally {
+    await new Promise((r) => server.close(r));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('security: blocks kakao-send-confirm, recipe path traversal, inline code, stepId traversal, and untrusted gateway URLs', async () => {
+  const dir = makeTempDir();
+  try {
+    const capturedPaths = [];
+    const runner = {
+      async runRecipe() {
+        return { ok: false, outcome: 'not_sent', error: { code: 'boom', message: 'fail' } };
+      },
+      async screenshot({ outputPath }) {
+        capturedPaths.push(outputPath);
+        writeFileSync(outputPath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+        return { ok: true, path: outputPath };
+      },
+    };
+    const fleet = new FleetManager({ runner, stateDir: dir });
+    fleet.registerDevice({ udid: 'IPHONE-SEC', alias: 'sec-01', ready: true });
+
+    // Critical: KakaoTalk confirm recipe blocked in Fleet
+    assert.throws(
+      () => fleet.enqueue({ device: 'sec-01', workflow: { recipe: 'kakao-send-confirm', args: { confirmed: true } } }),
+      (err) => err.code === 'recipe_blocked_in_fleet',
+    );
+
+    // Critical: Recipe name traversal rejected
+    assert.throws(
+      () => fleet.enqueue({ device: 'sec-01', workflow: { recipe: '../../etc/passwd' } }),
+      (err) => err.code === 'invalid_request',
+    );
+
+    // Critical: Inline code disabled by default
+    assert.throws(
+      () => fleet.enqueue({ device: 'sec-01', workflow: { code: 'return 1;' } }),
+      (err) => err.code === 'inline_code_disabled',
+    );
+
+    // High: Untrusted gatewayCheckUrl blocked by default (SSRF guard)
+    assert.throws(
+      () =>
+        fleet.registerDevice({
+          udid: 'IPHONE-SSRF',
+          network: { gatewayCheckUrl: 'http://169.254.169.254/latest/meta-data' },
+        }),
+      (err) => err.code === 'gateway_url_not_allowed',
+    );
+
+    // High: Caller-controlled step.id with path traversal cannot escape artifactsDir
+    const job = fleet.enqueue({
+      device: 'sec-01',
+      workflow: {
+        name: 'traversal-test',
+        steps: [{ id: '../../../../tmp/pwned', kind: 'script', recipe: 'safe-demo' }],
+      },
+    });
+    const settled = await fleet.waitForJob(job.jobId);
+    assert.equal(settled.state, 'paused_stuck');
+    assert.equal(capturedPaths.length, 1);
+    assert.ok(capturedPaths[0].startsWith(join(dir, 'artifacts')));
+    assert.ok(!capturedPaths[0].includes('..'));
+    assert.ok(!capturedPaths[0].includes('pwned'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('retry after end-of-session network failure does NOT re-execute already-succeeded step and clears stale error', async () => {
+  const dir = makeTempDir();
+  try {
+    let execCount = 0;
+    let netCall = 0;
+    const runner = {
+      async runRecipe() {
+        execCount += 1;
+        return { ok: true, outcome: 'done', outputs: { posted: true } };
+      },
+    };
+    const fleet = new FleetManager({
+      runner,
+      stateDir: dir,
+      captureScreenshotOnStuck: false,
+      networkChecker: async ({ stage }) => {
+        netCall += 1;
+        if (stage === 'start') return { ip: '203.0.113.41', region: 'KR' };
+        // First end check fails (missing region), second end check succeeds!
+        if (netCall === 2) return { ip: '203.0.113.41', region: null };
+        return { ip: '203.0.113.41', region: 'KR' };
+      },
+    });
+    fleet.registerDevice({ udid: 'IPHONE-NO-DUP', alias: 'nodup-01', ready: true, network: { expectedRegion: 'KR' } });
+
+    const job = fleet.enqueue({ device: 'nodup-01', workflow: { name: 'post-once', recipe: 'post-item' } });
+    const stuck = await fleet.waitForJob(job.jobId);
+    assert.equal(stuck.state, 'paused_stuck');
+    assert.equal(stuck.error.code, 'region_missing');
+    assert.equal(execCount, 1);
+
+    // Resume with retry -> must NOT re-run step 0 (execCount stays 1!)
+    fleet.resumeDevice('nodup-01', { action: 'retry' });
+    const done = await fleet.waitForJob(job.jobId);
+    assert.equal(done.state, 'done');
+    assert.equal(execCount, 1);
+    assert.equal(done.error, null);
+    assert.equal(done.stuckScreenshotPath, null);
+    assert.equal(done.previousErrors.length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('verify enforces concrete condition, explicit verified=true, never retries outcome=unknown, and experiment stops safely', async () => {
+  const dir = makeTempDir();
+  try {
+    let verifyCalls = 0;
+    let mode = 'empty_output';
+    const runner = {
+      async runRecipe(recipe) {
+        if (recipe === 'check-live') {
+          verifyCalls += 1;
+          if (mode === 'empty_output') return { ok: true, outcome: 'done', outputs: {} };
+          if (mode === 'unknown') {
+            return { ok: false, outcome: 'unknown', error: { code: 'daemon_timeout', message: 'timed out' } };
+          }
+          return { ok: true, outcome: 'done', outputs: { verified: true } };
+        }
+        return { ok: true, outcome: 'done', outputs: { ok: true } };
+      },
+    };
+    const fleet = new FleetManager({ runner, stateDir: dir, captureScreenshotOnStuck: false });
+    fleet.registerDevice({ udid: 'IPHONE-VER', alias: 'ver-01', ready: true });
+
+    // Empty verify step rejected
+    assert.throws(
+      () =>
+        fleet.enqueue({
+          device: 'ver-01',
+          workflow: { name: 'empty-ver', requireVerify: true, steps: [{ id: 'v', kind: 'verify' }] },
+        }),
+      (err) => err.code === 'verify_condition_required',
+    );
+
+    // Unsupported SoM action rejected
+    assert.throws(
+      () =>
+        fleet.enqueue({
+          device: 'ver-01',
+          workflow: { name: 'bad-som', steps: [{ id: 's', kind: 'som', action: 'delete_all' }] },
+        }),
+      (err) => err.code === 'invalid_request',
+    );
+
+    // Recipe verify returning `{}` without explicit verified:true fails
+    const jEmpty = fleet.enqueue({
+      device: 'ver-01',
+      workflow: { name: 'empty-out', steps: [{ id: 'v', kind: 'verify', recipe: 'check-live', retries: 0 }] },
+    });
+    const rEmpty = await fleet.waitForJob(jEmpty.jobId);
+    assert.equal(rEmpty.state, 'paused_stuck');
+    fleet.resumeDevice('ver-01', { action: 'abort' });
+
+    // outcome=unknown in verify must NOT retry even when retries=3, and requires confirmUnknown=true to retry
+    verifyCalls = 0;
+    mode = 'unknown';
+    const jUnk = fleet.enqueue({
+      device: 'ver-01',
+      workflow: { name: 'unk-ver', steps: [{ id: 'v', kind: 'verify', recipe: 'check-live', retries: 3, delayMs: 1 }] },
+    });
+    const rUnk = await fleet.waitForJob(jUnk.jobId);
+    assert.equal(rUnk.state, 'paused_stuck');
+    assert.equal(verifyCalls, 1);
+    assert.equal(rUnk.stuckOutcomeUnknown, true);
+
+    assert.throws(
+      () => fleet.resumeDevice('ver-01', { action: 'retry' }),
+      (err) => err.code === 'unknown_outcome_confirmation_required',
+    );
+    fleet.resumeDevice('ver-01', { action: 'abort' });
+
+    // Experiment stops safely on outcome=unknown and does NOT auto-resume or run subsequent changes
+    let change2Applied = false;
+    mode = 'unknown';
+    const exp = await fleet.runExperiment({
+      device: 'ver-01',
+      workflow: { name: 'exp', steps: [{ id: 'v', kind: 'verify', recipe: 'check-live', retries: 2, delayMs: 1 }] },
+      stopOnFail: false,
+      changes: [
+        {
+          label: 'should-not-run',
+          apply: () => {
+            change2Applied = true;
+          },
+        },
+      ],
+    });
+    assert.equal(exp.ok, false);
+    assert.equal(exp.stoppedForSafety, true);
+    assert.equal(change2Applied, false);
+    assert.equal(fleet.pauseController.status('IPHONE-VER').paused, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('worker exceptions pause cleanly without hanging waiters, recovered queued jobs auto-start, and legacy resume + shared CallQueue serialize cleanly', async () => {
+  const dir = makeTempDir();
+  try {
+    let throwOnce = true;
+    const timeline = [];
+    const runner = {
+      async runRecipe(recipe) {
+        if (throwOnce && recipe === 'throws') {
+          throwOnce = false;
+          throw new Error('unexpected runner crash');
+        }
+        timeline.push(`start:${recipe}`);
+        await new Promise((r) => setTimeout(r, 25));
+        timeline.push(`end:${recipe}`);
+        return { ok: true, outcome: 'done', outputs: { ok: true } };
+      },
+      async readScreen() {
+        timeline.push('start:som-read');
+        await new Promise((r) => setTimeout(r, 25));
+        timeline.push('end:som-read');
+        return { ok: true, screen: { width: 390, height: 844 }, apps: [], elements: [] };
+      },
+      async screenshot() {
+        return { ok: false };
+      },
+    };
+
+    const { server, fleet, queue } = createAppApiServer({
+      runner,
+      fleetOptions: { stateDir: dir, captureScreenshotOnStuck: false },
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      fleet.registerDevice({ udid: 'IPHONE-EXC', alias: 'exc-01', ready: true });
+
+      // 1) Thrown exception transitions cleanly to paused_stuck and resolves waitForJob immediately
+      const jThrow = fleet.enqueue({ device: 'exc-01', workflow: { name: 'boom', recipe: 'throws' } });
+      const rThrow = await fleet.waitForJob(jThrow.jobId, { timeoutMs: 2000 });
+      assert.equal(rThrow.state, 'paused_stuck');
+      assert.equal(rThrow.error.code, 'worker_exception');
+
+      // 2) Legacy POST /v1/devices/:udid/resume delegates cleanly to Fleet (requires confirmUnknown for exception)
+      const legacyRefused = await fetch(`${baseUrl}/v1/devices/IPHONE-EXC/resume`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(legacyRefused.status, 409);
+
+      const legacyOk = await fetch(`${baseUrl}/v1/devices/IPHONE-EXC/resume`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'retry', confirmUnknown: true }),
+      });
+      assert.equal(legacyOk.status, 200);
+      const rRecovered = await fleet.waitForJob(jThrow.jobId, { timeoutMs: 2000 });
+      assert.equal(rRecovered.state, 'done');
+
+      // 3) Shared CallQueue serializes Fleet job and legacy queue.enqueue on the same UDID (no interleaving!)
+      timeline.length = 0;
+      const jSer = fleet.enqueue({ device: 'exc-01', workflow: { name: 'ser', recipe: 'work' } });
+      const legacyCall = queue.enqueue({ app: 'som', action: 'observe', udid: 'IPHONE-EXC', waitMs: 5000 }, async () => {
+        await runner.readScreen();
+        return { state: 'succeeded', answer: {} };
+      });
+      await Promise.all([fleet.waitForJob(jSer.jobId), legacyCall]);
+      assert.equal(timeline.length, 4);
+      // Either [start:work, end:work, start:som-read, end:som-read] OR reversed — never interleaved!
+      assert.equal(timeline[0].replace('start:', ''), timeline[1].replace('end:', ''));
+      assert.equal(timeline[2].replace('start:', ''), timeline[3].replace('end:', ''));
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+
+    // 4) Persisted queued job auto-starts when a fresh FleetManager boots
+    writeFileSync(
+      join(dir, 'state.json'),
+      JSON.stringify({
+        version: 1,
+        jobs: [
+          {
+            jobId: 'job_persisted_q',
+            udid: 'IPHONE-EXC',
+            alias: 'exc-01',
+            workflow: {
+              name: 'boot-drain',
+              checkNetwork: false,
+              checkEveryStep: false,
+              pauseOnError: true,
+              steps: [{ id: 's1', kind: 'script', recipe: 'boot-ok', args: {} }],
+            },
+            state: 'queued',
+            currentStepIndex: 0,
+            stepResults: [],
+          },
+        ],
+        deviceQueues: { 'iphone-exc': ['job_persisted_q'] },
+        activeJobs: {},
+        paused: {},
+        canaries: [],
+      }),
+    );
+    const booted = new FleetManager({ runner, stateDir: dir, captureScreenshotOnStuck: false });
+    const drained = await booted.waitForJob('job_persisted_q', { timeoutMs: 2000 });
+    assert.equal(drained.state, 'done');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('canary hash binds checkNetwork policy, rollout deduplicates alias/UDID and rejects empty devices array, and missing visionHandler fails explicitly', async () => {
+  const dir = makeTempDir();
+  try {
+    const runner = {
+      async doctor() {
+        return { ok: true, ready: true };
+      },
+      async runRecipe(recipe) {
+        if (recipe === 'needs-vision') {
+          return { ok: false, outcome: 'not_sent', error: { code: 'popup', message: 'popup' } };
+        }
+        return { ok: true, outcome: 'done', outputs: { ok: true } };
+      },
+    };
+    const fleet = new FleetManager({ runner, stateDir: dir, captureScreenshotOnStuck: false });
+    fleet.registerDevice({ udid: 'IPHONE-D1', alias: 'dup-1', ready: true });
+    fleet.registerDevice({ udid: 'IPHONE-D2', alias: 'dup-2', ready: true });
+
+    const wf = { name: 'net-bound', recipe: 'ok-demo', checkNetwork: true };
+    const canary = await fleet.runCanary({ device: 'dup-1', workflow: wf });
+    assert.equal(canary.ok, true);
+
+    // Turning off checkNetwork after canary must fail hash check
+    assert.throws(
+      () => fleet.rollout({ canaryId: canary.canary.canaryId, workflow: { ...wf, checkNetwork: false } }),
+      (err) => err.code === 'canary_hash_mismatch',
+    );
+
+    // Explicit empty devices array rejected
+    assert.throws(
+      () => fleet.rollout({ canaryId: canary.canary.canaryId, workflow: wf, devices: [] }),
+      (err) => err.code === 'invalid_request',
+    );
+
+    // Passing both alias and UDID for same phone deduplicates to 1 job
+    const dedup = fleet.rollout({
+      canaryId: canary.canary.canaryId,
+      workflow: wf,
+      devices: ['dup-2', 'IPHONE-D2', 'iphone-d2'],
+    });
+    assert.equal(dedup.count, 1);
+    await fleet.waitForJob(dedup.jobs[0].jobId);
+
+    // fallback: 'vision' without visionHandler fails explicitly with vision_handler_not_configured
+    const jVis = fleet.enqueue({
+      device: 'dup-1',
+      workflow: { name: 'vis', steps: [{ id: 's1', kind: 'script', recipe: 'needs-vision', fallback: 'vision' }] },
+    });
+    const rVis = await fleet.waitForJob(jVis.jobId);
+    assert.equal(rVis.state, 'paused_stuck');
+    assert.equal(rVis.error.code, 'vision_handler_not_configured');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

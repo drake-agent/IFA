@@ -198,7 +198,40 @@ curl -sS -X POST http://127.0.0.1:8787/v1/devices/default/resume -d '{}'
 
 ---
 
-## 5. 아이폰 연결 후 화면 셀렉터 보정
+## 5. 멀티 아이폰 플릿 / 폰팜 제어 (`fleet-cli.mjs`, `/v1/fleet/*`, MCP `fleet_*`)
+
+여러 대의 아이폰을 동시에 독립 운영합니다.
+
+- **폰별 전용 큐 + 전용 로그 (`~/.local/state/ifa/fleet/logs/<udid>.jsonl`)**: 아이폰마다 작업 줄과 로그가 분리되어 병렬 실행됩니다.
+- **장애 격리 (막힌 폰만 자동 정지)**: 특정 폰이 팝업/인증화면/오류로 막히면 **그 폰만 자동 일시정지 + 실패 스크린샷 저장**하고, 나머지 폰은 멈추지 않고 계속 실행됩니다.
+- **하이브리드 자동화 (`script` → `vision` 복구 + `verify` 확인)**: 고정 화면은 빠른 QuickJS 스크립트로 실행하고, 화면 변화 시 SoM/비전 복구를 시도하며 마지막 `verify` 단계로 실제 완료를 확인합니다.
+- **1대 검증 후 전체 배포 (`canary` → `rollout`)**: 1번 폰에서 `ifa doctor` + 워크플로우 통과 후 발급된 `canaryId`로만 전체 폰에 배포할 수 있습니다.
+- **네트워크 IP 유지 감시**: 세션 시작/종료 시 게이트웨이 IP가 바뀌거나 지역이 다르면 해당 폰만 자동 일시정지합니다.
+
+```bash
+# 1) 연결된 아이폰 모두 탐색 & 등록 (Rust `ifa devices` 병렬 탐색)
+node app-api/fleet-cli.mjs sync
+
+# 2) 실시간 플릿 현황판 보기 (1줄에 1대: free / running / paused)
+node app-api/fleet-cli.mjs status
+
+# 3) 1번 폰에서 먼저 검증 (Canary)
+node app-api/fleet-cli.mjs canary --device phone-01 --recipe coupang-search --args '{"query":"생수"}'
+
+# 4) 검증 통과한 canaryId로 나머지 아이폰 전체에 동시 배포 (Rollout)
+node app-api/fleet-cli.mjs rollout --canary-id <canaryId> --recipe coupang-search --args '{"query":"생수"}' --skip-canary
+
+# 5) 막힌 폰 로그 확인 & 해당 폰만 재개 (retry | skip | abort)
+node app-api/fleet-cli.mjs logs phone-02
+node app-api/fleet-cli.mjs resume phone-02 --action retry
+
+# (실행 중인 HTTP 서버를 대상으로 제어할 때)
+node app-api/fleet-cli.mjs status --server http://127.0.0.1:8787
+```
+
+---
+
+## 6. 아이폰 연결 후 화면 셀렉터 보정
 
 앱 버전이나 OS 언어에 따라 접근성 레이블이 다를 수 있습니다. 아이폰을 연결한 뒤:
 
@@ -211,7 +244,7 @@ ifa read --full
 
 ---
 
-## 5. 테스트 실행
+## 7. 테스트 실행
 
 ```bash
 node --test app-api/test/*.test.mjs

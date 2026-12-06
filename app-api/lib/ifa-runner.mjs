@@ -1,12 +1,30 @@
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { resolve, dirname } from 'node:path';
+import { existsSync, writeFileSync, unlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { randomUUID } from 'node:crypto';
+import { resolve, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 export const RECIPES_DIR = resolve(__dirname, '..', 'recipes');
 
 const UDID_RE = /^[A-Za-z0-9-]{1,128}$/;
+const RECIPE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+/**
+ * Validate a recipe name strictly: no path separators, dots, or traversal.
+ */
+export function validateRecipeName(recipeName) {
+  if (typeof recipeName !== 'string' || !RECIPE_NAME_RE.test(recipeName)) {
+    const err = new Error(
+      'Recipe name must be 1..64 ASCII letters, digits, underscores, or hyphens (no paths or extensions)',
+    );
+    err.status = 400;
+    err.code = 'invalid_request';
+    throw err;
+  }
+  return recipeName;
+}
 
 /**
  * Validate a UDID strictly per spec/mcp.md: 1..128 ASCII letters, digits and hyphens.
@@ -137,9 +155,36 @@ export function createIfaRunner(options = {}) {
     bin,
     recipesDir,
 
-    async listDevices() {
-      const res = await execIfa(['devices']);
+    async listDevices({ ignoreSelected = false } = {}) {
+      let env = process.env;
+      if (ignoreSelected) {
+        env = { ...process.env };
+        delete env.IFA_UDID;
+        // Point IFA_CONFIG_DIR to a non-existent dir so config.toml's default `udid` does not filter other phones.
+        env.IFA_CONFIG_DIR = join(tmpdir(), `ifa-no-config-${process.pid}`);
+      }
+      const res = await execIfa(['devices'], { env });
       return res.parsed;
+    },
+
+    async doctor({ udid, noTouchTest = true, fixWifi = false, timeoutMs = 130_000 } = {}) {
+      const safeUdid = validateUdid(udid);
+      const argv = [];
+      if (safeUdid) argv.push('--udid', safeUdid);
+      argv.push('doctor');
+      if (noTouchTest) argv.push('--no-touch-test');
+      if (fixWifi) argv.push('--fix-wifi');
+      const res = await execIfa(argv, { timeoutMs });
+      return { exitCode: res.exitCode, ...res.parsed };
+    },
+
+    async apps({ udid } = {}) {
+      const safeUdid = validateUdid(udid);
+      const argv = [];
+      if (safeUdid) argv.push('--udid', safeUdid);
+      argv.push('apps');
+      const res = await execIfa(argv);
+      return { exitCode: res.exitCode, ...res.parsed };
     },
 
     async readScreen({ udid, full = false } = {}) {
@@ -198,15 +243,23 @@ export function createIfaRunner(options = {}) {
     },
 
     async runRecipe(recipeName, args = {}, { udid, timeoutMs } = {}) {
+      const safeRecipe = validateRecipeName(recipeName);
       const safeUdid = validateUdid(udid);
-      const scriptPath = resolve(recipesDir, `${recipeName}.js`);
+      const resolvedRecipesDir = resolve(recipesDir);
+      const scriptPath = resolve(resolvedRecipesDir, `${safeRecipe}.js`);
+      if (!scriptPath.startsWith(`${resolvedRecipesDir}/`) && !scriptPath.startsWith(`${resolvedRecipesDir}\\`)) {
+        throw Object.assign(new Error('Recipe path escapes recipes directory'), {
+          status: 400,
+          code: 'invalid_request',
+        });
+      }
       const argv = [];
       if (safeUdid) argv.push('--udid', safeUdid);
 
       if (existsSync(scriptPath)) {
         argv.push('script', scriptPath);
       } else {
-        argv.push('run', recipeName);
+        argv.push('run', safeRecipe);
       }
 
       for (const [key, val] of Object.entries(args)) {
@@ -223,6 +276,39 @@ export function createIfaRunner(options = {}) {
         exitCode: res.exitCode,
         ...res.parsed,
       };
+    },
+
+    async runScriptCode(code, args = {}, { udid, timeoutMs } = {}) {
+      const safeUdid = validateUdid(udid);
+      if (typeof code !== 'string' || !code.trim()) {
+        throw Object.assign(new Error('runScriptCode requires non-empty code'), { status: 400, code: 'invalid_request' });
+      }
+      const tmpPath = join(tmpdir(), `ifa-fleet-script-${randomUUID()}.js`);
+      writeFileSync(tmpPath, code, { mode: 0o600 });
+      try {
+        const argv = [];
+        if (safeUdid) argv.push('--udid', safeUdid);
+        argv.push('script', tmpPath);
+        for (const [key, val] of Object.entries(args || {})) {
+          if (val === undefined || val === null) continue;
+          if (key.includes('=') || key.includes('\0')) {
+            throw new Error(`Invalid script argument key: ${key}`);
+          }
+          const strVal = typeof val === 'object' ? JSON.stringify(val) : String(val);
+          argv.push('--arg', `${key}=${strVal}`);
+        }
+        const res = await execIfa(argv, { timeoutMs });
+        return {
+          exitCode: res.exitCode,
+          ...res.parsed,
+        };
+      } finally {
+        try {
+          unlinkSync(tmpPath);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
     },
   };
 }

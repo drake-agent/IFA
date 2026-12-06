@@ -31,6 +31,25 @@ export class CallQueue {
   }
 
   /**
+   * Serialize an arbitrary async critical section on the same per-UDID FIFO tail
+   * used by `enqueue`, preventing Fleet workers and legacy HTTP/MCP calls from
+   * touching the same iPhone concurrently.
+   */
+  runExclusive(udid, fn) {
+    const key = (udid || 'default').toLowerCase();
+    const prev = this.deviceTails.get(key) || Promise.resolve();
+    const resultPromise = prev.catch(() => {}).then(() => fn());
+    const nextTail = resultPromise.catch(() => {});
+    this.deviceTails.set(key, nextTail);
+    nextTail.finally(() => {
+      if (this.deviceTails.get(key) === nextTail) {
+        this.deviceTails.delete(key);
+      }
+    });
+    return resultPromise;
+  }
+
+  /**
    * Enqueue a job on a specific phone queue and optionally wait up to `waitMs`.
    * The worker returns `{ state?, path?, answer?, confirmation?, error? }`.
    */
