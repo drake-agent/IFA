@@ -219,6 +219,7 @@ In `~/.config/ifa/config.toml` (`IFA_CONFIG_DIR` overrides the folder). All keys
 | `enabled` | bool | `true` | Only `enabled = false` written by the person turns the guard off. |
 | `extra_words` | array of strings | `[]` | More money words, matched like the Korean verbs (whitespace-squashed, lowercased, substring, view nouns still exempt). Empty entries ignored. |
 | `extra_finance_apps` | array of strings | `[]` | More finance apps: each is a bundle id (or prefix) and also a name to look for in the shown name. Empty entries ignored. |
+| `allow_chat_send_apps` | array of strings | `[]` | Opt-in messenger apps (bundle id/prefix or shown name, e.g. `["com.iwilab.KakaoTalk", "카카오톡"]`) where a plain chat send control (`보내기` / `Send`) passes when the app is not a finance app and no finance or payment UI is visible anywhere on screen. Money controls (`송금`, `결제`, `선물하기`, `10,000원 보내기`, KakaoPay screens) remain refused. |
 
 - A missing `[guard]` table, or a config file with no guard keys, means the guard is **on**.
 - A `[safety]` table is ignored, not an error.

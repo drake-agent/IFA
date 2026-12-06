@@ -62,11 +62,20 @@ pub struct GuardConfig {
     /// More apps treated as finance apps, by bundle id (or its prefix) or by
     /// the name the phone shows.
     pub extra_finance_apps: Vec<String>,
+    /// Messenger apps where a plain chat send control (`보내기` / `Send`) is
+    /// allowed when no finance or payment UI is on screen, by bundle id (or
+    /// its prefix) or by the name the phone shows.
+    pub allow_chat_send_apps: Vec<String>,
 }
 
 impl Default for GuardConfig {
     fn default() -> Self {
-        Self { enabled: true, extra_words: Vec::new(), extra_finance_apps: Vec::new() }
+        Self {
+            enabled: true,
+            extra_words: Vec::new(),
+            extra_finance_apps: Vec::new(),
+            allow_chat_send_apps: Vec::new(),
+        }
     }
 }
 
