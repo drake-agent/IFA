@@ -3,6 +3,7 @@ import { ConfirmationStore } from './confirmations.mjs';
 import { createIfaRunner, validateUdid } from './ifa-runner.mjs';
 import { PauseController } from './pause.mjs';
 import { SomController } from './som-controller.mjs';
+import { FleetManager } from './fleet.mjs';
 
 const DEFAULT_KAKAO_BUNDLE = 'com.iwilab.KakaoTalk';
 
@@ -266,6 +267,102 @@ export const MCP_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'fleet_status',
+    description:
+      'Show the live Multi-iPhone Fleet status board: every iPhone alias/UDID, queue depth, active job step, stuck/paused state, and failure screenshot path.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'fleet_sync_devices',
+    description: 'Discover all connected iPhones via `ifa devices` and sync them into the fleet registry.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'fleet_enqueue',
+    description:
+      'Enqueue a recipe or multi-step hybrid workflow (script/decision/som/verify) onto one iPhone (alias or UDID) or "any_free". Each iPhone runs its own isolated queue.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        device: { type: 'string', description: 'Device alias, UDID, or "any_free" (default).' },
+        tag: { type: 'string', description: 'Optional device tag filter when device="any_free".' },
+        workflow: { type: 'object', description: 'Workflow object with `steps` or `recipe` + `args` + optional `verify`.' },
+        wait_ms: { type: 'integer', minimum: 0, maximum: 120000 },
+      },
+      required: ['workflow'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'fleet_logs',
+    description: 'Read structured per-device JSONL logs for one iPhone in the fleet.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        device: { type: 'string', description: 'Device alias or UDID.' },
+        limit: { type: 'integer', minimum: 1, maximum: 500 },
+      },
+      required: ['device'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'fleet_resume',
+    description:
+      'Resume a single paused/stuck iPhone without affecting any other phone in the fleet. Choose action: retry (default), skip, or abort. Set confirm_unknown=true only after inspecting the screen when outcome was unknown.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        device: { type: 'string', description: 'Device alias or UDID.' },
+        action: { type: 'string', enum: ['retry', 'skip', 'abort'] },
+        confirm_unknown: { type: 'boolean' },
+      },
+      required: ['device'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'fleet_canary',
+    description:
+      'Verify a workflow on ONE canary iPhone first (runs doctor + workflow + verify) and returns a canaryId required for fleet_rollout.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        device: { type: 'string', description: 'Canary iPhone alias or UDID.' },
+        workflow: { type: 'object' },
+        run_doctor: { type: 'boolean' },
+        require_verify: { type: 'boolean' },
+      },
+      required: ['device', 'workflow'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'fleet_rollout',
+    description:
+      'Fan out a canary-verified workflow across multiple iPhones in parallel. Refuses unless canary_id passed for the exact same workflow.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        canary_id: { type: 'string' },
+        workflow: { type: 'object' },
+        devices: { type: 'array', items: { type: 'string' } },
+        tag: { type: 'string' },
+        skip_canary_device: { type: 'boolean' },
+      },
+      required: ['canary_id', 'workflow'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 function stripImageAndFormatToolResult(payload, isError = false) {
@@ -300,6 +397,15 @@ export function createAppApiMcpHandler(options = {}) {
       runner,
       pauseController,
       ...(options.somOptions || {}),
+    });
+  const fleet =
+    options.fleet ||
+    new FleetManager({
+      runner,
+      callQueue: queue,
+      pauseController,
+      somController,
+      ...(options.fleetOptions || {}),
     });
   const confirmToken =
     options.confirmToken !== undefined ? options.confirmToken : process.env.APP_API_CONFIRM_TOKEN || null;
@@ -403,7 +509,12 @@ export function createAppApiMcpHandler(options = {}) {
       return stripImageAndFormatToolResult({ ok: true, control: pauseController.pause(udid, { reason: args.reason }) }, false);
     }
     if (name === 'device_resume') {
-      return stripImageAndFormatToolResult({ ok: true, control: pauseController.resume(udid) }, false);
+      try {
+        const fleetResumed = fleet.handleExternalResume(udid, { action: 'retry', confirmUnknown: false });
+        return stripImageAndFormatToolResult({ ok: true, control: fleetResumed || pauseController.resume(udid) }, false);
+      } catch (err) {
+        return stripImageAndFormatToolResult({ ok: false, error: { code: err.code || 'resume_failed', message: err.message } }, true);
+      }
     }
     if (name === 'device_control_status') {
       return stripImageAndFormatToolResult({ ok: true, control: pauseController.status(udid) }, false);
@@ -553,6 +664,81 @@ export function createAppApiMcpHandler(options = {}) {
       return stripImageAndFormatToolResult(res, res.state !== 'succeeded');
     }
 
+    if (name === 'fleet_status') {
+      return stripImageAndFormatToolResult(fleet.getStatus(), false);
+    }
+
+    if (name === 'fleet_sync_devices') {
+      const res = await fleet.syncDevices();
+      return stripImageAndFormatToolResult(res, !res.ok);
+    }
+
+    if (name === 'fleet_enqueue') {
+      try {
+        const job = fleet.enqueue({
+          device: args.device || 'any_free',
+          tag: args.tag || null,
+          workflow: args.workflow,
+        });
+        const waitMs = Number(args.wait_ms ?? 0);
+        const finalJob = waitMs > 0 ? await fleet.waitForJob(job.jobId, { timeoutMs: Math.min(120_000, waitMs) }) : job;
+        const isErr = finalJob.state === 'failed' || finalJob.state === 'paused_stuck';
+        return stripImageAndFormatToolResult({ ok: !isErr, job: finalJob }, isErr);
+      } catch (err) {
+        return stripImageAndFormatToolResult({ ok: false, error: { code: err.code || 'invalid_request', message: err.message } }, true);
+      }
+    }
+
+    if (name === 'fleet_logs') {
+      try {
+        const logs = fleet.readDeviceLogs(args.device, { limit: args.limit ?? 100 });
+        return stripImageAndFormatToolResult({ ok: true, ...logs }, false);
+      } catch (err) {
+        return stripImageAndFormatToolResult({ ok: false, error: { code: err.code || 'device_not_found', message: err.message } }, true);
+      }
+    }
+
+    if (name === 'fleet_resume') {
+      try {
+        const res = fleet.resumeDevice(args.device, {
+          action: args.action || 'retry',
+          confirmUnknown: args.confirm_unknown === true,
+        });
+        return stripImageAndFormatToolResult({ ok: true, ...res }, false);
+      } catch (err) {
+        return stripImageAndFormatToolResult({ ok: false, error: { code: err.code || 'invalid_request', message: err.message } }, true);
+      }
+    }
+
+    if (name === 'fleet_canary') {
+      try {
+        const out = await fleet.runCanary({
+          device: args.device,
+          workflow: args.workflow,
+          runDoctor: args.run_doctor !== false,
+          requireVerify: args.require_verify === true,
+        });
+        return stripImageAndFormatToolResult(out, !out.ok);
+      } catch (err) {
+        return stripImageAndFormatToolResult({ ok: false, error: { code: err.code || 'invalid_request', message: err.message } }, true);
+      }
+    }
+
+    if (name === 'fleet_rollout') {
+      try {
+        const out = fleet.rollout({
+          canaryId: args.canary_id,
+          workflow: args.workflow,
+          devices: args.devices || null,
+          tag: args.tag || null,
+          skipCanaryDevice: args.skip_canary_device === true,
+        });
+        return stripImageAndFormatToolResult(out, false);
+      } catch (err) {
+        return stripImageAndFormatToolResult({ ok: false, error: { code: err.code || 'invalid_request', message: err.message } }, true);
+      }
+    }
+
     return null;
   }
 
@@ -605,5 +791,5 @@ export function createAppApiMcpHandler(options = {}) {
     return { jsonrpc: '2.0', id, error: { code: -32601, message: 'method not found' } };
   }
 
-  return { handleMessage, pauseController, somController, confirmations, queue, runner };
+  return { handleMessage, pauseController, somController, confirmations, queue, runner, fleet };
 }

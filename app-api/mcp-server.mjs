@@ -10,7 +10,7 @@ import readline from 'node:readline';
 import { createAppApiMcpHandler } from './lib/mcp.mjs';
 
 const allowMcpConfirm = process.argv.includes('--allow-mcp-confirm');
-const { handleMessage } = createAppApiMcpHandler({ allowMcpConfirm });
+const { handleMessage, fleet } = createAppApiMcpHandler({ allowMcpConfirm });
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 let pending = Promise.resolve();
@@ -33,5 +33,8 @@ rl.on('line', (line) => {
 });
 
 rl.on('close', () => {
-  pending.finally(() => process.exit(0));
+  pending.finally(() => {
+    fleet.close();
+    process.exit(0);
+  });
 });

@@ -18,7 +18,9 @@ if (!isLoopback && !process.env.APP_API_TOKEN) {
   process.exit(1);
 }
 
-const { server } = createAppApiServer();
+const { server } = createAppApiServer({
+  fleetOptions: { enforceProcessLock: true },
+});
 
 server.listen(port, host, () => {
   console.log(

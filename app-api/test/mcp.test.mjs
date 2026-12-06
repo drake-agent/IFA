@@ -8,7 +8,7 @@ import { createAppApiMcpHandler, MCP_TOOLS } from '../lib/mcp.mjs';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MCP_SERVER_BIN = resolve(__dirname, '..', 'mcp-server.mjs');
 
-test('MCP handler exposes all 18 tools, returns inline PNG on som_observe/som_tap, and enforces KakaoTalk confirm gate', async () => {
+test('MCP handler exposes all 25 tools, returns inline PNG on som_observe/som_tap, and enforces KakaoTalk confirm gate', async () => {
   const taps = [];
   let screen = 'home';
 
@@ -66,7 +66,7 @@ test('MCP handler exposes all 18 tools, returns inline PNG on som_observe/som_ta
 
   const list = await mcp.handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
   assert.equal(list.result.tools.length, MCP_TOOLS.length);
-  assert.equal(list.result.tools.length, 18);
+  assert.equal(list.result.tools.length, 25);
 
   // som_observe returns compact JSON + inline PNG image content block!
   const obsReply = await mcp.handleMessage({
@@ -199,5 +199,5 @@ test('stdio mcp-server.mjs process answers initialize and tools/list cleanly', a
   const lines = out.trim().split('\n').map((l) => JSON.parse(l));
   assert.equal(lines.length, 2);
   assert.equal(lines[0].result.serverInfo.name, 'ifa-app-api');
-  assert.equal(lines[1].result.tools.length, 18);
+  assert.equal(lines[1].result.tools.length, 25);
 });
