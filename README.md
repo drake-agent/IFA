@@ -44,7 +44,7 @@ IFA documentation is organized using the [Diátaxis](https://diataxis.fr/) frame
 | Quadrant | What You Will Find | Links |
 |---|---|---|
 | **Tutorials** | Step-by-step walkthrough from build to first tap and screenshot | [Getting Started with IFA](docs/tutorials/getting-started.md) |
-| **How-to Guides** | Focused recipes for MCP, automation scripts, and guard rules | [Connect MCP Agents](docs/how-to/connect-mcp-agents.md) · [Write Automation Scripts](docs/how-to/write-automation-scripts.md) · [Configure the Safety Guard](docs/how-to/configure-safety-guard.md) |
+| **How-to Guides** | Focused recipes for MCP, automation scripts, guard rules, and App API | [Connect MCP Agents](docs/how-to/connect-mcp-agents.md) · [Write Automation Scripts](docs/how-to/write-automation-scripts.md) · [Configure the Safety Guard](docs/how-to/configure-safety-guard.md) · [App API, SoM & Fleet (`app-api/`)](app-api/README.md) |
 | **Reference** | Scannable CLI commands, 22 MCP tools, env vars, config, and specs | [Reference Index](docs/reference/index.md) · [Behavior Specs](spec/README.md) · [Real-Phone Checks](REAL-PHONE.md) |
 | **Explanation** | Architecture layers, safety gate, daemon IPC, and vendored `jktcp` | [Architecture & Design](docs/explanation/architecture.md) |
 | **For AI Agents** | Machine-readable doc index and single-file context bundle | [`llms.txt`](llms.txt) · [`llms-full.txt`](llms-full.txt) |
@@ -80,6 +80,7 @@ Only the human can disable or customize `[guard]` in `config.toml`. See [Configu
 
 ## Repository Layout
 
+- `app-api/` — Zero-dependency Node REST/MCP App API, Coupang/Toss/KakaoTalk QuickJS recipes, Set-of-Mark (`--som`) OCR sidecar, and Multi-iPhone Fleet manager ([`app-api/README.md`](app-api/README.md)).
 - `docs/` — Diátaxis tutorials, how-to guides, reference index, and architecture explanations.
 - `spec/` — Authoritative behavior specs, wire contracts, and acceptance fixtures ([`spec/README.md`](spec/README.md)).
 - `src/` — Rust implementation: CLI, daemon, MCP server, accessibility reader, HID input, QuickJS scripting, media, syslog, and money guard.

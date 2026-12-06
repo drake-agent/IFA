@@ -18,6 +18,7 @@
 - [Connect MCP Agents](docs/how-to/connect-mcp-agents.md): Register `ifa mcp` in Claude Code or JSON MCP clients, filter tools with `--tools`, drive multiple iPhones in parallel with `udid`, and handle `unknown` / `guarded_action` outcomes.
 - [Write Automation Scripts and Batches](docs/how-to/write-automation-scripts.md): Write sandboxed QuickJS scripts (`ifa script` / `ifa run`), save personal scripts, read lists with `readList`, and build JSON step batches (`ifa batch`) with date templates and `when` conditions.
 - [Configure the Safety Guard and Private Outputs](docs/how-to/configure-safety-guard.md): Understand money-guard rules in normal and finance apps, customize `[guard]` in `config.toml`, apply changes with `ifa stop`, and review `0600`/`0700` and never-overwrite file guarantees.
+- [App API, Set-of-Mark & Multi-iPhone Fleet](app-api/README.md): Run Coupang, Toss, and KakaoTalk QuickJS recipes, the Node REST/MCP App API server (`127.0.0.1:8787`), 2-step KakaoTalk send confirmations, Set-of-Mark (`--som`) OCR, and Multi-iPhone Fleet management.
 
 ## Reference
 
