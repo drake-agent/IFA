@@ -1,350 +1,34 @@
-import { createHash, randomUUID } from 'node:crypto';
-import {
-  appendFileSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
-import { RECIPES_DIR, validateRecipeName, validateUdid } from './ifa-runner.mjs';
+import { RECIPES_DIR, validateUdid } from './ifa-runner.mjs';
 import { PauseController } from './pause.mjs';
+import {
+  acquireProcessLock,
+  appendDeviceLog,
+  ensureDir,
+  readDeviceLogFile,
+  readJsonSafe,
+  releaseProcessLock,
+  writeJsonAtomic,
+} from './fleet-store.mjs';
+import {
+  BLOCKED_FLEET_RECIPES,
+  computeWorkflowHash,
+  extractCauseCode,
+  fingerprintReading,
+  isAuthOrLockScreen,
+  normalizeWorkflow,
+  validateGatewayUrl,
+} from './fleet-workflow.mjs';
+
+export { BLOCKED_FLEET_RECIPES, computeWorkflowHash, normalizeWorkflow };
 
 const DEFAULT_STATE_DIR = join(homedir(), '.local', 'state', 'ifa', 'fleet');
 
-/**
- * Recipes that MUST NEVER run through Fleet directly because they bypass
- * human confirmation stores (e.g. KakaoTalk 2-step X-Confirm-Token flow).
- */
-export const BLOCKED_FLEET_RECIPES = new Set(['kakao-send-confirm']);
-
-const ALLOWED_SOM_ACTIONS = new Set(['observe', 'tap', 'type', 'scroll']);
-
-function ensureDir(dir) {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-}
-
-function writeJsonAtomic(filePath, value) {
-  const tmp = `${filePath}.${randomUUID()}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
-  renameSync(tmp, filePath);
-}
-
-function readJsonSafe(filePath, fallback) {
-  if (!existsSync(filePath)) return fallback;
-  try {
-    return JSON.parse(readFileSync(filePath, 'utf8'));
-  } catch {
-    return fallback;
-  }
-}
-
-function canonicalStringify(value) {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalStringify).join(',')}]`;
-  const keys = Object.keys(value).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalStringify(value[k])}`).join(',')}}`;
-}
-
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
-}
-
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 1) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === 'EPERM';
-  }
-}
-
-function extractCauseCode(result) {
-  return result?.reason?.code || result?.error?.code || 'step_failed';
-}
-
-function isAuthOrLockScreen(reading) {
-  const elements = reading?.elements || [];
-  const text = elements
-    .map((e) => `${e?.label || ''} ${e?.value || ''} ${e?.title || ''}`)
-    .join(' ');
-  return /(Face ID|Touch ID|암호 입력|Enter Passcode|Passcode|인증번호|본인인증|CAPTCHA|보안문자)/i.test(text);
-}
-
-function fingerprintReading(reading) {
-  const apps = (reading?.apps || []).map((a) => a?.bundle_id || a?.name || '').join(',');
-  const elems = (reading?.elements || [])
-    .slice(0, 40)
-    .map((e) => `${e?.role || ''}:${e?.label || ''}:${e?.value || ''}`)
-    .join('|');
-  return createHash('sha1').update(`${apps}#${elems}`).digest('hex').slice(0, 12);
-}
-
-function validateGatewayUrl(rawUrl, allowedHosts = null) {
-  let parsed;
-  try {
-    parsed = new URL(String(rawUrl));
-  } catch {
-    throw Object.assign(new Error('`network.gatewayCheckUrl` must be a valid http(s) URL'), {
-      status: 400,
-      code: 'invalid_request',
-    });
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw Object.assign(new Error('`network.gatewayCheckUrl` must use http: or https:'), {
-      status: 400,
-      code: 'invalid_request',
-    });
-  }
-  if (parsed.username || parsed.password) {
-    throw Object.assign(new Error('`network.gatewayCheckUrl` must not embed credentials'), {
-      status: 400,
-      code: 'invalid_request',
-    });
-  }
-  if (Array.isArray(allowedHosts) && allowedHosts.length > 0) {
-    const hostLower = parsed.hostname.toLowerCase();
-    const ok = allowedHosts.some((h) => String(h).trim().toLowerCase() === hostLower);
-    if (!ok) {
-      throw Object.assign(
-        new Error(`gateway host "${parsed.hostname}" is not in allowedGatewayHosts`),
-        { status: 403, code: 'gateway_host_not_allowed' },
-      );
-    }
-  }
-  return parsed.toString();
-}
-
-function assertRecipeAllowed(recipeName, { allowedRecipes = null, blockedRecipes = BLOCKED_FLEET_RECIPES, forVerify = false } = {}) {
-  const safe = validateRecipeName(recipeName);
-  if (blockedRecipes.has(safe) || /confirm/i.test(safe)) {
-    throw Object.assign(
-      new Error(`Recipe "${safe}" is blocked in Fleet — use the dedicated 2-step confirmation endpoint instead`),
-      { status: 403, code: 'recipe_blocked_in_fleet' },
-    );
-  }
-  if (forVerify && /(send|post|publish|confirm|buy|pay|transfer)/i.test(safe)) {
-    throw Object.assign(
-      new Error(`Verify step recipe "${safe}" must be read-only`),
-      { status: 403, code: 'verify_recipe_must_be_readonly' },
-    );
-  }
-  if (allowedRecipes && !allowedRecipes.has(safe)) {
-    throw Object.assign(
-      new Error(`Recipe "${safe}" is not in the server's Fleet recipe allowlist`),
-      { status: 403, code: 'recipe_not_allowed' },
-    );
-  }
-  return safe;
-}
-
-/**
- * Normalize and validate a workflow spec into an ordered list of typed steps:
- * - script   (SAME — deterministic QuickJS recipe, or inline code when trusted operator enables allowInlineCode)
- * - decision (DECISION — human or model choice)
- * - som      (Set-of-Mark observe/tap/type/scroll action)
- * - verify   (Post-condition confirmation — must specify concrete check, read-only)
- */
-export function normalizeWorkflow(input, policy = {}) {
-  const {
-    allowInlineCode = false,
-    allowedRecipes = null,
-    blockedRecipes = BLOCKED_FLEET_RECIPES,
-  } = policy;
-
-  if (!input || typeof input !== 'object') {
-    throw Object.assign(new Error('workflow must be an object'), { status: 400, code: 'invalid_request' });
-  }
-  const name = typeof input.name === 'string' && input.name.trim()
-    ? input.name.trim()
-    : input.recipe
-      ? String(input.recipe)
-      : 'workflow';
-
-  let rawSteps = Array.isArray(input.steps) ? input.steps : null;
-  if (!rawSteps) {
-    if (!input.recipe && !input.code) {
-      throw Object.assign(new Error('workflow requires `steps` array, or `recipe` / `code`'), {
-        status: 400,
-        code: 'invalid_request',
-      });
-    }
-    rawSteps = [
-      {
-        id: 'run',
-        kind: 'script',
-        recipe: input.recipe || null,
-        code: input.code || null,
-        args: input.args || {},
-        fallback: input.fallback || 'none',
-        visionInstruction: input.visionInstruction || null,
-      },
-    ];
-    if (input.verify) {
-      rawSteps.push({
-        id: 'verify',
-        kind: 'verify',
-        ...(typeof input.verify === 'object' ? input.verify : { expectText: String(input.verify) }),
-      });
-    }
-  }
-
-  if (rawSteps.length === 0) {
-    throw Object.assign(new Error('workflow `steps` must not be empty'), { status: 400, code: 'invalid_request' });
-  }
-
-  const steps = rawSteps.map((s, idx) => {
-    if (!s || typeof s !== 'object') {
-      throw Object.assign(new Error(`workflow step ${idx} must be an object`), {
-        status: 400,
-        code: 'invalid_request',
-      });
-    }
-    const kind = s.kind || 'script';
-    if (!['script', 'decision', 'som', 'verify'].includes(kind)) {
-      throw Object.assign(new Error(`unsupported step kind: ${kind}`), { status: 400, code: 'invalid_request' });
-    }
-    const id = typeof s.id === 'string' && s.id.trim() ? s.id.trim() : `step-${idx + 1}`;
-    const args = s.args && typeof s.args === 'object' && !Array.isArray(s.args) ? { ...s.args } : {};
-
-    if (kind === 'script') {
-      if (s.code) {
-        if (!allowInlineCode) {
-          throw Object.assign(
-            new Error('Inline QuickJS `code` steps are disabled by default (operator must enable allowInlineCode)'),
-            { status: 403, code: 'inline_code_disabled' },
-          );
-        }
-        if (typeof s.code !== 'string' || !s.code.trim()) {
-          throw Object.assign(new Error(`step "${id}" code must be a non-empty string`), {
-            status: 400,
-            code: 'invalid_request',
-          });
-        }
-      } else if (s.recipe) {
-        assertRecipeAllowed(s.recipe, { allowedRecipes, blockedRecipes, forVerify: false });
-      } else {
-        throw Object.assign(new Error(`script step "${id}" requires \`recipe\` (or \`code\` when enabled)`), {
-          status: 400,
-          code: 'invalid_request',
-        });
-      }
-      if (s.fallback !== undefined && s.fallback !== 'none' && s.fallback !== 'vision') {
-        throw Object.assign(new Error(`step "${id}" fallback must be "none" or "vision"`), {
-          status: 400,
-          code: 'invalid_request',
-        });
-      }
-    }
-
-    if (kind === 'som') {
-      const action = s.action || 'observe';
-      if (!ALLOWED_SOM_ACTIONS.has(action)) {
-        throw Object.assign(
-          new Error(`unsupported som step action "${action}" (supported: observe, tap, type, scroll)`),
-          { status: 400, code: 'invalid_request' },
-        );
-      }
-      if (action === 'tap' && !s.target) {
-        throw Object.assign(new Error(`som tap step "${id}" requires \`target\``), {
-          status: 400,
-          code: 'invalid_request',
-        });
-      }
-      if (action === 'type' && typeof s.text !== 'string') {
-        throw Object.assign(new Error(`som type step "${id}" requires string \`text\``), {
-          status: 400,
-          code: 'invalid_request',
-        });
-      }
-    }
-
-    if (kind === 'verify') {
-      if (s.code) {
-        throw Object.assign(new Error('Verify steps cannot run arbitrary inline `code`; use expectText/expectApp or a read-only recipe'), {
-          status: 403,
-          code: 'verify_inline_code_disallowed',
-        });
-      }
-      if (s.recipe) {
-        assertRecipeAllowed(s.recipe, { allowedRecipes, blockedRecipes, forVerify: true });
-      }
-      const hasCondition = Boolean(
-        s.recipe ||
-          (typeof s.expectText === 'string' && s.expectText.length > 0) ||
-          (typeof s.expectApp === 'string' && s.expectApp.length > 0),
-      );
-      if (!hasCondition) {
-        throw Object.assign(
-          new Error(`verify step "${id}" must specify at least one condition (expectText, expectApp, or read-only recipe)`),
-          { status: 400, code: 'verify_condition_required' },
-        );
-      }
-    }
-
-    return {
-      ...s,
-      id,
-      kind,
-      args,
-    };
-  });
-
-  if (input.requireVerify === true && !steps.some((s) => s.kind === 'verify')) {
-    throw Object.assign(
-      new Error('workflow requires at least one `verify` step (requireVerify=true)'),
-      { status: 400, code: 'verify_step_required' },
-    );
-  }
-
-  return {
-    name,
-    requireVerify: input.requireVerify === true,
-    pauseOnError: input.pauseOnError !== false,
-    checkNetwork: input.checkNetwork !== false,
-    checkEveryStep: input.checkEveryStep === true,
-    steps,
-  };
-}
-
-/**
- * Compute a tamper-evident hash over the workflow steps, execution policy
- * (checkNetwork / checkEveryStep), AND the on-disk content of every referenced recipe file.
- */
-export function computeWorkflowHash(workflow, { recipesDir = RECIPES_DIR, policy = {} } = {}) {
-  const normalized = normalizeWorkflow(workflow, policy);
-  const recipeHashes = {};
-  const resolvedRecipesDir = recipesDir ? resolve(recipesDir) : null;
-
-  if (resolvedRecipesDir) {
-    for (const s of normalized.steps) {
-      if (!s.recipe) continue;
-      if (recipeHashes[s.recipe] !== undefined) continue;
-      const filePath = resolve(resolvedRecipesDir, `${s.recipe}.js`);
-      if (filePath.startsWith(`${resolvedRecipesDir}${sep}`) && existsSync(filePath)) {
-        recipeHashes[s.recipe] = createHash('sha256').update(readFileSync(filePath)).digest('hex');
-      } else {
-        recipeHashes[s.recipe] = null;
-      }
-    }
-  }
-
-  return createHash('sha256')
-    .update(
-      canonicalStringify({
-        name: normalized.name,
-        checkNetwork: normalized.checkNetwork,
-        checkEveryStep: normalized.checkEveryStep,
-        steps: normalized.steps,
-        recipeHashes,
-      }),
-    )
-    .digest('hex')
-    .slice(0, 24);
 }
 
 /**
@@ -439,53 +123,19 @@ export class FleetManager {
   }
 
   _acquireProcessLock() {
-    const existing = readJsonSafe(this.lockPath, null);
-    if (existing && existing.pid && existing.pid !== process.pid && isPidAlive(existing.pid)) {
-      throw Object.assign(
-        new Error(
-          `Fleet state at ${this.stateDir} is already owned by live process PID ${existing.pid}. Use --server to talk to the running server instead of opening a second local FleetManager.`,
-        ),
-        { status: 409, code: 'fleet_state_locked', ownerPid: existing.pid },
-      );
-    }
-    writeJsonAtomic(this.lockPath, { pid: process.pid, startedAt: new Date().toISOString() });
+    acquireProcessLock(this.lockPath, this.stateDir);
   }
 
   close() {
-    const existing = readJsonSafe(this.lockPath, null);
-    if (existing && existing.pid === process.pid) {
-      try {
-        unlinkSync(this.lockPath);
-      } catch {
-        // ignore
-      }
-    }
+    releaseProcessLock(this.lockPath);
   }
 
   _key(udid) {
     return String(udid).toLowerCase();
   }
 
-  _logPath(udid) {
-    const safe = validateUdid(udid);
-    if (!safe) throw Object.assign(new Error('valid UDID required for log path'), { status: 400, code: 'invalid_request' });
-    return join(this.logsDir, `${safe}.jsonl`);
-  }
-
   _log(udid, event, detail = {}) {
-    if (!udid) return;
-    const entry = {
-      ts: new Date().toISOString(),
-      udid,
-      event,
-      ...detail,
-    };
-    try {
-      ensureDir(this.logsDir);
-      appendFileSync(this._logPath(udid), `${JSON.stringify(entry)}\n`, { mode: 0o600 });
-    } catch {
-      // Logging must never crash worker execution
-    }
+    appendDeviceLog(this.logsDir, udid, event, detail);
   }
 
   _saveDevices() {
@@ -775,19 +425,7 @@ export class FleetManager {
     if (!dev) {
       throw Object.assign(new Error(`Unknown device: ${deviceRef}`), { status: 404, code: 'device_not_found' });
     }
-    const logPath = this._logPath(dev.udid);
-    if (!existsSync(logPath)) return { udid: dev.udid, alias: dev.alias, entries: [] };
-    const lines = readFileSync(logPath, 'utf8')
-      .split('\n')
-      .filter(Boolean);
-    const sliced = lines.slice(-Math.max(1, Math.min(2000, Number(limit) || 100)));
-    const entries = sliced.map((l) => {
-      try {
-        return JSON.parse(l);
-      } catch {
-        return { raw: l };
-      }
-    });
+    const { logPath, entries } = readDeviceLogFile(this.logsDir, dev.udid, { limit });
     return { udid: dev.udid, alias: dev.alias, logPath, count: entries.length, entries };
   }
 

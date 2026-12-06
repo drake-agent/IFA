@@ -1,3 +1,7 @@
 target/
 .DS_Store
 ifa-diagnostics-*.txt
+ifa-screenshot-*.png
+ifa-record-*.mp4
+__pycache__/
+*.pyc

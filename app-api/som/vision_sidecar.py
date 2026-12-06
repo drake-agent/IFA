@@ -23,7 +23,6 @@ Outputs JSON to stdout:
   }
 """
 import contextlib
-import io
 import json
 import os
 import shutil
