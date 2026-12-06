@@ -275,7 +275,7 @@ test('canary gate requires 1-phone pass before rollout and one-change experiment
     const settled = await Promise.all(rollout.jobs.map((j) => fleet.waitForJob(j.jobId)));
     assert.ok(settled.every((j) => j.state === 'done'));
 
-    // Slide 05: one change, one run, then the next
+    // One-change-at-a-time experiment runner
     const exp = await fleet.runExperiment({
       device: 'canary-01',
       workflow,
@@ -451,25 +451,25 @@ test('security: blocks kakao-send-confirm, recipe path traversal, inline code, s
     const fleet = new FleetManager({ runner, stateDir: dir });
     fleet.registerDevice({ udid: 'IPHONE-SEC', alias: 'sec-01', ready: true });
 
-    // Critical: KakaoTalk confirm recipe blocked in Fleet
+    // KakaoTalk confirm recipe blocked in Fleet
     assert.throws(
       () => fleet.enqueue({ device: 'sec-01', workflow: { recipe: 'kakao-send-confirm', args: { confirmed: true } } }),
       (err) => err.code === 'recipe_blocked_in_fleet',
     );
 
-    // Critical: Recipe name traversal rejected
+    // Recipe name traversal rejected
     assert.throws(
       () => fleet.enqueue({ device: 'sec-01', workflow: { recipe: '../../etc/passwd' } }),
       (err) => err.code === 'invalid_request',
     );
 
-    // Critical: Inline code disabled by default
+    // Inline code disabled by default
     assert.throws(
       () => fleet.enqueue({ device: 'sec-01', workflow: { code: 'return 1;' } }),
       (err) => err.code === 'inline_code_disabled',
     );
 
-    // High: Untrusted gatewayCheckUrl blocked by default (SSRF guard)
+    // Untrusted gatewayCheckUrl blocked by default (SSRF guard)
     assert.throws(
       () =>
         fleet.registerDevice({
@@ -479,7 +479,7 @@ test('security: blocks kakao-send-confirm, recipe path traversal, inline code, s
       (err) => err.code === 'gateway_url_not_allowed',
     );
 
-    // High: Caller-controlled step.id with path traversal cannot escape artifactsDir
+    // Caller-controlled step.id with path traversal cannot escape artifactsDir
     const job = fleet.enqueue({
       device: 'sec-01',
       workflow: {

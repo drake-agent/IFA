@@ -958,7 +958,7 @@ export class FleetManager {
       fromStep: job.currentStepIndex,
     });
 
-    // Slide 03: Pre-session network/IP pin check (only if steps remain or no startIp yet)
+    // Pre-session network/IP pin check (only if steps remain or no startIp yet)
     if (job.workflow.checkNetwork && dev?.network && !job.sessionNetwork?.startIp) {
       const preNet = await this._checkDeviceNetwork(dev, 'start');
       if (!preNet.ok) {
@@ -1043,7 +1043,7 @@ export class FleetManager {
       }
     }
 
-    // Slide 03: End-of-session IP pin verification ("same region. same IP. whole session.")
+    // End-of-session IP pin verification
     if (job.workflow.checkNetwork && dev?.network && job.sessionNetwork?.startIp) {
       const endNet = await this._checkDeviceNetwork(dev, 'end');
       if (!endNet.ok) {
@@ -1340,8 +1340,7 @@ export class FleetManager {
   }
 
   /**
-   * Slide 06: "check on 1. copy to 20. not the other way."
-   * Runs doctor + full workflow on ONE canary iPhone and issues a tamper-evident canary receipt.
+   * Runs doctor + full workflow on one canary iPhone and issues a tamper-evident canary receipt.
    */
   async runCanary({ device, workflow, runDoctor = true, requireVerify = false, timeoutMs = 120_000 } = {}) {
     const dev = this.resolveDevice(device);
@@ -1402,7 +1401,7 @@ export class FleetManager {
   }
 
   /**
-   * Slide 06: Fan out a canary-verified workflow across N iPhones.
+   * Fan out a canary-verified workflow across N iPhones.
    * Refuses unless `canaryId` passed for the exact same workflow + policy + recipe file hashes.
    * Deduplicates targets by UDID and rejects explicit empty `devices: []`.
    */
@@ -1489,7 +1488,7 @@ export class FleetManager {
   }
 
   /**
-   * Slide 05: "one change. one run. then the next."
+   * Run a baseline workflow then test one isolated change per run.
    * Requires exclusive access to an idle, unpaused iPhone.
    * Never auto-resumes on unknown/guarded/auth/manual pause, stops on timeout,
    * and reverts each change after its run so every variation starts from baseline.
