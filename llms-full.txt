@@ -1,0 +1,1023 @@
+# === README.md ===
+
+# IFA — iPhone for Agents
+
+IFA lets AI agents and developers read and operate a real iPhone over USB or Wi-Fi without XCUITest, WebDriverAgent, or Xcode signing.
+
+One `ifa` binary provides three faces: a JSON CLI (`ifa <command>`), a per-phone resident daemon (auto-started on demand), and an MCP server over stdio (`ifa mcp`).
+
+```mermaid
+flowchart LR
+    CLI["CLI (ifa command)"] --> DAEMON["Resident Daemon (1 per UDID)"]
+    MCP["MCP Server (ifa mcp)"] --> DAEMON
+    DAEMON --> GATE["Input Gate & Money Guard"]
+    GATE --> TUNNEL["CoreDevice Tunnel (idevice + jktcp)"]
+    TUNNEL --> IPHONE["Real iPhone (USB or Wi-Fi)"]
+```
+
+## Quick Start
+
+Build the release binary (requires Rust with edition 2024):
+
+```bash
+cargo build --release
+```
+
+Connect your unlocked iPhone over USB, run guided setup once, and read the screen:
+
+```bash
+./target/release/ifa setup
+./target/release/ifa doctor --human
+./target/release/ifa read --human
+```
+
+Connect IFA to Claude Code (or any stdio MCP client):
+
+```bash
+claude mcp add ifa -- /path/to/ifa mcp
+```
+
+For full walkthrough steps (including selectors, taps, screenshots, and Wi-Fi setup), follow [Getting Started with IFA](docs/tutorials/getting-started.md).
+
+## Documentation Map
+
+IFA documentation is organized using the [Diátaxis](https://diataxis.fr/) framework:
+
+| Quadrant | What You Will Find | Links |
+|---|---|---|
+| **Tutorials** | Step-by-step walkthrough from build to first tap and screenshot | [Getting Started with IFA](docs/tutorials/getting-started.md) |
+| **How-to Guides** | Focused recipes for MCP, automation scripts, and guard rules | [Connect MCP Agents](docs/how-to/connect-mcp-agents.md) · [Write Automation Scripts](docs/how-to/write-automation-scripts.md) · [Configure the Safety Guard](docs/how-to/configure-safety-guard.md) |
+| **Reference** | Scannable CLI commands, 22 MCP tools, env vars, config, and specs | [Reference Index](docs/reference/index.md) · [Behavior Specs](spec/README.md) · [Real-Phone Checks](REAL-PHONE.md) |
+| **Explanation** | Architecture layers, safety gate, daemon IPC, and vendored `jktcp` | [Architecture & Design](docs/explanation/architecture.md) |
+| **For AI Agents** | Machine-readable doc index and single-file context bundle | [`llms.txt`](llms.txt) · [`llms-full.txt`](llms-full.txt) |
+
+Browse the full documentation hub at [`docs/README.md`](docs/README.md).
+
+## Key Capabilities
+
+| Area | What IFA Does |
+|---|---|
+| **Read & Search** | Reads the live accessibility tree (`read`, `find`) with roles, labels, values, identifiers, and frames. |
+| **Touch & Input** | Sends taps, long presses, swipes, drags, two-finger pinches/rotations, scrolls, clipboard-based Unicode typing, hardware keys, and buttons. |
+| **Apps & System** | Lists and launches apps with arguments/env (`apps`, `launch`), toggles Do Not Disturb (`dnd`), and captures live `syslog`. |
+| **Media** | Captures private (`0600`) PNG `screenshot` files and never-overwrite HEVC-to-MP4 screen recordings (`record`). |
+| **Automation** | Runs sandboxed QuickJS scripts (`script`, `run`, `scripts`) and JSON step batches (`batch`) inside the daemon. |
+| **Multi-Phone** | Runs one daemon per UDID; CLI `--udid` and MCP `udid` calls to different iPhones execute in parallel while per-phone calls stay ordered. |
+
+## Exit Codes & Outcome Safety
+
+Every command prints one JSON object (`--human` prints plain text) carrying `ok` and `outcome`:
+
+| Code | Outcome | Meaning |
+|---|---|---|
+| `0` | `done` | Succeeded. |
+| `1` | `not_sent` | Failed before anything reached the phone (safe to retry). Also returned if `scroll --until` finishes without a match. |
+| `2` | `unknown` | Input may have reached the phone; inspect with `ifa read` before retrying. Also returned on CLI flag parse errors (empty stdout). |
+
+## Money Guard
+
+Every tap, drag, key, typed string, and submit passes one input gate inside the daemon. By default, IFA refuses actions that spend or move money (pay, send, buy, transfer, and Korean equivalents) and blocks confirmations, numeric keypads, unnamed controls, sliders, sideways drags, and typing inside finance apps.
+
+Only the human can disable or customize `[guard]` in `config.toml`. See [Configure the Safety Guard](docs/how-to/configure-safety-guard.md) and [`spec/guard.md`](spec/guard.md).
+
+## Repository Layout
+
+- `docs/` — Diátaxis tutorials, how-to guides, reference index, and architecture explanations.
+- `spec/` — Authoritative behavior specs, wire contracts, and acceptance fixtures ([`spec/README.md`](spec/README.md)).
+- `src/` — Rust implementation: CLI, daemon, MCP server, accessibility reader, HID input, QuickJS scripting, media, syslog, and money guard.
+- `tests/` — Integration and structural layer tests; hardware tests are `#[ignore]`d (see [`REAL-PHONE.md`](REAL-PHONE.md)).
+- `vendor/jktcp/` — Vendored userspace TCP stack (`jktcp 0.1.8`) patched for 60-second Wi-Fi stall survival.
+- `llms.txt` / `llms-full.txt` — Agent-ready documentation index and bundle.
+
+## Origins & License
+
+IFA is an idea fork of [iphone-cli](https://github.com/HyunSeob/iphone-cli) by HyunSeob (MIT), which pioneered driving a real iPhone from an agent through its accessibility tree without XCUITest, WebDriverAgent, or Xcode signing. IFA is a separate rewrite built from its own behavior spec (`spec/`); select diagnostic wording is retained for compatibility and credited in [`LICENSE`](LICENSE).
+
+IFA also builds on [idevice](https://github.com/jkcoxson/idevice) and [jktcp](https://github.com/jkcoxson/jktcp) by Jackson Coxson (MIT).
+
+Licensed under the MIT License — see [`LICENSE`](LICENSE).
+
+# === docs/README.md ===
+
+# IFA Documentation
+
+IFA lets AI agents and developers read and operate a real iPhone over USB or Wi-Fi without XCUITest, WebDriverAgent, or Xcode signing.
+
+This documentation follows the [Diátaxis](https://diataxis.fr/) framework. Pick the quadrant that matches your goal.
+
+| Quadrant | Purpose | Start Here |
+|---|---|---|
+| **Tutorials** | Learn by doing from zero to a working result | [Getting Started with IFA](tutorials/getting-started.md) |
+| **How-to Guides** | Solve a specific task step by step | [Connect MCP Agents](how-to/connect-mcp-agents.md) · [Write Automation Scripts](how-to/write-automation-scripts.md) · [Configure the Safety Guard](how-to/configure-safety-guard.md) |
+| **Reference** | Look up commands, tools, flags, env vars, and specs | [CLI, MCP, Config & Spec Index](reference/index.md) |
+| **Explanation** | Understand architecture, protocols, and safety design | [Architecture & Design](explanation/architecture.md) |
+
+## For AI Agents
+
+Machine-readable entry points live at the repository root:
+
+- [`llms.txt`](../llms.txt) — Compact index of IFA documentation in `llmstxt.org` format.
+- [`llms-full.txt`](../llms-full.txt) — Self-contained bundle of `README.md` and the core `docs/` guides for single-context loading.
+
+## Canonical Behavior Specifications
+
+IFA is built against plain behavior specs and acceptance data under [`spec/`](../spec/README.md). Each spec defines exact wire contracts, error codes, and acceptance tests:
+
+- [CLI surface](../spec/cli.md) — Subcommands, flags, JSON envelope, exit codes, and `--human` formatting.
+- [MCP server](../spec/mcp.md) — JSON-RPC 2.0 stdio transport, 22 tools, and multi-phone queuing.
+- [Resident daemon & IPC](../spec/daemon.md) — Socket/pipe transport, build-stamp replacement, time budgets, and idle exit.
+- [Configuration & environment](../spec/config-env.md) — `config.toml` keys, `IFA_*` variables, state files, and event logs.
+- [Scripts, batches & actions](../spec/scripting.md) — QuickJS globals, JSON batch steps, selectors, keys, and input semantics.
+- [Device protocol](../spec/device-protocol.md) — `usbmuxd` discovery, pairing, DDI mount, CoreDevice tunnel, and vendored `jktcp`.
+- [Accessibility reading](../spec/accessibility.md) — `axAuditDaemon` DTX stream, `NSKeyedArchiver` decoding, and two-pass dumps.
+- [Media & displays](../spec/media.md) — PNG screenshots, HEVC-to-MP4 recording, rotation, and dual-display phones.
+- [Syslog capture](../spec/syslog.md) — Background `os_trace_relay` capture, filters, ring buffer, and JSONL output.
+- [Money guard & privacy](../spec/guard.md) — Single input gate, finance-app rules, `0600`/`0700` files, and never-overwrite outputs.
+- [Real-phone tests](../REAL-PHONE.md) — `#[ignore]` integration checks that run against physical hardware.
+
+# === docs/tutorials/getting-started.md ===
+
+# Getting Started with IFA
+
+In this tutorial, you build `ifa`, pair a real iPhone, inspect its screen, tap an element, and capture a screenshot.
+
+## Prerequisites
+
+- macOS, Linux, or Windows with Rust (`cargo` 1.85+ for Rust edition 2024).
+- A physical iPhone with a USB cable.
+- The iPhone unlocked and trusted on this computer.
+
+## 1. Build the `ifa` binary
+
+Compile a release build from the repository root:
+
+```bash
+cargo build --release
+```
+
+Verify the binary prints its version and exits with code `0`:
+
+```bash
+./target/release/ifa --version
+```
+
+Add `target/release` to your `PATH`, or copy `target/release/ifa` into a directory on your `PATH`. The examples below assume `ifa` is on your `PATH`.
+
+## 2. Check connected iPhones
+
+Plug your iPhone into the computer by USB and unlock it.
+
+List detected devices without starting a background daemon:
+
+```bash
+ifa devices --human
+```
+
+You see one line per iPhone showing its UDID, connection type (`usb` or `wifi`), iOS version, model, and state (`ready`, `not paired`, or `unreachable`).
+
+## 3. Run guided first-time setup
+
+Run the interactive setup wizard:
+
+```bash
+ifa setup
+```
+
+`ifa setup` checks pairing, Developer Mode, Developer Disk Image (DDI) mount, accessibility reading, and touch input.
+
+- If a check fails, follow the printed `→` action on your iPhone and press `Enter` to re-check.
+- If you also want to use Wi-Fi later, pass `--fix-wifi` while the iPhone is plugged in by USB:
+
+```bash
+ifa setup --fix-wifi
+```
+
+When every required check passes, `ifa setup` prints `ready` and exits with code `0`.
+
+You can re-run the readiness checks at any time without the interactive loop:
+
+```bash
+ifa doctor --human
+```
+
+> [!TIP]
+> To skip the diagnostic scroll inside Settings, run `ifa doctor --no-touch-test --human`.
+
+## 4. Read the screen's accessibility tree
+
+Open any safe screen on your iPhone, such as Settings.
+
+Read the visible accessibility tree in human-readable text:
+
+```bash
+ifa read --human
+```
+
+The first call starts a resident background daemon for your iPhone and opens the CoreDevice tunnel. Later calls reuse that daemon and respond faster.
+
+By default, every command prints one JSON object to stdout (pretty-printed on a terminal, compact when piped):
+
+```bash
+ifa read --app
+```
+
+Useful read flags:
+
+| Flag | Effect |
+|---|---|
+| `--app` | Return elements from the front app only. |
+| `--all` | Include off-screen elements. |
+| `--full` | Wait for accessibility identifiers (about 0.6 s slower). |
+| `--max-age <MS>` | Reuse a cached reading up to `<MS>` milliseconds old. |
+
+## 5. Find and tap an element
+
+Search for a specific label before tapping it:
+
+```bash
+ifa find "General" --human
+```
+
+`ifa find` returns every match without failing on ambiguity. Use `role=`, `within=`, or `index=` to narrow down duplicate labels.
+
+Tap an element by selector:
+
+```bash
+ifa tap "General" --human
+```
+
+`ifa tap` locates the element, passes the coordinates through the [money guard](../how-to/configure-safety-guard.md), sends the touch, and waits for the screen to settle.
+
+Check the output fields:
+
+- `screen_changed`: tells you whether the accessibility tree changed after the tap.
+- `ok`: `true` on success.
+- `outcome`: `"done"`, `"not_sent"` (safe to retry), or `"unknown"` (input may have reached the phone; read the screen before retrying).
+
+## 6. Capture a screenshot
+
+Save a PNG screenshot of the current iPhone display:
+
+```bash
+ifa screenshot -o screen.png --human
+```
+
+If you omit `-o`, `ifa` writes `ifa-screenshot-<YYYYMMDDTHHMMSSZ>.png` in your current working directory. On macOS, screenshots are created with mode `0600` (readable by your user only).
+
+## 7. Connect over Wi-Fi (optional)
+
+If your USB-paired iPhone does not appear in automatic Wi-Fi discovery, save its IP address explicitly:
+
+```bash
+ifa --udid <UDID> connect --ip 192.0.2.10 --human
+```
+
+`ifa connect` verifies the paired lockdown session and UDID, saves the address to the state directory, and stops any running daemon so the next command connects cleanly. For link-local IPv6 addresses, append the numeric interface index (for example `fe80::1%12`).
+
+To prefer Wi-Fi when both USB and Wi-Fi routes exist, set `IFA_PREFER=wifi` before starting the daemon.
+
+## 8. Stop the daemon when finished
+
+The daemon exits on its own after 1800 seconds (30 minutes) of inactivity. To stop it immediately:
+
+```bash
+ifa stop --human
+```
+
+## Next Steps
+
+- Connect an AI coding agent over MCP: [Connect MCP Agents](../how-to/connect-mcp-agents.md)
+- Run multi-step automations in one call: [Write Automation Scripts](../how-to/write-automation-scripts.md)
+- Customize or inspect safety rules: [Configure the Safety Guard](../how-to/configure-safety-guard.md)
+- Look up every command and flag: [Reference Index](../reference/index.md)
+
+# === docs/how-to/connect-mcp-agents.md ===
+
+# Connect MCP Agents
+
+`ifa mcp` runs a Model Context Protocol (MCP) server over stdio (JSON-RPC 2.0, one message per line). It exposes 22 tools backed by the same per-phone resident daemon that the CLI uses.
+
+## 1. Register `ifa mcp` in an MCP client
+
+### Claude Code
+
+Register the binary as a stdio MCP server:
+
+```bash
+claude mcp add ifa -- /path/to/ifa mcp
+```
+
+### Generic MCP JSON configuration
+
+Add an entry to your client's MCP server config (for example, Claude Desktop, Cursor, or Codex):
+
+```json
+{
+  "mcpServers": {
+    "ifa": {
+      "command": "/path/to/ifa",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Use an absolute path to the `ifa` binary so the client can spawn it regardless of `PATH`.
+
+## 2. Restrict the offered tools (optional)
+
+Pass `--tools` with a comma-separated list to expose only a subset of tools. Entries match with or without the `ifa_` prefix.
+
+For a read-only diagnostic agent:
+
+```bash
+ifa mcp --tools read,find,apps,screenshot,devices,doctor
+```
+
+To allow only saved scripts and screen inspection:
+
+```bash
+ifa mcp --tools ifa_devices,ifa_read,ifa_run,ifa_scripts
+```
+
+If an agent calls a tool excluded by `--tools`, the server returns JSON-RPC error `-32602` (`this server does not offer that tool`).
+
+## 3. Drive multiple iPhones from one MCP session
+
+One `ifa mcp` process can operate several iPhones at the same time.
+
+### How default phone selection works
+
+When `ifa mcp` starts, it resolves a default phone in this order:
+
+1. `--udid <UDID>` flag on `ifa mcp`
+2. `IFA_UDID` environment variable
+3. `udid` key in `config.toml`
+4. The single iPhone connected via `usbmuxd`
+
+If multiple iPhones are connected and no default is set, `ifa mcp` still starts cleanly with `default: null`.
+
+### Multi-phone tool workflow
+
+1. Call `ifa_devices` (takes no arguments) to list every connected iPhone, its UDID, readiness state, and the server's `default` UDID.
+2. Pass `"udid": "<UDID>"` in the arguments of any phone tool (every tool except `ifa_devices` and `ifa_scripts`).
+3. If multiple phones are connected and no default is set, omitting `udid` fails safely with `outcome: "not_sent"` and `error.code: "multiple_devices"`.
+
+```json
+{
+  "name": "ifa_read",
+  "arguments": {
+    "udid": "00008130-0011223344556677",
+    "app": true
+  }
+}
+```
+
+### Concurrency guarantees
+
+- **Different phones run in parallel:** Calls targeting different UDIDs execute concurrently on separate per-phone daemons. Replies can arrive in any order; clients match them by JSON-RPC `id`.
+- **One phone stays strictly serial:** Calls for the same UDID wait in a per-phone FIFO queue. The server dispatches the next call to a phone only after writing the previous reply to stdout.
+- **Scripts and batches run on one phone:** Each `ifa_script`, `ifa_run`, or `ifa_batch` call targets a single UDID. Send two calls side by side to automate two phones simultaneously.
+
+To pin a server instance to one default iPhone while still allowing overrides via `udid`:
+
+```bash
+claude mcp add ifa -- /path/to/ifa mcp --udid 00008130-0011223344556677
+```
+
+## 4. Handle tool results and agent safety rules
+
+Every `tools/call` for a valid offered tool returns a standard MCP text payload containing compact JSON, with `"isError": true` whenever `"ok"` is not `true`:
+
+```json
+{
+  "content": [
+    {
+      "type": "text",
+      "text": "{\"ok\":true,\"outcome\":\"done\",\"elapsed_ms\":412,...}"
+    }
+  ],
+  "isError": false
+}
+```
+
+Follow these rules in agent prompts and harnesses (also included in MCP `initialize` `instructions`):
+
+- **Check `screen_changed`** after every action (`ifa_tap`, `ifa_swipe`, `ifa_type`, `ifa_key`, `ifa_button`).
+- **Check `value_changed` and `warning`** after `ifa_type`. `verified: true` only means the field value was read back; never retype automatically when `warning` is present.
+- **Never resend blindly on `outcome: "unknown"`.** Input may have reached the phone. Call `ifa_read` first to inspect the actual screen state.
+- **Hand off `guarded_action` refusals to a human.** When the money guard blocks a tap or submit, leave the screen as is and ask the user to press the button.
+- **Prefer `ifa_script` or `ifa_run` for known sequences.** One script call avoids round-trip latency and runs with front-app verification.
+- **Use absolute paths for `ifa_syslog` and `ifa_record`.** `ifa_syslog` rejects relative `output` paths before contacting the daemon. `ifa_screenshot` converts a relative `path` against the MCP server's working directory.
+
+## Related Documentation
+
+- Full MCP tool table: [Reference Index — MCP Tools](../reference/index.md#mcp-tools)
+- Wire protocol and schemas: [`spec/mcp.md`](../../spec/mcp.md) and [`spec/acceptance-data/mcp_tools_schema.json`](../../spec/acceptance-data/mcp_tools_schema.json)
+
+# === docs/how-to/write-automation-scripts.md ===
+
+# Write Automation Scripts and Batches
+
+Use JavaScript scripts (`ifa script` / `ifa run`) or JSON step batches (`ifa batch`) when you know the UI sequence in advance. Both run inside the resident daemon in a single request, avoid per-command overhead, wait for targets to appear and settle, and verify that the launched app stays in front.
+
+## Choose between a script and a batch
+
+| Need | Use |
+|---|---|
+| Conditionals, loops, string parsing, custom error handling, `syslog`, or `record` | **JavaScript script** (`ifa script`, `ifa run`, `ifa_script`, `ifa_run`) |
+| Static linear sequence with `{{today.*}}` / `{{ago.N.*}}` dates and simple `when` checks | **JSON batch** (`ifa batch`, `ifa_batch`) |
+
+## 1. Write and run a JavaScript script
+
+Scripts run in strict mode inside an embedded QuickJS engine (`rquickjs`) as the body of a function taking one parameter, `args`. A top-level `return` sets the result's `outputs`.
+
+Create `ios-version.js`:
+
+```javascript
+// Read the iOS version from Settings > General > About
+launch("com.apple.Preferences", { restart: true });
+scroll("down", { until: "General" });
+tap("General");
+tap("About");
+
+const version = readField({ selector: "iOS Version", take: "value" });
+log("Detected iOS:", version);
+return { ios_version: version };
+```
+
+Run it from a file (or pass `-` to read from stdin):
+
+```bash
+ifa script ios-version.js --human
+```
+
+Pass arguments with repeatable `--arg NAME=value` flags (values arrive as strings in `args`):
+
+```bash
+ifa script multiply.js --arg a=12 --arg b=34
+```
+
+### Key script globals
+
+- **Read & search:** `read(opts)`, `find(selector, opts)`, `waitFor(selector, opts)`, `readField(spec)`, `readList(spec)`, `apps()`
+- **Interact:** `tap(target, opts)`, `swipe(how, opts)`, `pinch(how, opts)`, `scroll(direction, opts)`, `type(text, opts)`, `key(name, opts)`, `button(name, opts)`, `launch(app, opts)`
+- **Capture & utilities:** `syslog(action, opts)`, `record(action, opts)`, `sleep(ms)`, `log(...xs)`, `console.log/info/warn/error`, `output(key, value)`
+
+> [!NOTE]
+> Inside a script, `tap(selector)` waits up to 5000 ms for the target to appear (`timeout_ms`) and waits for its frame to settle (`settle: true`). Pass an array like `tap(["1", "2", "3"])` to locate all targets once and tap them in sequence.
+
+### Read structured scrolling lists with `readList`
+
+Use `readList` to collect deduplicated rows across scroll strides without losing or duplicating items:
+
+```javascript
+launch("com.apple.mobiletimer");
+tap("World Clock");
+waitFor({ label: "World Clock", role: "header" });
+
+const list = readList({
+  row: { role: "text", label_regex: ", " },
+  columns: {
+    city: { take: "label", regex: "^([^,]*)" },
+    time: { take: "label", regex: ", (.*)$" },
+  },
+  key: "city",
+  max_scrolls: 6,
+});
+
+return { cities: list.rows, count: list.count };
+```
+
+### Add user-facing failure hints and error handling
+
+Pass `hint` on any phone call to override the returned `error.hint` if that call fails:
+
+```javascript
+waitFor("Account", {
+  timeout_ms: 15000,
+  hint: "Complete Face ID on the iPhone, then retry.",
+});
+```
+
+When a phone call fails, it throws an `IfaError` with `cmd`, `code`, `outcome`, `hint`, and `result`.
+
+- If `e.outcome` is `"not_sent"`, you can catch `e` and continue.
+- If `e.outcome` is `"unknown"`, `ifa` stops the script immediately so no later call can reach the phone, even inside a `try / catch`.
+
+### Save reusable scripts for `ifa run`
+
+1. Place your script in `<config dir>/scripts/<name>.js` (`~/.config/ifa/scripts/<name>.js` on macOS, `%APPDATA%\ifa\scripts\<name>.js` on Windows, or `$IFA_CONFIG_DIR/scripts/<name>.js`).
+2. Put a short description on the first non-blank line starting with `//`.
+3. List all personal and built-in scripts:
+
+```bash
+ifa scripts --human
+```
+
+4. Run a saved script by name (without `.js`):
+
+```bash
+ifa run settings-version --human
+```
+
+Personal scripts override built-in examples (`settings-version`, `calculator-multiply`, `clock-world-list`, `settings-list`) of the same name.
+
+### Sandbox and safety rules for scripts
+
+- **No host I/O:** `require`, `process`, `fetch`, `XMLHttpRequest`, `std`, `os`, `WebSocket`, `setTimeout`, and `import` are unavailable.
+- **No arbitrary output paths:** `syslog("start", { output: ... })` with a non-null `output` is refused; read logs back with `syslog("read")`. `record("start", { path: ... })` is refused; recordings go to the state directory and stop automatically when the script ends.
+- **Front-app lock:** After a `launch(...)`, every input and read-field/list call verifies that the launched app's PID is still in front. If a banner or another app interrupts, the script fails with `unexpected_app`.
+- **Resource limits:** Configure `[script] timeout_secs` (default `300`, max `840`) and `[script] memory_mb` (default `64`, range `8..1024`) in `config.toml`.
+- **Money guard applies:** Every script call passes through the same input gate as CLI and MCP calls.
+
+## 2. Write and run a JSON batch
+
+A batch file is a JSON array of step objects. Each object has one step kind key plus optional `when` and `hint` strings.
+
+Create `check-about.json`:
+
+```json
+[
+  { "launch": { "app": "com.apple.Preferences", "restart": true } },
+  { "scroll_until": { "selector": "General", "direction": "down", "max": 8 } },
+  { "tap": "General" },
+  { "tap": "About" },
+  { "assert": "iOS Version" },
+  {
+    "read_field": {
+      "name": "ios_version",
+      "selector": "iOS Version",
+      "take": "value"
+    }
+  }
+]
+```
+
+Run the batch from a file or stdin (`-`):
+
+```bash
+ifa batch check-about.json --human
+```
+
+### Date substitution and `when` guards
+
+Batch strings expand `{{today.year}}`, `{{today.month}}`, `{{today.day}}`, and `{{ago.N.year|month|day}}` using the host's local date (or `IFA_TODAY=YYYY-MM-DD`).
+
+Use `when` with `==` or `!=` to skip a step conditionally:
+
+```json
+[
+  {
+    "tap": "Previous Month",
+    "when": "{{today.month}} != {{ago.7.month}}"
+  }
+]
+```
+
+## Related Documentation
+
+- Selector syntax, keys, and step kinds: [Reference Index](../reference/index.md#selectors-keys-and-buttons)
+- Full script and batch contract: [`spec/scripting.md`](../../spec/scripting.md)
+- Built-in example sources: [`src/script/examples/`](../../src/script/examples/)
+
+# === docs/how-to/configure-safety-guard.md ===
+
+# Configure the Safety Guard and Private Outputs
+
+IFA includes a built-in **money guard** enabled by default. Every touch, key, typed string, and submit from the CLI, MCP, batches, scripts, and internal helpers (`ifa dnd`) passes one input gate inside the daemon before reaching the iPhone.
+
+No CLI flag, environment variable, MCP argument, batch step, or script call can disable or weaken the guard. Only the human editing `config.toml` can change it.
+
+## 1. Understand what the money guard blocks
+
+### In any app
+
+- **Money action labels:** Taps or drags starting on controls whose label, value, or hint contains a money verb (Korean verbs such as `송금`, `이체`, `결제`, `구매`, `주문`, `충전`, `출금`, `구독`; English whole words such as `pay`, `send`, `transfer`, `purchase`, `buy`, `order`, `checkout`, `withdraw`, `donate`, `subscribe`, `tip`, `reorder`).
+- **View-only labels stay allowed:** Money verbs followed by a view noun pass (for example, `결제 내역`, `결제수단`, `Payment history`, `Order history`).
+- **Submit near money buttons:** Pressing `Return`, keypad `Enter`, `Space`, or an on-screen submit key fails if any on-screen control has a money action label.
+- **Double taps:** Refused outright while the guard is on, because the second touch cannot be re-checked on the resulting screen.
+- **9-point boundary check:** Every tap checks the target point and its 8 neighbors 1.0 pt away on the physical touch panel. If any of the 9 points hits a guarded control, the tap is refused.
+- **Slide-to-pay sliders:** A drag starting on an `adjustable` slider checks every child element inside the slider for money words.
+
+### Inside a finance app
+
+IFA detects finance apps by built-in bundle ID prefixes (Korean banks/cards/brokers, PayPal, Venmo, Cash App, Robinhood, Coinbase, Upbit, Bithumb, Apple Wallet `com.apple.passbook`), displayed app names, and installed-app display-name lookup.
+
+Inside a finance app, IFA allows reading, vertical scrolling, and tapping named non-confirming controls (such as transaction rows). It additionally refuses:
+
+- **Confirming labels:** Exact labels such as `확인`, `다음`, `완료`, `동의`, `승인`, `OK`, `Confirm`, `Next`, `Continue`, `Submit`, `Send`, or labels ending with confirming words.
+- **Numeric keypads:** Controls whose label is 1–3 ASCII digits.
+- **Unnamed controls:** Any tap target without a non-blank `label` or `value` (a `hint` alone is not enough).
+- **All typing and keys:** `ifa type` and `ifa key` fail before touching the clipboard or keyboard.
+- **Sliders and sideways drags:** Any drag starting on an `adjustable` element, or any drag where horizontal travel exceeds 25% of vertical travel (in the user's current screen orientation).
+
+## 2. Add custom words or finance apps
+
+1. Open or create `~/.config/ifa/config.toml` (Windows: `%APPDATA%\ifa\config.toml`, or `$IFA_CONFIG_DIR/config.toml`).
+2. Add a `[guard]` table with `extra_words` or `extra_finance_apps`:
+
+```toml
+[guard]
+enabled = true
+extra_words = ["예약", "book"]
+extra_finance_apps = ["com.mybank", "MyBank"]
+```
+
+- `extra_words` uses substring matching after removing whitespace and lowercasing (view-noun exemptions still apply).
+- `extra_finance_apps` matches both as a bundle ID prefix (`com.mybank` matches `com.mybank.ios`) and as a substring of the displayed app name.
+
+3. Restart the phone's daemon so the new config loads:
+
+```bash
+ifa stop
+```
+
+The daemon reads `config.toml` once at startup. The next `ifa` command starts a fresh daemon with your updated rules.
+
+## 3. Turn the guard off (when explicitly needed)
+
+> [!WARNING]
+> Disabling the guard lets any connected agent press payment, transfer, and purchase buttons without confirmation. Only turn it off on dedicated test devices with no real payment accounts.
+
+1. Edit `config.toml`:
+
+```toml
+[guard]
+enabled = false
+```
+
+2. Stop the running daemon so the setting takes effect:
+
+```bash
+ifa stop
+```
+
+3. Re-enable the guard by removing the line or setting `enabled = true`, then running `ifa stop` again.
+
+## 4. Handle a `guarded_action` refusal
+
+When the guard refuses an action, nothing reaches the iPhone (`outcome: "not_sent"`, exit code `1`):
+
+```json
+{
+  "ok": false,
+  "outcome": "not_sent",
+  "error": {
+    "code": "guarded_action",
+    "message": "ifa does not press this: money action `pay`",
+    "hint": "A person presses buttons that spend money. Leave the screen as it is and hand over to the user. Only the user can turn this off, with [guard] enabled = false in config.toml."
+  },
+  "elapsed_ms": 1140,
+  "element": { "id": "e12", "role": "button", "label": "Pay $25" }
+}
+```
+
+> [!IMPORTANT]
+> Two partial-send cases exist:
+> - If a **tap list** (`tap([...])`) is refused on a later target after earlier taps ran, `outcome` becomes `"unknown"` and exit code is `2`.
+> - If `ifa type --submit` pastes text that reveals a payment button, Return is withheld and the `guarded_action` refusal includes `"text_typed": true` and `"return_sent": false`.
+
+## 5. Private files and never-overwrite outputs
+
+IFA enforces two additional file-safety guarantees automatically:
+
+- **Private file permissions (macOS/Unix):** The state directory (`~/Library/Application Support/ifa`) and `events/` / `ddi/` subdirectories are set to mode `0700`. Daemon sockets, logs, event logs, saved Wi-Fi addresses, DND state, screenshots, screen recordings, syslog files, and diagnostic reports are created with mode `0600`.
+- **Never-overwrite outputs:**
+  - `ifa record start` refuses an existing output path (`write_failed`). While recording, frames write to `.<name>.<uuid>.ifa-part` (`0600`) and publish atomically without replacing any existing file.
+  - `ifa diagnose` creates its report exclusively (`create_new`, `0600`) and fails with `diagnostic_file` if the path already exists.
+
+## Related Documentation
+
+- Exact word lists and rules: [`src/guard.rs`](../../src/guard.rs) and [`spec/guard.md`](../../spec/guard.md)
+- All `config.toml` keys: [Reference Index — Configuration](../reference/index.md#configuration-configtoml)
+
+# === docs/reference/index.md ===
+
+# IFA Reference Index
+
+Quick lookup for CLI commands, MCP tools, selectors, configuration keys, environment variables, daemon budgets, and canonical specifications.
+
+## Global Options and Exit Codes
+
+### Global flags
+
+| Flag | Default | Effect |
+|---|---|---|
+| `--udid <UDID>` | none | Target iPhone UDID (accepted before or after the subcommand). |
+| `--human` | `false` | Print human-readable lines instead of JSON. |
+| `--json` | `false` | Hidden compatibility flag (JSON is the default). |
+| `-h`, `--help` | — | Show help and exit `0`. |
+| `-V`, `--version` | — | Print `ifa <version>` and exit `0` (top level only). |
+
+### Exit codes
+
+| Exit Code | Meaning |
+|---|---|
+| `0` | Success (`ok: true`), `--help`, `--version`, `stop`, normal `daemon`/`mcp` end, or `setup` ready. |
+| `1` | Failed with `outcome: "not_sent"` (safe to retry) or `scroll --until` not found (`outcome: "done"`). Also `setup` not ready or `daemon`/`mcp` errors. |
+| `2` | Failed with `outcome: "unknown"` (input may have reached the phone; run `ifa read` before retrying), or CLI parse error (empty stdout, usage on stderr). |
+
+### Phone selection precedence
+
+1. `--udid <UDID>`
+2. `IFA_UDID` environment variable
+3. `udid` in `config.toml`
+4. Sole iPhone reported by `usbmuxd` (0 phones → `no_device`; ≥ 2 phones → `multiple_devices`, except `ifa mcp` which starts with no default)
+
+## CLI Commands
+
+Commands appear in canonical `ifa --help` order.
+
+| Command | Positional Args | Key Flags | Runs In |
+|---|---|---|---|
+| `devices` | — | — | CLI (no phone) |
+| `connect` | — | `--ip <IP>` (required) | CLI |
+| `diagnose` | `[-- <IFA_COMMAND>...]` | `-o/--output <PATH>`, `--wifi`, `--duration <1..300>` (default `30`), `--command-timeout <1..900>` (default `120`) | CLI (no phone) |
+| `setup` | — | `--fix-wifi` | CLI → daemon |
+| `doctor` | — | `--no-touch-test`, `--fix-wifi` | daemon |
+| `read` | — | `--app`, `--all`, `--full`, `--raw`, `--max-age <MS>` | daemon |
+| `find` | `<SELECTOR>` | `--all` | daemon |
+| `tap` | `<TARGET>` (selector or `x,y`) | `--long <MS>`, `--double`, `--no-wait` | daemon |
+| `swipe` | `<DIRECTION>` (`up`/`down`/`left`/`right` or `x1,y1,x2,y2`) | `--duration <MS>`, `--drag` | daemon |
+| `pinch` | `[DIRECTION]` (`in`/`out`) | `--scale <0.25..4>`, `--rotate <-180..180>`, `--at <TARGET>`, `--duration <MS>` | daemon |
+| `scroll` | `<DIRECTION>` (`up`/`down`) | `--until <SELECTOR>`, `--max <N>` | daemon |
+| `type` | `<TEXT>` | `--clear`, `--submit` | daemon |
+| `key` | `<KEY>` | — | daemon |
+| `button` | `<BUTTON>` (`home`/`lock`/`volume_up`/`volume_down`) | — | daemon |
+| `launch` | `<APP> [-- <ARGUMENTS>...]` | `--restart`, `--env <K=V>` (repeatable) | daemon |
+| `apps` | — | — | daemon |
+| `screenshot` | — | `-o/--output <PATH>` | daemon |
+| `record` | `<start\|stop\|status>` | `-o/--output <PATH>`, `--display <0..15>` | daemon |
+| `batch` | `<FILE>` (path or `-`) | — | daemon |
+| `script` | `<FILE>` (path or `-`) | `--arg <K=V>` (repeatable) | daemon |
+| `run` | `<NAME>` | `--arg <K=V>` (repeatable) | daemon |
+| `scripts` | — | — | CLI (no phone) |
+| `mcp` | — | `--tools <LIST>` | CLI (stdio server) |
+| `dnd` | `<on\|off\|status>` | — | daemon |
+| `syslog` | `<start\|read\|stop\|status>` | `--process`, `--app`, `--pid`, `--level`, `-o/--output`, `--max-mb`, `--buffer-entries`, `--buffer-mb`, `--after`, `--grep`, `--max` | daemon |
+| `stop` | — | — | CLI → daemon |
+| `daemon` *(hidden)* | — | — | daemon process |
+| `debug` *(hidden)* | `<COMMAND>` | — | daemon |
+
+Full CLI specification: [`spec/cli.md`](../../spec/cli.md).
+
+## MCP Tools
+
+`ifa mcp` serves 22 tools in canonical `tools/list` order. Every tool except `ifa_devices` and `ifa_scripts` accepts an optional `udid` string.
+
+| Tool | Required Args | Optional Args (besides `udid`) | Purpose |
+|---|---|---|---|
+| `ifa_devices` | — | *(no `udid`)* | List connected iPhones, readiness, and server `default` UDID. |
+| `ifa_connect` | `ip` | — | Verify a paired iPhone at `ip` and save the Wi-Fi address. |
+| `ifa_read` | — | `app`, `all`, `full`, `max_age_ms` | Read the accessibility tree. |
+| `ifa_find` | `selector` | `all` | Return every matching element on a fresh reading. |
+| `ifa_tap` | `target` | `long_ms`, `double`, `no_wait` | Tap one element or `"x,y"` point. |
+| `ifa_swipe` | — | `direction`, `from`, `to`, `duration_ms`, `drag` | One-finger flick or ease-to-stop drag. |
+| `ifa_pinch` | — | `direction`, `scale`, `rotate`, `at`, `duration_ms` | Two-finger pinch, spread, or rotate. |
+| `ifa_scroll` | `direction` | `until`, `max` | Scroll once or until `until` is on screen and tappable. |
+| `ifa_type` | `text` | `clear`, `submit` | Paste text via clipboard into the focused field. |
+| `ifa_key` | `key` | — | Press a key or modifier combo (`cmd+a`). |
+| `ifa_button` | `button` | — | Press `home`, `lock`, `volume_up`, or `volume_down`. |
+| `ifa_launch` | `app` | `restart`, `arguments`, `environment` | Launch an app by bundle ID or display name. |
+| `ifa_apps` | — | — | List installed apps. |
+| `ifa_dnd` | `action` | — | Toggle or check Do Not Disturb (`on`/`off`/`status`). |
+| `ifa_syslog` | `action` | `app`, `process`, `pid`, `level`, `buffer_entries`, `buffer_mb`, `output`, `max_mb`, `after`, `grep`, `max` | Start, read, stop, or inspect background syslog capture. |
+| `ifa_screenshot` | `path` | — | Save a PNG screenshot (relative paths resolved from server CWD). |
+| `ifa_record` | `action` | `path`, `display` | Start, stop, or inspect MP4 screen recording. |
+| `ifa_batch` | `steps` | — | Run an ordered JSON array of batch steps. |
+| `ifa_script` | `code` | `args` | Run QuickJS code (`script` alias accepted if `code` is absent). |
+| `ifa_run` | `name` | `args` | Run a personal or built-in saved script by name. |
+| `ifa_scripts` | — | *(no `udid`)* | List personal and built-in saved scripts. |
+| `ifa_doctor` | — | `no_touch_test`, `fix_wifi` | Run phone readiness checks. |
+
+Authoritative schemas: [`spec/mcp.md`](../../spec/mcp.md) and [`spec/acceptance-data/mcp_tools_schema.json`](../../spec/acceptance-data/mcp_tools_schema.json).
+
+## Selectors, Keys, and Buttons
+
+### Selector syntax
+
+- **Text form:** Space-separated `key op value` terms, or bare text matched as exact `label` (`"Wi-Fi"` matches `"Wi-Fi"` and `"Wi-Fi, HomeNet"`).
+  - Keys: `label`, `value`, `role`, `id`, `within`, `index`
+  - Operators: `=` (exact), `~=` (case-insensitive contains), `/regex/` (Rust regex, e.g. `label/^General$/`). `role`, `within`, and `index` support `=` only.
+- **Object form** (scripts, MCP, batch): `label`, `label_contains`, `label_regex`, `value`, `value_contains`, `value_regex`, `role`, `id` (or `identifier`), `id_contains`, `id_regex`, `within`, `index`.
+
+### Keys and hardware buttons
+
+- **Modifiers:** `cmd`/`command`, `ctrl`/`control`, `opt`/`option`/`alt`, `shift` (join with `+`, e.g. `cmd+shift+z`).
+- **Named keys:** `return`/`enter`, `esc`/`escape`, `backspace`, `tab`, `space`, `delete`/`forward_delete`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, letters `a`–`z`, digits `0`–`9`, punctuation (`- = [ ] \ ; ' ` , . /`), or raw HID usage `0xNN`.
+- **Hardware buttons:** `home`, `lock` (CLI alias `power`), `volume_up`, `volume_down`.
+
+### Batch step kinds
+
+13 canonical step kinds ([`spec/acceptance-data/step_kinds.txt`](../../spec/acceptance-data/step_kinds.txt)): `launch`, `wait_for`, `tap`, `type`, `swipe`, `pinch`, `scroll_until`, `read_field`, `read_list`, `assert`, `button`, `key`, `sleep`.
+
+## Configuration (`config.toml`)
+
+Location: `~/.config/ifa/config.toml` (macOS), `%APPDATA%\ifa\config.toml` (Windows), or `$IFA_CONFIG_DIR/config.toml`. The daemon reads it once at startup; run `ifa stop` after editing.
+
+| Key | Type | Default | Effect |
+|---|---|---|---|
+| `udid` | string | none | Default phone UDID. |
+| `[dnd] focus` | string | none | Focus name `ifa dnd on` selects instead of Do Not Disturb. |
+| `[dnd] control` | string | none | Focus control label in Control Center for non-Korean/English iOS. |
+| `[daemon] input_idle_secs` | int ≥ 0 | `120` | Close touch-input session after idle seconds (`0` closes after each command). |
+| `[daemon] idle_exit_secs` | int ≥ 0 | `1800` | Daemon idle exit timeout (floor `30` s). |
+| `[daemon] screen_video` | bool | `false` | Stream video whenever an input session is open. |
+| `[daemon] restart_accessibility` | bool | `true` | Restart stalled `axauditd` once when silent or empty. |
+| `[daemon] record_max_secs` | int ≥ 0 | `1800` | Maximum duration for one screen recording. |
+| `[script] timeout_secs` | int ≥ 0 | `300` | Script wall-clock limit (capped at `840` s). |
+| `[script] memory_mb` | int ≥ 0 | `64` | Script memory cap in MiB (clamped `8..1024`). |
+| `[guard] enabled` | bool | `true` | Enable or disable the money guard. |
+| `[guard] extra_words` | `[string]` | `[]` | Additional money action words (substring match). |
+| `[guard] extra_finance_apps` | `[string]` | `[]` | Additional finance app bundle prefixes or display names. |
+
+## Environment Variables
+
+| Variable | Default | Effect |
+|---|---|---|
+| `IFA_UDID` | unset | Default target phone UDID. |
+| `IFA_LANG` | system locale | UI hint language (`ko*` → Korean, else English). |
+| `IFA_PREFER` | USB first | Set `wifi` to prefer Wi-Fi over USB when both exist. |
+| `USBMUXD_SOCKET_ADDRESS` | platform default | Custom `usbmuxd` `host:port` or Unix socket path. |
+| `IFA_STATE_DIR` | `~/Library/Application Support/ifa` / `%LOCALAPPDATA%\ifa` | Override daemon state folder (keep short on macOS for 104-byte Unix socket limit). |
+| `IFA_CONFIG_DIR` | `~/.config/ifa` / `%APPDATA%\ifa` | Override config and personal scripts folder. |
+| `IFA_LOG` | `warn` | `tracing` filter for daemon stderr log. |
+| `IFA_TRACE` | off | Set `1` for `[trace <ms>]` accessibility and input timing lines. |
+| `IFA_DEBUG` | off | Set `1` in daemon env to enable `debug_drop_tunnel` and `debug_media_status`. |
+| `IFA_PCAP` | off | Directory to capture tunnel packets (`tunnel-<unix ms>.pcap`). |
+| `IFA_DUMP_DIR` | off | Existing directory for raw accessibility payloads (`payload-*.raw.bin`). |
+| `IFA_REUSE_MS` | `1500` | Cache reuse window for screen readings in ms. |
+| `IFA_INPUT_WARMUP_MS` | `300` | Warm-up delay when opening an input session in ms. |
+| `IFA_INPUT_PRIME` | on | Set `0` to disable priming finger-up report on new input sessions. |
+| `IFA_REOPEN_GAP_MS` | `2000` | Minimum gap between closing and reopening an input session in ms. |
+| `IFA_TODAY` | local date | Override `YYYY-MM-DD` for batch `{{today.*}}` / `{{ago.*}}` expansion. |
+
+## Daemon Time Budgets
+
+Authoritative list: [`spec/acceptance-data/daemon_budget.txt`](../../spec/acceptance-data/daemon_budget.txt). Client patience is `budget + 100 s`.
+
+| Budget | Commands |
+|---|---|
+| `900 s` | `script` |
+| `600 s` | `batch` |
+| `120 s` | `doctor` |
+| `90 s` | All other daemon commands (`read`, `find`, `tap`, `swipe`, `pinch`, `scroll`, `type`, `key`, `button`, `launch`, `apps`, `screenshot`, `dnd`, `syslog`, `record`, `status`, `ping`, `shutdown`, debug commands, unknown names) |
+
+## Canonical Behavior Specs
+
+| File | Scope |
+|---|---|
+| [`spec/README.md`](../../spec/README.md) | Spec overview, contracts, dependencies, and vendored `jktcp` rationale |
+| [`spec/cli.md`](../../spec/cli.md) | CLI commands, flags, envelope, exit codes, i18n, and `--human` output |
+| [`spec/mcp.md`](../../spec/mcp.md) | MCP stdio transport, 22 tools, multi-phone lanes, `ifa_launch`, and `ifa_dnd` |
+| [`spec/daemon.md`](../../spec/daemon.md) | Resident daemon lifecycle, IPC framing, build-stamp replacement, and budgets |
+| [`spec/config-env.md`](../../spec/config-env.md) | `config.toml`, env vars, state files, and `events/<pid>.jsonl` records |
+| [`spec/scripting.md`](../../spec/scripting.md) | QuickJS runtime, globals, saved scripts, batch steps, selectors, and typing |
+| [`spec/device-protocol.md`](../../spec/device-protocol.md) | `usbmuxd`, pairing, DDI mount, CoreDevice tunnel, RSD, and HID input |
+| [`spec/accessibility.md`](../../spec/accessibility.md) | `axAuditDaemon` DTX protocol, `NSKeyedArchiver` decoding, and two-pass dumps |
+| [`spec/media.md`](../../spec/media.md) | PNG screenshots, HEVC-to-MP4 recording, rotation, and dual-display phones |
+| [`spec/syslog.md`](../../spec/syslog.md) | `os_trace_relay` capture, filtering, ring buffer, and JSONL file rotation |
+| [`spec/guard.md`](../../spec/guard.md) | Money guard rules, finance-app detection, `0600`/`0700` files, and no-overwrite |
+| [`REAL-PHONE.md`](../../REAL-PHONE.md) | Physical-device `#[ignore]` integration test suite |
+
+# === docs/explanation/architecture.md ===
+
+# Architecture & Design
+
+IFA compiles into one Rust binary (`ifa`) with three faces: a JSON CLI, a per-phone resident daemon, and a stdio MCP server. It drives a real iPhone through Apple's own CoreDevice, RemoteXPC, and DTX services without XCUITest, WebDriverAgent, or Xcode signing.
+
+## 1. System Overview
+
+Every front end routes phone work through a single command registry, one per-phone daemon, and one input gate before any packet reaches the iPhone.
+
+```mermaid
+flowchart TD
+    CLI["CLI (ifa subcommand)"] --> IPC["IPC Socket or Named Pipe"]
+    MCP["MCP Server (ifa mcp stdio)"] --> LANES["Per-Phone FIFO Lanes"]
+    LANES --> IPC
+    IPC --> DAEMON["Resident Daemon (1 per UDID)"]
+    DAEMON --> REG["Single Command Registry"]
+    REG --> HANDLERS["Action, Script and Batch Handlers"]
+    HANDLERS --> GATE["Input Gate & Money Guard"]
+    GATE --> SESSION["Device Session (Tunnel + jktcp)"]
+    SESSION --> IPHONE["Real iPhone (CoreDevice, DTX, HID)"]
+```
+
+### Why one command registry
+
+[`src/registry.rs`](../../src/registry.rs) is the single source of truth for command names, daemon time budgets, strict argument lists, MCP tool eligibility, QuickJS globals, input accounting, and front-app checks. Structural tests in [`tests/layers.rs`](../../tests/layers.rs) enforce that no secondary hand-written command table drifts out of sync.
+
+### Strict one-way module layers
+
+[`tests/layers.rs`](../../tests/layers.rs) also enforces a strict 10-layer dependency DAG across `src/` (top modules may only depend on lower layers, with zero cycles):
+
+1. **surfaces** — `main`, `cli`, `client`, `daemon`, `mcp`, `script`, `batch`, `human`
+2. **commands** — `registry`
+3. **handlers** — `actions`, `typing`, `dnd`, `listread`, `doctor`, `diagnose`, `devices`, `connect`, `scripts`
+4. **context** — `ctx`
+5. **streams** — `syslog`, `record`
+6. **device** — `device`, `video`, `ddi`
+7. **reading** — `ax`, `selector`, `geometry`, `guard`, `keys`
+8. **model** — `model`
+9. **transport** — `usbmux`, `route`, `addr`, `wireless`
+10. **base** — `build`, `reply`, `codes`, `config`, `env`, `log`, `paths`, `i18n`, `events`, `clock`
+
+## 2. Request & Safety-Gate Flow
+
+Every touch, key, typed string, and submit passes through `Session::check` and `Session::press` in [`src/device/gate.rs`](../../src/device/gate.rs). The underlying phone transport link is private to `device::session`, so no handler, script, batch, or MCP tool can bypass the money guard.
+
+```mermaid
+sequenceDiagram
+    participant C as Client (CLI or MCP)
+    participant D as Per-Phone Daemon
+    participant G as Input Gate & Guard
+    participant S as Device Session
+    participant P as Real iPhone
+
+    C->>D: JSON request line (with build stamp)
+    D->>D: Verify build stamp & acquire phone lock
+    D->>G: Check intent (gesture, typing, or submit)
+    G->>S: Read accessibility tree (if stale or multi-display)
+    S->>P: DTX clientNeedsAccessibility:
+    P-->>S: Two-pass NSKeyedArchiver tree dump
+    S-->>G: Screen & front app
+    alt Guard refuses action
+        G-->>D: guarded_action (outcome: not_sent)
+        D-->>C: JSON error envelope (exit 1)
+    else Guard allows action
+        G->>S: Send HID touch / key / pasteboard op
+        S->>P: CoreDevice XPC / HID report
+        P-->>S: Settled screen reading
+        S-->>D: Result with screen_changed
+        D-->>C: JSON result envelope (exit 0)
+    end
+```
+
+### Why readings expire immediately after input
+
+The moment any gesture, button press, or app launch passes the gate, IFA invalidates prior cached readings. The next guarded action must judge the screen that the previous input produced, preventing a tap from being validated against a stale screenshot or tree.
+
+## 3. Resident Daemon & Connection Lifecycle
+
+Opening a CoreDevice tunnel, mounting the Developer Disk Image (DDI), and subscribing to the accessibility service take several seconds. The resident daemon keeps those links warm across CLI and MCP calls.
+
+- **One daemon per UDID:** macOS binds `<state dir>/<udid>.sock` (`0600`); Windows creates named pipe `\\.\pipe\ifa-<udid>` (first-instance only, remote clients rejected).
+- **Auto-start and build-stamp replacement:** Clients spawn `ifa daemon --udid <udid>` detached on demand. Every request carries `<crate version>-<exe bytes>-<mtime>`. On mismatch, the daemon returns `daemon_outdated` (`not_sent`) before doing work, and the client transparently stops it and starts the new binary.
+- **Fair serial lock per phone:** Commands to the same phone execute one at a time in arrival order (`ping` bypasses the lock). Background `syslog` captures and MP4 `record` sessions run in separate tasks without blocking interactive commands.
+- **Idle cleanup:** Every 5 seconds (when no command holds the lock), the daemon closes idle touch sessions (`input_idle_secs`, default `120 s`), checks active recordings, and exits cleanly after `max(idle_exit_secs, 30)` seconds (default `1800 s`, paused while a recording is active).
+
+```mermaid
+stateDiagram-v2
+    [*] --> Stopped
+    Stopped --> Starting : Client spawns daemon
+    Starting --> Idle : Endpoint bound & config loaded
+    Idle --> Running : Request acquires lock
+    Running --> Idle : Reply sent
+    Running --> Resetting : Command exceeds budget or tunnel drops
+    Resetting --> Idle : Tunnel & streams torn down
+    Idle --> Stopped : Idle timeout or shutdown
+```
+
+## 4. Device Protocol & Vendored `jktcp`
+
+IFA talks to an iPhone using `idevice` (`=0.1.68`) without requiring root privileges or a system `utun` network interface:
+
+1. **Discovery & Pairing:** Reads devices and pairing records from `usbmuxd` (preserving IPv6 interface scope IDs) or connects directly to a verified Wi-Fi IP saved by `ifa connect` (`<udid>.addr`).
+2. **Tunnel & Userspace TCP:** Opens a `core_device_proxy` tunnel over Lockdown and runs a userspace TCP/IP stack (`jktcp`) inside the daemon process.
+3. **RSD Service Discovery:** Performs an `RsdHandshake` over the tunnel to resolve dynamic ports for iOS services:
+   - `com.apple.accessibility.axAuditDaemon.remoteAXService` (DTX) — Two-pass accessibility tree dumps (`InitialDump` at ~1.1 s, `AdditionalData` ~0.5 s later) and fast single-attribute queries.
+   - `com.apple.coredevice.appservice` (XPC) — App listing, process listing, and launching with arguments/environment.
+   - `com.apple.coredevice.pasteboardservice` (XPC) — Unicode-safe clipboard typing with save/restore of user clipboard contents.
+   - `com.apple.coredevice.screencaptureservice` (XPC) — PNG screenshots with multi-display support (including iPhone Duo orientation checks).
+   - Universal/Indigo HID & DisplayStream — Single-touch, drag, two-finger pinch/rotate, temporary hardware keyboard, hardware buttons, and HEVC RTP video muxed to MP4 via `shiguredo_mp4`.
+   - `com.apple.os_trace_relay.shim.remote` — Live syslog streaming with explicit TCP RST on stop so the next capture never stalls for 30 s.
+
+### Why `vendor/jktcp` is patched
+
+Stock `jktcp 0.1.8` abandons a TCP connection after 5 retransmissions (~12.6 s without an ACK). Over Wi-Fi, an iPhone radio can pause longer than that and drop the accessibility stream. [`vendor/jktcp`](../../vendor/jktcp) adjusts the retransmission schedule (14 retries, 6.4 s RTO cap) so open tunnel connections survive a 60-second link stall without dropping.
+
+## 5. Outcome Safety Model (`done`, `not_sent`, `unknown`)
+
+IFA separates *command success* (`ok`) from *whether input may have reached the phone* (`outcome`):
+
+- **`done`**: Execution completed cleanly (or a `scroll --until` reached the end of the list without finding its target).
+- **`not_sent`** (exit `1`): Validation, phone selection, selector lookup, or the money guard failed before sending input. Safe for an agent to fix and retry.
+- **`unknown`** (exit `2`): Input may have reached the phone (for example, daemon connection closed mid-call, command exceeded its time budget, or a script failed after `inputs_sent > 0`).
+
+**No automatic replay:** Once a request is written to the daemon or an input leaves for the iPhone, IFA never resends it automatically. The only automatic retry is `daemon_outdated`, which the daemon guarantees happens before any work runs.
+
+## 6. Multi-Phone Execution Model
+
+Because every daemon serves a single UDID, multi-phone operation is isolated by design:
+
+- Separate CLI calls with distinct `--udid` flags connect to separate daemons and run concurrently.
+- A single `ifa mcp` server maintains one FIFO lane per UDID (case-insensitive). Calls to Phone A and Phone B run in parallel, while calls to Phone A stay strictly ordered and wait for each reply to flush to stdout before dispatching the next.
+- Guard state, recordings, syslog buffers, and DND restore state remain strictly per-phone.
+
+## Further Reading
+
+- [`spec/README.md`](../../spec/README.md) — Contract boundaries and acceptance data
+- [`spec/daemon.md`](../../spec/daemon.md) — Wire framing, time budgets, and stuck-daemon kill rules
+- [`spec/device-protocol.md`](../../spec/device-protocol.md) — Discovery, pairing, DDI fetch, and measured iOS quirks
+- [`spec/guard.md`](../../spec/guard.md) — Complete money guard specification
