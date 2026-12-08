@@ -1,8 +1,65 @@
 # IFA — iPhone for Agents
 
-Drive a real iPhone from an AI agent over USB or Wi-Fi — **no XCUITest, no WebDriverAgent, no Xcode signing.**
+Drive a real iPhone from an AI agent over USB or Wi-Fi — without XCUITest, WebDriverAgent, or Xcode signing.
 
-One Rust binary (`ifa`) gives an agent a JSON-first CLI (`ifa <command>`), an on-demand per-phone resident daemon, and a 22-tool stdio MCP server (`ifa mcp`) — with an optional zero-dependency Node layer (`app-api/`) for structured app recipes, Set-of-Mark (`--som`) OCR fallback, and multi-iPhone fleet control.
+One Rust binary (`ifa`) exposes a JSON CLI, an on-demand per-phone daemon, and a 22-tool stdio MCP server.
+
+```bash
+$ ./target/release/ifa tap "송금"
+# exit 1 — nothing sent to the phone (example envelope; see spec/guard.md)
+{
+  "ok": false,
+  "outcome": "not_sent",
+  "error": {
+    "code": "guarded_action",
+    "message": "ifa does not press this: money action `송금`",
+    "hint": "A person presses buttons that spend money. Leave the screen as it is and hand over to the user. Only the user can turn this off, with [guard] enabled = false in config.toml."
+  },
+  "elapsed_ms": 42,
+  "element": { "id": "b1", "role": "button", "label": "송금" }
+}
+```
+
+## Why IFA Exists
+
+1. **A money guard on by default across every input path.** Reading a banking app stays open (`Payment history` and `결제 내역` pass); pressing pay (`Pay ₩30,000`, `Buy now`, `송금`) is refused before anything leaves the Mac. Double taps are refused in **any** app (`spec/guard.md` §1.1); inside finance apps, IFA also blocks typing, confirmations, numeric keypads, unnamed controls, sliders, and sideways drags.
+   - **Boundary:** No CLI flag, script call, or MCP argument turns the guard off, and `tests/input_gate.rs` enforces that raw phone input cannot bypass `Session`'s gate in code. IFA is **not** an OS sandbox: an agent with host shell access can edit `config.toml` or set `IFA_CONFIG_DIR` and restart the daemon with `ifa stop`, so restrict host shell access separately. See [Configure the Safety Guard](docs/how-to/configure-safety-guard.md) and [`spec/guard.md`](spec/guard.md).
+2. **Survives Wi-Fi stalls without blind double-taps.** Exit code `2` (`unknown`) tells the agent to inspect the screen with `ifa read` instead of tapping twice. Stock `jktcp 0.1.8` dropped Wi-Fi tunnels after ~12.6 s (5 retransmissions), so IFA vendors a patched `jktcp` (14 retransmissions, 6.4 s RTO cap) that keeps an open tunnel alive through a 60-second stall.
+
+## Limits
+
+- **Real iPhone + Mac required:** needs a Mac with a physical iPhone (Developer Mode enabled; USB for initial `ifa setup`, USB or Wi-Fi afterward). Not for headless iOS Simulators or Linux-only CI.
+- **Not a host sandbox:** guard rules bind CLI, script, batch, and MCP calls; they do not stop an agent that already has write access to the host filesystem or environment variables.
+
+## Quick Start
+
+Build the release binary (Rust edition 2024):
+
+```bash
+cargo build --release
+```
+
+Connect your unlocked iPhone over USB, run setup once, and read the screen:
+
+```bash
+./target/release/ifa setup
+./target/release/ifa doctor --human
+./target/release/ifa read --human
+```
+
+Register the MCP server with Claude Code (from the repo root) or point any stdio MCP client at `target/release/ifa mcp`:
+
+```bash
+claude mcp add ifa -- "$(pwd)/target/release/ifa" mcp
+```
+
+For selectors, taps, screenshots, and Wi-Fi pairing, follow [Getting Started with IFA](docs/tutorials/getting-started.md).
+
+---
+
+## Reference (for Agents & Maintainers)
+
+### Architecture
 
 ```mermaid
 flowchart LR
@@ -13,42 +70,7 @@ flowchart LR
     TUNNEL --> IPHONE["Real iPhone (USB or Wi-Fi)"]
 ```
 
-## Why IFA Exists
-
-Driving a real iPhone from an AI agent breaks in three places: Xcode signing ceremony, accidental taps on real money, and blind retries when Wi-Fi stalls. IFA is built around those failures:
-
-1. **Zero Xcode setup.** Plug in once (`ifa setup`), verify with `ifa doctor --human`, and read or operate any screen over USB or Wi-Fi — accessibility tree, touch, swipe, pinch, Unicode typing, screenshots, HEVC-to-MP4 recording, syslog, QuickJS scripts, and JSON batches.
-2. **A money guard on by default across every input path.** By default, every tap, drag, key, typed string, submit, script, batch step, and MCP tool passes one daemon-side gate before leaving the Mac — agents cannot skip it from the CLI, scripts, or MCP, and only the human can disable or customize `[guard]` in `config.toml` (see [Configure the Safety Guard](docs/how-to/configure-safety-guard.md) and [`spec/guard.md`](spec/guard.md)). Reading a banking app stays open; pressing pay stays with a human.
-   - `Payment history` and `결제 내역` pass. `Pay ₩30,000`, `Buy now`, and `송금` are refused before anything hits the phone.
-   - Inside finance apps, IFA blocks typing, confirmations, numeric keypads, unnamed controls, sliders, and sideways drags, and refuses double taps outright.
-3. **Honest Wi-Fi failure semantics.** Exit code `2` (`unknown`) tells the agent *"input may have reached the phone — inspect with `ifa read` before retrying"* instead of tapping twice. Because stock `jktcp 0.1.8` dropped Wi-Fi tunnels after ~12.6 s (5 retransmissions), IFA vendors a patched `jktcp` (14 retransmissions, 6.4 s RTO cap) that survives a 60-second stall.
-4. **Structured App API and OCR fallback when needed.** [`app-api/`](app-api/README.md) adds zero-dependency Node REST and MCP endpoints over QuickJS recipes for Coupang (read-only), Toss (read-only), and KakaoTalk (read + 2-step confirmed send), plus Apple Vision / Korean PaddleOCR Set-of-Mark (`--som`) and a multi-iPhone fleet manager.
-
-## 30-Second Start
-
-Build the release binary (requires Rust with edition 2024):
-
-```bash
-cargo build --release
-```
-
-Connect your unlocked iPhone over USB, run guided setup once, and read the screen:
-
-```bash
-./target/release/ifa setup
-./target/release/ifa doctor --human
-./target/release/ifa read --human
-```
-
-Connect IFA to Claude Code (or any stdio MCP client):
-
-```bash
-claude mcp add ifa -- /path/to/ifa mcp
-```
-
-For full walkthrough steps (selectors, taps, screenshots, and Wi-Fi setup), follow [Getting Started with IFA](docs/tutorials/getting-started.md).
-
-## Key Capabilities
+### Key Capabilities
 
 | Area | What IFA Does |
 |---|---|
@@ -58,10 +80,11 @@ For full walkthrough steps (selectors, taps, screenshots, and Wi-Fi setup), foll
 | **Media** | Captures private (`0600`) PNG `screenshot` files and never-overwrite HEVC-to-MP4 screen recordings (`record`). |
 | **Automation** | Runs sandboxed QuickJS scripts (`script`, `run`, `scripts`) and JSON step batches (`batch`) inside the daemon. |
 | **Multi-Phone** | Runs one daemon per UDID; CLI `--udid` and MCP `udid` calls to different iPhones execute in parallel while per-phone calls stay ordered. |
+| **Optional App API** | [`app-api/`](app-api/README.md) adds zero-dependency Node REST/MCP endpoints over QuickJS recipes (Coupang read-only, Toss read-only, KakaoTalk read + 2-step confirmed send), Apple Vision / Korean PaddleOCR Set-of-Mark (`--som`), and a multi-iPhone fleet manager. |
 
-## Exit Codes & Outcome Safety
+### Exit Codes & Outcome Safety
 
-Every command prints one JSON object (`--human` prints plain text) carrying `ok` and `outcome`:
+Every CLI subcommand prints one JSON object (`--human` prints plain text) carrying `ok` and `outcome`, except `ifa mcp` (which speaks MCP JSON-RPC over stdio) and CLI flag parse errors (which exit `2` with empty stdout).
 
 | Code | Outcome | Meaning |
 |---|---|---|
@@ -69,33 +92,33 @@ Every command prints one JSON object (`--human` prints plain text) carrying `ok`
 | `1` | `not_sent` | Failed before anything reached the phone (safe to retry). Also returned if `scroll --until` finishes without a match. |
 | `2` | `unknown` | Input may have reached the phone; inspect with `ifa read` before retrying. Also returned on CLI flag parse errors (empty stdout). |
 
-## Documentation Map
+### Documentation Map
 
-IFA documentation is organized using the [Diátaxis](https://diataxis.fr/) framework:
+IFA documentation follows [Diátaxis](https://diataxis.fr/):
 
 | Quadrant | What You Will Find | Links |
 |---|---|---|
 | **Tutorials** | Step-by-step walkthrough from build to first tap and screenshot | [Getting Started with IFA](docs/tutorials/getting-started.md) |
-| **How-to Guides** | Focused recipes for MCP, automation scripts, guard rules, and App API | [Connect MCP Agents](docs/how-to/connect-mcp-agents.md) · [Write Automation Scripts](docs/how-to/write-automation-scripts.md) · [Configure the Safety Guard](docs/how-to/configure-safety-guard.md) · [App API, SoM & Fleet (`app-api/`)](app-api/README.md) |
-| **Reference** | Scannable CLI commands, 22 MCP tools, env vars, config, and specs | [Reference Index](docs/reference/index.md) · [Behavior Specs](spec/README.md) · [Real-Phone Checks](REAL-PHONE.md) |
-| **Explanation** | Architecture layers, safety gate, daemon IPC, and vendored `jktcp` | [Architecture & Design](docs/explanation/architecture.md) |
+| **How-to Guides** | Focused recipes for MCP, scripts, guard rules, and App API | [Connect MCP Agents](docs/how-to/connect-mcp-agents.md) · [Write Automation Scripts](docs/how-to/write-automation-scripts.md) · [Configure the Safety Guard](docs/how-to/configure-safety-guard.md) · [App API, SoM & Fleet](app-api/README.md) |
+| **Reference** | CLI commands, 22 MCP tools, env vars, config, and specs | [Reference Index](docs/reference/index.md) · [Behavior Specs](spec/README.md) · [Real-Phone Checks](REAL-PHONE.md) |
+| **Explanation** | Architecture layers, safety gate, daemon IPC, and tunnel patch | [Architecture & Design](docs/explanation/architecture.md) |
 | **For AI Agents** | Machine-readable doc index and single-file context bundle | [`llms.txt`](llms.txt) · [`llms-full.txt`](llms-full.txt) |
 
-Browse the full documentation hub at [`docs/README.md`](docs/README.md).
+Full index: [`docs/README.md`](docs/README.md).
 
-## Repository Layout
+### Repository Layout
 
-- `app-api/` — Zero-dependency Node REST/MCP App API, Coupang/Toss/KakaoTalk QuickJS recipes, Set-of-Mark (`--som`) OCR sidecar, and Multi-iPhone Fleet manager ([`app-api/README.md`](app-api/README.md)).
+- `app-api/` — Optional Node App API, QuickJS recipes, `--som` OCR sidecar, and fleet manager ([`app-api/README.md`](app-api/README.md)).
 - `docs/` — Diátaxis tutorials, how-to guides, reference index, and architecture explanations.
 - `spec/` — Authoritative behavior specs, wire contracts, and acceptance fixtures ([`spec/README.md`](spec/README.md)).
 - `src/` — Rust implementation: CLI, daemon, MCP server, accessibility reader, HID input, QuickJS scripting, media, syslog, and money guard.
-- `tests/` — Integration and structural layer tests; hardware tests are `#[ignore]`d (see [`REAL-PHONE.md`](REAL-PHONE.md)).
-- `vendor/jktcp/` — Vendored userspace TCP stack (`jktcp 0.1.8`) patched for 60-second Wi-Fi stall survival.
+- `tests/` — Integration and structural layer tests (`tests/input_gate.rs`); real-phone checks are `#[ignore]`d ([`REAL-PHONE.md`](REAL-PHONE.md)).
+- `vendor/jktcp/` — Vendored `jktcp 0.1.8` with the 60-second stall patch.
 - `llms.txt` / `llms-full.txt` — Agent-ready documentation index and bundle.
 
 ## Origins & License
 
-IFA is an idea fork of [iphone-cli](https://github.com/HyunSeob/iphone-cli) by HyunSeob (MIT), which pioneered driving a real iPhone from an agent through its accessibility tree without XCUITest, WebDriverAgent, or Xcode signing. IFA is a separate rewrite built from its own behavior spec (`spec/`); select diagnostic wording is retained for compatibility and credited in [`LICENSE`](LICENSE).
+IFA is an idea fork of [iphone-cli](https://github.com/HyunSeob/iphone-cli) by HyunSeob (MIT), which pioneered driving a real iPhone through its accessibility tree without XCUITest, WebDriverAgent, or Xcode signing. IFA is a separate rewrite built from its own behavior spec (`spec/`); select diagnostic wording is retained for compatibility and credited in [`LICENSE`](LICENSE).
 
 IFA also builds on [idevice](https://github.com/jkcoxson/idevice) and [jktcp](https://github.com/jkcoxson/jktcp) by Jackson Coxson (MIT).
 
