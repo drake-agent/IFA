@@ -315,8 +315,13 @@ mod tests {
             IpAddr::V6(our_ip),
             IpAddr::V6(their_ip),
         );
-        let _ = std::fs::remove_file("./local_tcp.pcap");
-        adapter.pcap("./local_tcp.pcap").await.expect("no pcap");
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let capture = format!("./local_tcp-{ms}.pcap");
+        adapter.pcap(&capture).await.expect("no pcap");
+        println!("Capturing to {capture}");
 
         tokio::task::spawn(async move {
             let listener = tokio::net::TcpListener::bind(format!("[::0]:{SERVER_PORT}"))
