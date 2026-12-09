@@ -315,6 +315,7 @@ mod tests {
             IpAddr::V6(our_ip),
             IpAddr::V6(their_ip),
         );
+        let _ = std::fs::remove_file("./local_tcp.pcap");
         adapter.pcap("./local_tcp.pcap").await.expect("no pcap");
 
         tokio::task::spawn(async move {

@@ -149,8 +149,8 @@ Location: `~/.config/ifa/config.toml` (macOS), `%APPDATA%\ifa\config.toml` (Wind
 | `IFA_LOG` | `warn` | `tracing` filter for daemon stderr log. |
 | `IFA_TRACE` | off | Set `1` for `[trace <ms>]` accessibility and input timing lines. |
 | `IFA_DEBUG` | off | Set `1` in daemon env to enable `debug_drop_tunnel` and `debug_media_status`. |
-| `IFA_PCAP` | off | Directory to capture tunnel packets (`tunnel-<unix ms>.pcap`). |
-| `IFA_DUMP_DIR` | off | Existing directory for raw accessibility payloads (`payload-*.raw.bin`). |
+| `IFA_PCAP` | off | Directory to capture tunnel packets (`<udid>-tunnel-<unix ms>.pcap`, created new, never over an existing file). |
+| `IFA_DUMP_DIR` | off | Existing directory for raw accessibility payloads (`<udid>-payload-<n mod 8>.raw.bin`, `<udid>-failed-<n>.raw.bin`). |
 | `IFA_REUSE_MS` | `1500` | Cache reuse window for screen readings in ms. |
 | `IFA_INPUT_WARMUP_MS` | `300` | Warm-up delay when opening an input session in ms. |
 | `IFA_INPUT_PRIME` | on | Set `0` to disable priming finger-up report on new input sessions. |
