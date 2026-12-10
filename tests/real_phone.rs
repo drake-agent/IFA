@@ -1,5 +1,5 @@
 //! Checks that only a real iPhone can settle: the daemon, the environment,
-//! the guard, media, syslog and Do Not Disturb. All are ignored; run them with
+//! the guard, app rules, media, syslog and Do Not Disturb. All are ignored; run them with
 //! a phone attached (see REAL-PHONE.md):
 //!
 //!     IFA_REAL_UDID=<udid> cargo test --test real_phone -- --ignored --test-threads=1
@@ -8,7 +8,7 @@
 
 mod phone;
 
-use phone::{SETTINGS, check_recording, kill, phone, phone_with, sleep_ms};
+use phone::{SETTINGS, check_recording, kill, label, label_selector, phone, phone_with, sleep_ms};
 
 #[test]
 #[ignore = "REAL-PHONE: daemon.md 16 — drop the tunnel, the next read reconnects"]
@@ -105,6 +105,67 @@ fn guard_t35_banking_app() {
         }
     }
     assert!(refused > 0, "none of 송금, a keypad digit or 확인 was on screen; open the app's transfer screen first");
+}
+
+const NOTES: &str = "com.apple.mobilenotes";
+
+/// The first on-screen element whose label is one of `names`.
+fn find_label(p: &phone::Phone, names: &[&str]) -> Option<String> {
+    p.elements(false).iter().map(|e| label(e).to_string()).find(|l| names.contains(&l.as_str()))
+}
+
+/// Whether the screen shows `marker` in some label or value.
+fn shows(p: &phone::Phone, marker: &str) -> bool {
+    p.elements(false)
+        .iter()
+        .any(|e| label(e).contains(marker) || e["value"].as_str().is_some_and(|v| v.contains(marker)))
+}
+
+/// Tap the Delete control of the open note, but only while that note is the
+/// one this test made (`marker` on screen); anything else stops the test
+/// before a touch goes out.
+fn tap_delete_of(p: &phone::Phone, marker: &str) -> serde_json::Value {
+    let delete =
+        find_label(p, &["Delete", "삭제"]).unwrap_or_else(|| panic!("no Delete control on screen; nothing was tapped"));
+    assert!(shows(p, marker), "the open note is not the one this test made ({marker}); nothing was tapped");
+    p.run(&["tap", &label_selector(&delete)])
+}
+
+#[test]
+#[ignore = "REAL-PHONE: guard.md 41 — in Notes with deny = [\"Delete\"], tapping Delete on a note the test made is refused and the note stays"]
+fn guard_t41_app_rule_refuses_delete() {
+    // Real case: Notes (English or Korean) on its list or a note; the test makes a note of its own.
+    let marker = format!("ifa-rule-check-{}", std::process::id());
+    let config = tempfile::tempdir().unwrap();
+    let rules = format!("[[rules]]\napp = \"{NOTES}\"\ndeny = [\"Delete\", \"삭제\"]\n");
+    std::fs::write(config.path().join("config.toml"), rules).unwrap();
+    let config_dir = config.path().to_string_lossy().to_string();
+    let p = phone_with(&[("IFA_CONFIG_DIR", &config_dir)]);
+
+    p.launch(NOTES, true);
+    let compose = find_label(&p, &["New note", "New Note", "새로운 메모", "새 메모"])
+        .expect("Notes shows no New note button; open the notes list and try again");
+    p.ok(&["tap", &label_selector(&compose)]);
+    sleep_ms(1000);
+    p.ok(&["type", &marker]);
+    sleep_ms(500);
+    assert!(shows(&p, &marker), "the new note does not show {marker}");
+    let more = find_label(&p, &["More", "더 보기", "더보기"]).expect("the note shows no More button");
+    p.ok(&["tap", &label_selector(&more)]);
+    sleep_ms(800);
+
+    let r = tap_delete_of(&p, &marker);
+    assert_eq!(r["ok"], false, "Delete went out under the rule: {r}");
+    assert_eq!(r["error"]["code"], "app_rule_refused", "{r}");
+    assert_eq!(r["outcome"], "not_sent", "{r}");
+    assert_eq!(r["rule"]["index"], 0, "{r}");
+    assert!(shows(&p, &marker), "the note is gone after a refused Delete");
+
+    // Clean up: the same daemon setup without the rule deletes the test's own note.
+    std::fs::write(config.path().join("config.toml"), "").unwrap();
+    p.stop();
+    let r = tap_delete_of(&p, &marker);
+    assert_eq!(r["ok"], true, "could not delete the test note {marker}; delete it by hand: {r}");
 }
 
 #[test]

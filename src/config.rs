@@ -1,5 +1,6 @@
-//! `config.toml`: every key optional, unknown keys ignored, read per CLI call
-//! and once at daemon start.
+//! `config.toml`: every key optional, unknown top-level keys ignored, read
+//! per CLI call and once at daemon start. `[[rules]]` is strict: an entry
+//! that does not fit its shape fails the whole file.
 
 use std::path::{Path, PathBuf};
 
@@ -13,6 +14,38 @@ pub struct Config {
     pub daemon: DaemonConfig,
     pub script: ScriptConfig,
     pub guard: GuardConfig,
+    /// `[[rules]]`: per-app limits the input gate judges (`rules`).
+    pub rules: Vec<AppRule>,
+}
+
+/// One `[[rules]]` entry. Selectors in `deny` and `allow` are parsed when
+/// the rules are compiled (`rules::Rules::compile`), above this layer.
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppRule {
+    /// A bundle id, or `*` for every app.
+    pub app: String,
+    #[serde(default)]
+    pub deny: Vec<RuleEntry>,
+    /// When set, only controls matching it may be pressed.
+    #[serde(default)]
+    pub allow: Option<Vec<RuleEntry>>,
+    #[serde(default)]
+    pub mode: Option<RuleMode>,
+}
+
+/// A label word, or a selector in the object form (an inline table).
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+#[serde(untagged)]
+pub enum RuleEntry {
+    Word(String),
+    Selector(serde_json::Map<String, serde_json::Value>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, serde::Serialize)]
+pub enum RuleMode {
+    #[serde(rename = "read-only")]
+    ReadOnly,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -95,7 +128,13 @@ impl Default for ScriptConfig {
 impl Config {
     /// Parse config text; the error is the reason only (no path).
     pub fn parse(text: &str) -> Result<Config, String> {
-        toml::from_str(text).map_err(|e| e.message().to_string())
+        let config: Config = toml::from_str(text).map_err(|e| e.message().to_string())?;
+        for (i, rule) in config.rules.iter().enumerate() {
+            if rule.app.trim().is_empty() {
+                return Err(format!("rules[{i}].app is empty: write a bundle id or \"*\""));
+            }
+        }
+        Ok(config)
     }
 
     /// Load from a file. Missing → defaults. Error text: `<path>: <reason>`.
@@ -160,6 +199,51 @@ mod tests {
         assert!(!c.guard.enabled && !c.daemon.restart_accessibility);
         assert!(Config::parse("udid = 7").is_err());
         assert!(Config::parse("daemon = { idle_exit_secs = -1 }").is_err());
+    }
+
+    #[test]
+    fn rules_parse_strictly() {
+        for none in ["", "rules = []"] {
+            assert!(Config::parse(none).unwrap().rules.is_empty());
+        }
+        let c = Config::parse(
+            r#"
+            [[rules]]
+            app = "test.fixture.notes"
+            deny = ["Delete", { label = "Trash", role = "button" }]
+            [[rules]]
+            app = "*"
+            allow = []
+            mode = "read-only"
+        "#,
+        )
+        .unwrap();
+        assert_eq!(c.rules.len(), 2);
+        assert!(
+            matches!(&c.rules[0].deny[..], [RuleEntry::Word(w), RuleEntry::Selector(m)] if w == "Delete" && m["role"] == "button")
+        );
+        assert_eq!((c.rules[1].allow.as_ref().map(Vec::len), c.rules[1].mode), (Some(0), Some(RuleMode::ReadOnly)));
+        for bad in [
+            "rules = 5",
+            "rules = [5]",
+            "[[rules]]\ndeny = [\"x\"]",
+            "[[rules]]\napp = \"\"",
+            "[[rules]]\napp = \"  \"",
+            "[[rules]]\napp = 7",
+            "[[rules]]\napp = \"a\"\ndeny = \"x\"",
+            "[[rules]]\napp = \"a\"\ndeny = [5]",
+            "[[rules]]\napp = \"a\"\nallow = [true]",
+            "[[rules]]\napp = \"a\"\nmode = \"readonly\"",
+            "[[rules]]\napp = \"a\"\nmode = 1",
+            "[[rules]]\napp = \"a\"\nblock = [\"x\"]",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
+        assert!(Config::parse("[[rules]]\napp = \"\"").unwrap_err().contains("rules[0].app"));
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "[[rules]]\napp = \"a\"\nmode = \"readonly\"").unwrap();
+        assert!(Config::load_from(&p).unwrap_err().starts_with(&p.display().to_string()));
     }
 
     #[test]

@@ -198,3 +198,29 @@ fn checks_and_the_result() {
     assert_eq!(first, &json!({"check": "pairing", "status": "ok", "required": true, "auto_fixed": false}));
     assert_eq!(r["checks"][4]["status"], "info");
 }
+
+#[test]
+fn the_app_rules_check_lists_and_warns() {
+    let compile = |t: &str| crate::rules::Rules::compile(&crate::config::Config::parse(t).unwrap().rules);
+    let c = rules_check(&compile(""), false);
+    assert_eq!((c.check, c.status, c.required), ("app_rules", Status::Info, false));
+    let c = rules_check(&compile("[[rules]]\napp = \"test.fixture.notes\"\ndeny = [\"Delete\"]"), false);
+    assert_eq!(c.status, Status::Info);
+    let d = c.detail.unwrap();
+    assert!(d.starts_with("1 rule(s)") && d.contains("test.fixture.notes") && d.contains("Delete"), "{d}");
+    let c = rules_check(
+        &compile("[[rules]]\napp = \"a\"\ndeny = [\"\", \"Delete\"]\n[[rules]]\napp = \"*\"\ndeny = []"),
+        false,
+    );
+    assert_eq!(c.status, Status::Warn);
+    let a = c.user_action.unwrap();
+    assert!(a.contains("rule 0: an empty word in deny never matches"), "{a}");
+    assert!(a.contains("rule 1: it has no deny entry that can match"), "{a}");
+    assert!(!a.contains("rule 0: it has"), "{a}");
+    let c = rules_check(&compile("[[rules]]\napp = \"a\"\ndeny = [{ label_regex = \"(\" }]"), false);
+    assert_eq!(c.status, Status::Fail);
+    let human = crate::human::doctor_text(
+        &json!({"ok": true, "checks": [rules_check(&compile("[[rules]]\napp = \"a\"\nmode = \"read-only\""), false).to_json()]}),
+    );
+    assert!(human.contains("app_rules") && human.contains("read-only"), "{human}");
+}

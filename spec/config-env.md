@@ -10,7 +10,7 @@ Loading rules:
 - Missing file → every default below. The tool never creates or writes this file.
 - Every key and table is optional; a missing key takes its default.
 - Unknown keys and unknown tables are ignored (a `[safety]` table with any content is accepted and has no
-  effect).
+  effect). `[[rules]]` is the exception: it is parsed strictly (§1.1).
 - A file that cannot be read, is not valid TOML, or has a wrong type (for example a string or a negative number where
   an integer is expected) is an error whose text is `<config path>: <reason>`. Where it surfaces:
   - phone selection, when neither `--udid` nor `IFA_UDID` is given: `config_invalid` (`not_sent`, exit 1);
@@ -35,6 +35,7 @@ Loading rules:
 | `[script] timeout_secs` | integer ≥ 0 | 300 | A script is stopped after this many seconds; values above 840 act as 840 (`scripting.md`). |
 | `[script] memory_mb` | integer ≥ 0 | 64 | A script is stopped when it holds more than this many MB. |
 | `[guard] …` | table | guard on | The money guard. Its keys, defaults and rules are in `guard.md`; it is on unless the file says `enabled = false`. |
+| `[[rules]]` | array of tables | none | Per-app allow and deny rules (§1.1, `guard.md` §1.12). |
 
 Example (all defaults spelled out):
 
@@ -59,6 +60,32 @@ memory_mb = 64
 
 For `record_max_secs`, `timeout_secs` and `memory_mb`, `0` means "the limit is zero" (ends at once / refuses), not
 "no limit".
+
+### 1.1 `[[rules]]`
+
+Each `[[rules]]` table is one rule, judged in file order (index 0 first). What they refuse and the refusal shape are in
+`guard.md` §1.12.
+
+| Key | Type | Default | Effect |
+|---|---|---|---|
+| `app` | string, required | — | A bundle id, matched exactly ignoring case, or `*` for every app. Blank is an error. |
+| `deny` | array of words or selectors | `[]` | Never press an element that matches. A word matches as a substring of the label, value or hint, with whitespace removed and lowercased. A selector is an inline table in the `scripting.md` §3 form. |
+| `allow` | array of words or selectors | not set | When set, only a control that matches may be pressed or typed into. `[]` allows nothing. |
+| `mode` | `"read-only"` | not set | No touch, key or text in the app. Reads, screenshots and `launch` still work. |
+
+```toml
+[[rules]]
+app = "com.example.notes"
+deny = ["Delete", { identifier = "trash" }]
+
+[[rules]]
+app = "com.example.bank"
+mode = "read-only"
+```
+
+Strict parsing: an unknown key in a rule, a missing or blank `app`, a wrong type, or a `mode` other than `read-only` is
+a config error (`<config path>: <reason>`, surfaced as above). A selector that does not parse is caught when the daemon
+starts (it exits with `<config path>: rules[<i>].deny[<j>]: <reason>`) and by `ifa doctor`.
 
 ## 2. Environment variables
 
@@ -197,3 +224,4 @@ never hold pairing records or request payloads (only command names, UDIDs, outco
 14. `IFA_TODAY=2026-01-31` → batch date substitution uses 2026-01-31.
 15. REAL-PHONE: `IFA_PREFER=wifi` with USB and Wi-Fi both available → `ifa debug status` shows a Wi-Fi connection.
 16. REAL-PHONE: `IFA_PCAP=<dir>` → a `tunnel-*.pcap` file that Wireshark opens.
+17. `[[rules]]\napp = ""\n` or `[[rules]]\napp = "x"\ncolor = 1\n` → config error naming the path; `[[rules]]\napp = "x"\ndeny = [{ label_regex = "(" }]\n` → the daemon does not start.
