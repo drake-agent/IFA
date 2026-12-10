@@ -677,7 +677,7 @@ async fn housekeeping(daemon: Arc<Daemon>) {
 
 #[cfg(test)]
 mod gate_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod queue_tests;
 
 #[cfg(test)]
