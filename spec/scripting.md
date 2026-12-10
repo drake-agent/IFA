@@ -218,7 +218,7 @@ A person shows a flow once on the phone; ifa saves it as a saved script (§1.6) 
   name when free, else a `recorded-…` name, then removed. Recovery publishes only a non-empty, unmarked draft it could
   first take out of its place (renamed to a claim beside it); a `recorded-…` name is written into the claim before it
   is used, and a target already holding the draft's exact text means the publish was done, so only the draft is
-  removed (never a second copy). The daemon holds `<state dir>/<udid>.lock` for its life, so one daemon per phone
+  removed (never a second copy). The daemon holds `<state dir>/<udid in lower case>.lock` for its life, so one daemon per phone
   recovers and records. A draft that cannot be published stays in the state folder. The
   next `record_script` call on that phone (whatever it answers) carries `recovered: [{path}]` once: the published file,
   or the draft left behind with `error`.

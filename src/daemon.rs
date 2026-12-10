@@ -150,12 +150,13 @@ async fn run(udid: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Take `<state dir>/<udid>.lock` (an exclusive lock, released when the
+/// Take `<state dir>/<udid in lower case>.lock` (an exclusive lock, released when the
 /// process ends), waiting up to 5 s for a daemon that is stopping.
 #[cfg(unix)]
 async fn lock_phone(dir: &std::path::Path, udid: &str) -> Result<std::fs::File, String> {
     use std::os::fd::AsRawFd;
-    let path = dir.join(format!("{udid}.lock"));
+    // One lock per phone whatever case its UDID was given in.
+    let path = dir.join(format!("{}.lock", udid.to_ascii_lowercase()));
     let file = crate::paths::private_options()
         .read(true)
         .write(true)
@@ -510,6 +511,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let held = lock_phone(dir.path(), "PHONE").await.unwrap();
         let e = lock_phone(dir.path(), "PHONE").await.unwrap_err();
+        assert!(e.contains("already running"), "{e}");
+        let e = lock_phone(dir.path(), "phone").await.unwrap_err();
         assert!(e.contains("already running"), "{e}");
         assert!(lock_phone(dir.path(), "OTHER").await.is_ok());
         drop(held);

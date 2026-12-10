@@ -1006,3 +1006,31 @@ fn one_draft_per_phone_whatever_the_udid_case() {
     assert_eq!(rec, [super::Recovered { path: dir.path().join("cased.js"), error: None }]);
     assert!(names(state.path()).is_empty());
 }
+
+/// A value the last reading of `stop` shows in a field is hidden on disk
+/// before `stop` waits for anything else: a daemon killed while it lists
+/// the apps leaves no draft holding it.
+#[tokio::test(start_paused = true)]
+async fn stop_hides_a_value_from_its_last_reading_before_listing_apps() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let fake = phone(settings_home(), &[general()]);
+    let mut c = rec_ctx(&fake, state.path());
+    command(&mut c, dir.path(), json!({"action": "start", "name": "late"})).await.unwrap();
+    while fake.with(|s| !s.reads.is_empty()) {
+        c.script_recorder.poll(&mut c.session, Duration::from_secs(60)).await;
+    }
+    assert!(draft_text(state.path()).contains("일반"));
+    let mut typed = general();
+    let mut f = el("f", "search_field", Some("검색"), (0.0, 150.0, 400.0, 44.0));
+    f.value = Some("일반".into());
+    typed.elements.push(f);
+    fake.with(|s| {
+        s.reads.push_back(Ok(typed));
+        s.app_list_delay = Duration::from_secs(10);
+    });
+    let stop = command(&mut c, dir.path(), json!({"action": "stop"}));
+    assert!(tokio::time::timeout(Duration::from_secs(1), stop).await.is_err(), "killed while listing apps");
+    assert!(!draft_text(state.path()).contains("일반"), "{}", draft_text(state.path()));
+    assert!(names(dir.path()).is_empty());
+}

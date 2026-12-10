@@ -329,7 +329,6 @@ impl Slot {
             return Err(taken(&live.dir, n));
         }
         let last = phone.reading(Fresh::Force, false, Default::default()).await.ok();
-        let apps = phone.list_apps(false).await.unwrap_or_default();
         let live = self.running()?;
         if let Some(r) = last {
             live.note(&r.screen, false);
@@ -337,6 +336,13 @@ impl Slot {
                 live.settle(r.screen);
             }
         }
+        // What the last reading settled or must hide is on disk before
+        // anything else is awaited.
+        if self.write(&[], None).is_none() {
+            return Err(self.failed.take().expect("the failed write"));
+        }
+        let apps = phone.list_apps(false).await.unwrap_or_default();
+        let live = self.running()?;
         let name = name.unwrap_or_else(|| free_name(&live.dir));
         let Some(counts) = self.write(&apps, Some(&name)) else {
             return Err(self.failed.take().expect("the failed write"));
