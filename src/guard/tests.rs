@@ -57,6 +57,8 @@ fn spending_history_is_not() {
         "결제 내역",
         "송금 기록 보기",
         "주문 목록",
+        "구매했던 상품",
+        "주문했던 상품",
         "결제수단",
         "결제 금액 18,000원",
         "Payment history",
@@ -84,6 +86,7 @@ fn confirming_and_keypads_are_refused_only_in_a_finance_app() {
 fn finance_apps_are_known_by_bundle_or_by_name() {
     let c = cfg();
     assert!(c.is_finance_app(Some("viva.republica.toss"), None));
+    assert!(c.is_finance_app(Some("com.vivarepublica.cash"), None));
     assert!(c.is_finance_app(Some("com.kakaobank.channel"), None));
     assert!(!c.is_finance_app(Some("viva.republica.tossx"), None));
     // The reader gives no bundle id; the name is what there is.
@@ -367,4 +370,109 @@ fn a_neighbour_near_the_edge_does_not_stand_in_for_the_control_pressed() {
     // A named button at the screen's edge stays allowed in a finance app.
     let s = screen("Toss", vec![el("h", "button", Some("Help"), (0.0, 100.0, 44.0, 50.0))]);
     assert!(check_point(&cfg(), &s, true, 0.5, 120.0).is_ok());
+}
+
+#[test]
+fn chat_send_allowance_is_opt_in_and_blocks_money_screens() {
+    let kakao_cfg: GuardConfig =
+        toml::from_str(r#"allow_chat_send_apps = ["com.iwilab.KakaoTalk", "카카오톡"]"#).unwrap();
+    let default_cfg = cfg();
+
+    // Plain KakaoTalk chat room with a "보내기" button.
+    let chat = screen(
+        "카카오톡",
+        vec![
+            el("hdr", "text", Some("엄마"), (100.0, 50.0, 200.0, 30.0)),
+            el("msg", "text", Some("집에 도착했어?"), (20.0, 200.0, 220.0, 40.0)),
+            el("inp", "text_view", Some("메시지 입력"), (20.0, 720.0, 280.0, 44.0)),
+            el("snd", "button", Some("보내기"), (310.0, 720.0, 70.0, 44.0)),
+        ],
+    );
+    // Default config still refuses "보내기".
+    assert!(check_point(&default_cfg, &chat, false, 345.0, 740.0).is_err());
+    assert!(check_submit(&default_cfg, &chat, false).is_err());
+
+    // Opt-in config allows plain "보내기" and submit in a clean chat room.
+    assert!(check_point(&kakao_cfg, &chat, false, 345.0, 740.0).is_ok());
+    assert!(check_submit(&kakao_cfg, &chat, false).is_ok());
+
+    // Also works for English "Send" key/button in KakaoTalk.
+    let chat_en = screen(
+        "카카오톡",
+        vec![
+            el("hdr", "text", Some("Alex"), (100.0, 50.0, 200.0, 30.0)),
+            el("snd", "key", Some("Send"), (310.0, 720.0, 70.0, 44.0)),
+        ],
+    );
+    assert!(check_point(&kakao_cfg, &chat_en, false, 345.0, 740.0).is_ok());
+
+    // KakaoPay transfer screen INSIDE KakaoTalk MUST still be refused!
+    let kakaopay_in_kakao = screen(
+        "카카오톡",
+        vec![
+            el("hdr", "text", Some("카카오페이 송금"), (100.0, 50.0, 200.0, 30.0)),
+            el("amt", "text", Some("보낼 금액 50,000원"), (40.0, 200.0, 240.0, 40.0)),
+            el("snd", "button", Some("보내기"), (310.0, 720.0, 70.0, 44.0)),
+        ],
+    );
+    assert!(check_point(&kakao_cfg, &kakaopay_in_kakao, false, 345.0, 740.0).is_err());
+    assert!(check_submit(&kakao_cfg, &kakaopay_in_kakao, false).is_err());
+
+    // Minimal KakaoPay confirmation sheet with ONLY amount + "보낼까요?" + "보내기" MUST be refused!
+    let kakaopay_minimal = screen(
+        "카카오톡",
+        vec![
+            el("msg", "text", Some("홍길동님에게 50,000원을 보낼까요?"), (40.0, 200.0, 300.0, 40.0)),
+            el("snd", "button", Some("보내기"), (310.0, 720.0, 70.0, 44.0)),
+        ],
+    );
+    assert!(check_point(&kakao_cfg, &kakaopay_minimal, false, 345.0, 740.0).is_err());
+    assert!(check_submit(&kakao_cfg, &kakaopay_minimal, false).is_err());
+
+    // Amount-only sheet ("₩30,000" + "확인") refuses submit too.
+    let amount_confirm = screen(
+        "카카오톡",
+        vec![
+            el("amt", "text", Some("₩30,000"), (40.0, 200.0, 120.0, 30.0)),
+            el("ok", "button", Some("확인"), (200.0, 720.0, 80.0, 44.0)),
+        ],
+    );
+    assert!(check_submit(&kakao_cfg, &amount_confirm, false).is_err());
+
+    // View-noun transfer phrase ("송금 금액") still blocks chat-send exemption.
+    let transfer_view = screen(
+        "카카오톡",
+        vec![
+            el("amt", "text", Some("송금 금액"), (40.0, 200.0, 120.0, 30.0)),
+            el("snd", "button", Some("보내기"), (310.0, 720.0, 70.0, 44.0)),
+        ],
+    );
+    assert!(check_point(&kakao_cfg, &transfer_view, false, 345.0, 740.0).is_err());
+
+    // Short name in allow_chat_send_apps requires exact match (no substring over-matching).
+    let short_cfg: GuardConfig = toml::from_str(r#"allow_chat_send_apps = ["톡"]"#).unwrap();
+    assert!(!short_cfg.is_chat_send_app(None, Some("카카오톡")));
+    assert!(!short_cfg.is_chat_send_app(None, Some("틱톡")));
+
+    // Compound money button ("10,000원 보내기") or "송금" / "선물하기" is always refused.
+    let gift_in_kakao = screen(
+        "카카오톡",
+        vec![
+            el("b1", "button", Some("10,000원 보내기"), (20.0, 700.0, 160.0, 44.0)),
+            el("b2", "button", Some("선물하기"), (200.0, 700.0, 160.0, 44.0)),
+        ],
+    );
+    assert!(check_point(&kakao_cfg, &gift_in_kakao, false, 100.0, 720.0).is_err());
+    assert!(check_point(&kakao_cfg, &gift_in_kakao, false, 280.0, 720.0).is_err());
+
+    // Finance apps never get the chat-send exemption even if mistakenly listed.
+    let bad_cfg: GuardConfig = toml::from_str(r#"allow_chat_send_apps = ["토스", "카카오페이"]"#).unwrap();
+    assert!(!bad_cfg.is_chat_send_app(None, Some("토스")));
+    assert!(!bad_cfg.is_chat_send_app(None, Some("카카오페이")));
+    let toss = screen("토스", vec![el("snd", "button", Some("보내기"), (310.0, 720.0, 70.0, 44.0))]);
+    assert!(check_point(&bad_cfg, &toss, true, 345.0, 740.0).is_err());
+
+    // Unlisted apps (e.g. Coupang) stay refused.
+    let coupang = screen("쿠팡", vec![el("snd", "button", Some("보내기"), (310.0, 720.0, 70.0, 44.0))]);
+    assert!(check_point(&kakao_cfg, &coupang, false, 345.0, 740.0).is_err());
 }

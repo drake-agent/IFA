@@ -102,16 +102,17 @@ impl Session {
         };
         crate::guard::check_aim(&cfg, &screen, on, &aimed)?;
         let finance = self.front_is_finance(&screen).await;
+        let chat_send_app = !finance && self.front_is_chat_send_app(&screen).await;
         // The guard judges on the panel, where the frames of both spaces
         // compare and where the touch lands.
         let point = |p: (f64, f64)| screen.panel_point(on, p);
         let (from, to) = (point(from), point(to));
         match gesture {
             Gesture::Drag { .. } => crate::guard::check_drag(&cfg, &screen, finance, from, to)?,
-            _ => crate::guard::check_point(&cfg, &screen, finance, from.0, from.1)?,
+            _ => crate::guard::check_point_ctx(&cfg, &screen, finance, chat_send_app, from.0, from.1)?,
         }
         if let Some(second) = second.map(point) {
-            crate::guard::check_point(&cfg, &screen, finance, second.0, second.1)?;
+            crate::guard::check_point_ctx(&cfg, &screen, finance, chat_send_app, second.0, second.1)?;
         }
         self.guard_touched();
         Ok(())
@@ -142,10 +143,29 @@ impl Session {
         installed.iter().filter(|a| a.name == name).any(|a| cfg.is_finance_app(Some(&a.bundle_identifier), None))
     }
 
+    /// Whether the app in front is listed in `[guard] allow_chat_send_apps`.
+    async fn front_is_chat_send_app(&mut self, screen: &Screen) -> bool {
+        let cfg = &self.config.guard;
+        if cfg.allow_chat_send_apps.is_empty() {
+            return false;
+        }
+        let (bundle, name) = crate::guard::front_app(screen);
+        if cfg.is_chat_send_app(bundle, name) {
+            return true;
+        }
+        let Some(name) = name.map(str::to_string) else {
+            return false;
+        };
+        let installed = self.list_apps(false).await.unwrap_or_default();
+        let cfg = &self.config.guard;
+        installed.iter().filter(|a| a.name == name).any(|a| cfg.is_chat_send_app(Some(&a.bundle_identifier), None))
+    }
+
     /// Before Return, Enter or Space goes out.
     async fn guard_submit(&mut self, screen: &Screen) -> Res<()> {
         let finance = self.front_is_finance(screen).await;
-        crate::guard::check_submit(&self.config.guard, screen, finance)
+        let chat_send_app = !finance && self.front_is_chat_send_app(screen).await;
+        crate::guard::check_submit_ctx(&self.config.guard, screen, finance, chat_send_app)
     }
 
     /// Before text is typed.

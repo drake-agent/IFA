@@ -104,8 +104,9 @@ pub async fn run(selected: Option<String>) -> Res<Fields> {
     {
         return Err(Fail::not_sent(crate::codes::USBMUXD_UNREACHABLE, e.clone()));
     }
-    for e in list.iter_mut() {
-        let contact = match &selected {
+    let selected_ref = selected.as_deref();
+    futures::future::join_all(list.iter_mut().map(|e| async move {
+        let contact = match selected_ref {
             None => true,
             Some(s) => e["udid"].as_str().is_some_and(|u| u.eq_ignore_ascii_case(s)),
         };
@@ -115,7 +116,8 @@ pub async fn run(selected: Option<String>) -> Res<Fields> {
             e.insert("state".into(), json!("not selected"));
             e.insert("ready".into(), json!(false));
         }
-    }
+    }))
+    .await;
     Ok(obj([
         ("count", json!(list.len())),
         ("selected", json!(selected)),
