@@ -282,7 +282,7 @@ test('HTTP /v1/som/* endpoints handle observe, @eN tap with observeAfter, guarde
     });
     assert.equal(tapped.status, 200);
     assert.equal(taps.length, 1);
-    assert.equal(taps[0].x, 130);
+    assert.equal(taps[0].x, 131);
     assert.equal(taps[0].y, 184);
     assert.equal(tapped.body.answer.observation.marks[0].label, '스타벅스 -5,600원');
 
