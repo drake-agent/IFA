@@ -248,3 +248,81 @@ fn state_and_config_dirs_are_honoured() {
     assert!(sb.state().join("events").is_dir());
     sb.stop();
 }
+
+fn signal(pid: &Value, sig: &str) {
+    let pid = pid.as_u64().unwrap().to_string();
+    assert!(std::process::Command::new("kill").args([sig, &pid]).status().unwrap().success());
+}
+
+/// A frozen daemon (SIGSTOP) is waited for, never killed or cleaned up by a
+/// client; once it resumes (SIGCONT) the client gets its reply from it.
+#[test]
+fn d16_a_frozen_daemon_is_waited_for_and_never_killed() {
+    let sb = Sandbox::new();
+    let p = ping(&sb);
+    signal(&p["pid"], "-STOP");
+    let mut status = sb.cmd().args(["debug", "status"]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(status.try_wait().unwrap().is_none(), "the client gave up on a frozen daemon");
+    assert!(sb.sock(UDID).exists() && sb.state().join(format!("{UDID}.pid")).exists());
+    signal(&p["pid"], "-CONT");
+    let out = read_all(status.stdout.take().unwrap());
+    assert!(status.wait().unwrap().success(), "{out}");
+    let v: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["pid"], p["pid"], "the daemon was replaced");
+    sb.stop();
+}
+
+/// Real case: two clients each found a daemon that took `shutdown` and never
+/// answered; one cleaned up, then the next command started a new daemon, and
+/// the late cleanup of the other must not touch it. The new daemon holds the
+/// real lock, so neither late cleanup removes its socket or pid file, and it
+/// keeps answering from the same pid.
+#[tokio::test(flavor = "multi_thread")]
+async fn d17_a_late_cleanup_never_touches_the_replacement_daemon() {
+    let sb = Sandbox::new();
+    std::fs::create_dir_all(sb.state()).unwrap();
+    let ep = ifa::client::Endpoint::in_dir(&sb.state(), UDID);
+    let pid_file = sb.state().join(format!("{UDID}.pid"));
+
+    // The old daemon: takes connections and never answers; its pid file names
+    // a process that is not a daemon.
+    let old = std::os::unix::net::UnixListener::bind(sb.sock(UDID)).unwrap();
+    let held = std::thread::spawn(move || old.incoming().take(2).filter_map(Result::ok).collect::<Vec<_>>());
+    let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    std::fs::write(&pid_file, other.id().to_string()).unwrap();
+
+    // Both clients ask it to stop at once; nobody owns the phone, so its files go.
+    let wait = Duration::from_millis(300);
+    let (a, b) = tokio::join!(ifa::client::stop_with(&ep, wait), ifa::client::stop_with(&ep, wait));
+    assert!(a == ifa::client::Stop::Stopped || b == ifa::client::Stop::Stopped, "{a:?} {b:?}");
+    assert!(!sb.sock(UDID).exists() && !pid_file.exists());
+    assert!(other.try_wait().unwrap().is_none(), "a process was killed");
+
+    // The next command starts the replacement.
+    let new = ping(&sb);
+    let named = std::fs::read_to_string(&pid_file).unwrap();
+    assert_eq!(named.trim(), new["pid"].to_string());
+
+    // The late cleanups, from two clients at once.
+    let (ep1, ep2) = (ep.clone(), ep.clone());
+    let late = [
+        std::thread::spawn(move || ifa::client::clear_stale(&ep1)),
+        std::thread::spawn(move || ifa::client::clear_stale(&ep2)),
+    ];
+    for t in late {
+        assert!(!t.join().unwrap(), "a cleanup ran while the new daemon owns the phone");
+    }
+    assert!(sb.sock(UDID).exists(), "the new daemon's socket was removed");
+    assert_eq!(std::fs::read_to_string(&pid_file).unwrap(), named, "the new daemon's pid file changed");
+    assert_eq!(ping(&sb)["pid"], new["pid"], "the new daemon was stopped");
+
+    // While it owns the phone, a second daemon refuses to start.
+    let o = sb.run(&["daemon", "--udid", UDID]);
+    assert_eq!(code(&o), 1);
+
+    let _ = other.kill();
+    drop(held);
+    sb.stop();
+}

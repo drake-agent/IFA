@@ -1,6 +1,8 @@
-//! The client's wait rule over the real request path: `request_at` to `serve`
-//! and the session lock, in process, over one fake phone, with shortened
-//! budgets. Scripts run on their own thread, so these tests use real time.
+//! The wait and hang rules over the real request path: `request_at` to
+//! `serve`, the session lock and the watchdog, in process, over one fake
+//! phone, with shortened budgets and extra time. Scripts run on their own
+//! thread, so these tests use real time. The watchdog records its stop here
+//! instead of ending the test process.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -28,40 +30,53 @@ fn recordable() -> Fake {
     fake
 }
 
-/// A daemon over `fake` serving in `dir`, with shortened budgets.
-fn daemon_at(dir: &Path, fake: &Fake, budgets: &[(&'static str, Duration)]) -> Arc<Daemon> {
+/// The watchdog's extra time, shortened from 100 s.
+const EXTRA: Duration = Duration::from_secs(1);
+
+/// A daemon over `fake` serving in `dir` with its watchdog, the extra time
+/// [`EXTRA`], shortened budgets and an optional stall; its pid file names it.
+fn daemon_at(
+    dir: &Path,
+    fake: &Fake,
+    budgets: &[(&'static str, Duration)],
+    stall: Option<(&'static str, Duration)>,
+) -> Arc<Daemon> {
     let config = Arc::new(Config::default());
     let ctx = Ctx::new("FAKE".into(), config.clone(), Session::new(fake.link(), config.clone()));
     let mut d = Daemon::new("FAKE", "s".into(), config, Endpoint::in_dir(dir, "FAKE"), State { ctx: Some(ctx) });
     d.budgets = budgets.iter().copied().collect();
+    d.extra = EXTRA;
+    d.stall = stall;
     let d = Arc::new(d);
     let listener = tokio::net::UnixListener::bind(&d.ep.sock).unwrap();
+    std::fs::write(&d.ep.pid, std::process::id().to_string()).unwrap();
+    start_watchdog(&d);
     tokio::spawn(accept_loop(listener, d.clone()));
     d
 }
 
-/// The client's extra time, shortened from 100 s to 1 s.
 fn opts() -> Opts {
-    Opts { stamp: "s".into(), extra: Duration::from_secs(1), spawn: false }
+    Opts { stamp: "s".into(), spawn: false }
 }
 
-/// A process that is not a daemon, named in the pid file.
-fn unrelated(d: &Daemon) -> std::process::Child {
-    let other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
-    std::fs::write(&d.ep.pid, other.id().to_string()).unwrap();
-    other
+fn stops(d: &Daemon) -> Vec<u64> {
+    d.stops.lock().unwrap().clone()
 }
 
 // Real case: `ifa ready` (or `ifa read`) sent while a 240 s `script` runs on a
-// phone that records; under the old rule the queued client killed the daemon
-// at its own budget + 100 s and the recording never published its MP4.
+// phone that records, and the daemon says nothing to it for longer than the
+// extra time; under the old rule the queued client killed the daemon and the
+// recording never published its MP4. Here: extra 1 s, a 2 s silence before
+// the queued `status` hears its first line, a 3 s script with an 8 s budget
+// (more than 3 + 2 + 1).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_request_queued_behind_a_long_one_waits_and_the_recording_publishes() {
+async fn a_request_queued_behind_a_long_one_waits_through_silence_and_the_recording_publishes() {
     let dir = short_dir();
     let fake = recordable();
     let secs = Duration::from_secs;
-    let d = daemon_at(dir.path(), &fake, &[("script", secs(5)), ("status", secs(1))]);
-    let mut other = unrelated(&d);
+    let silence = secs(2);
+    assert!(silence >= EXTRA * 3 / 2);
+    let d = daemon_at(dir.path(), &fake, &[("script", secs(8)), ("status", secs(1))], Some(("status", silence)));
     let ep = d.ep.clone();
 
     let mp4 = dir.path().join("rec.mp4");
@@ -80,8 +95,7 @@ async fn a_request_queued_behind_a_long_one_waits_and_the_recording_publishes() 
     let sent = Instant::now();
     let queued = request_at(&ep, "status", Value::Null, &opts()).await.unwrap();
     let waited = sent.elapsed();
-    // The old rule gave up at the status budget + extra from the send: 2 s.
-    assert!(waited > secs(2), "did not queue past the old patience: {waited:?}");
+    assert!(waited > secs(2), "did not wait through the silence and the queue: {waited:?}");
     assert_eq!(queued["ok"], true, "{queued}");
     assert_eq!(queued["recording"]["state"], "recording", "{queued}");
 
@@ -94,36 +108,32 @@ async fn a_request_queued_behind_a_long_one_waits_and_the_recording_publishes() 
     assert!(std::fs::metadata(&mp4).unwrap().len() > 0, "no MP4");
     assert_eq!(fin["bytes"], json!(std::fs::metadata(&mp4).unwrap().len()));
 
-    assert!(d.ep.sock.exists() && d.ep.pid.exists(), "the daemon was stopped");
-    assert!(other.try_wait().unwrap().is_none());
-    let _ = other.kill();
+    assert!(stops(&d).is_empty(), "the watchdog stopped a busy daemon");
+    assert!(d.ep.sock.exists() && d.ep.pid.exists(), "the daemon's files were removed");
 }
 
-// Real case: the request in front hangs with the session lock held past its
-// budget + 100 s (a reset or cleanup that never returns).
+// Real case: the running request's phone call never returns and blocks its
+// thread, so the budget timer cannot end it. At its budget (1 s) + the extra
+// time (1 s) the daemon's own watchdog answers that request's client and
+// stops the daemon.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_daemon_hung_on_its_running_request_is_stopped() {
+async fn a_daemon_hung_on_its_running_request_stops_itself() {
     let dir = short_dir();
     let fake = recordable();
-    let d = daemon_at(dir.path(), &fake, &[("read", Duration::from_secs(30))]);
-    let mut other = unrelated(&d);
-
-    let held = d.state.lock().await;
-    d.hold(Some(Duration::from_secs(1)));
+    fake.with(|s| s.read_blocks = Duration::from_secs(4));
+    let d = daemon_at(dir.path(), &fake, &[("read", Duration::from_secs(1))], None);
 
     let sent = Instant::now();
-    let e = request_at(&d.ep, "read", json!({}), &opts()).await.unwrap_err();
+    let v = request_at(&d.ep, "read", json!({}), &opts()).await.unwrap();
     let waited = sent.elapsed();
-    assert_eq!(e.code, "daemon_timeout");
+    let e = Fail::from_json(&v).expect("a failure");
+    assert_eq!(e.code, "daemon_timeout", "{v}");
     assert_eq!(e.outcome, Outcome::Unknown);
     assert_eq!(e.message, "the daemon did not answer within 2 s and was stopped");
     assert!(e.hint.is_some());
-    assert_eq!(crate::reply::exit_code(&e.to_json(0)), 2);
-    assert!(waited >= Duration::from_millis(1900) && waited < Duration::from_secs(4), "{waited:?}");
+    assert_eq!(crate::reply::exit_code(&v), 2);
+    assert!(waited >= Duration::from_millis(1900) && waited < Duration::from_millis(3500), "{waited:?}");
 
-    assert!(other.try_wait().unwrap().is_none(), "an unrelated process was killed");
+    assert_eq!(stops(&d), vec![2], "the watchdog did not stop the daemon");
     assert!(!d.ep.pid.exists() && !d.ep.sock.exists(), "the stopped daemon's files stayed");
-    assert_eq!(fake.with(|s| s.phone_reads), 0, "the queued read ran");
-    drop(held);
-    let _ = other.kill();
 }
