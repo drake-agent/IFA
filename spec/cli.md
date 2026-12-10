@@ -190,7 +190,7 @@ order, each `{id, status, reason, hint?}` with `status` `ok`, `fail` or `unknown
 |---|---|---|---|
 | `connected` | the phone answers over its connection | it does not (the other four rows are then `unknown`, `phone not connected`) | no answer in time |
 | `unlocked` | the phone reports it is not locked | it reports it is locked | the lock state could not be read |
-| `uncovered` | nothing covers the app or Home Screen | a system alert, banner, Control Center or Notification Center is in front of an app, or Control Center is open | the phone is locked, or the screen could not be read |
+| `uncovered` | an app is in front and nothing covers it | a system alert, banner, Control Center or Notification Center is in front of an app, or Control Center is open with its Focus control showing | the phone is locked, the screen could not be read, or the Home Screen is in front (a panel pulled over it without the Focus control reads the same) |
 | `battery` | above 10 %, or known to be charging | 10 % or less and known not to be charging | anything else |
 | `accessibility` | a fresh reading answered (an empty one included) | a fresh reading ran to its own give-up on an open connection and nothing came | the connection closed, could not be opened, or the check's time ran out; not checked while locked |
 

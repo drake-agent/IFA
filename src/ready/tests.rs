@@ -135,7 +135,13 @@ fn covering_ui_is_told_from_the_screen_alone() {
             Facts { ax: Some(AxProbe::Answered(Some(control_center()))), control_center: true, ..healthy() },
             Status::Fail,
         ),
-        ("Home Screen", Facts { ax: Some(AxProbe::Answered(Some(home()))), ..healthy() }, Status::Ok),
+        // R3: Control Center on a page without the Focus control, or Notification
+        // Center, over the Home Screen reads like the Home Screen itself.
+        (
+            "Home Screen or a panel over it",
+            Facts { ax: Some(AxProbe::Answered(Some(home()))), ..healthy() },
+            Status::Unknown,
+        ),
         (
             "app text saying Control Center",
             Facts { ax: Some(AxProbe::Answered(Some(ordinary))), ..healthy() },
@@ -154,7 +160,7 @@ fn covering_ui_is_told_from_the_screen_alone() {
     // A readable tree never stands in for the lock report.
     let rows = rows(&Facts { locked: Some(None), ax: Some(AxProbe::Answered(Some(home()))), ..healthy() }, false);
     assert_eq!(status(&rows, "unlocked"), Status::Unknown);
-    assert_eq!(status(&rows, "uncovered"), Status::Ok);
+    assert_eq!(status(&rows, "uncovered"), Status::Unknown);
 }
 
 /// A11: Control Center is found on the fake's screen through the dnd names.

@@ -85,10 +85,16 @@ fn pick(ko: bool, k: &str, e: &str) -> String {
 }
 
 /// A system surface over an app (an alert, a banner, either Center), or
-/// Control Center. The lock screen and Home Screen are system surfaces with
-/// no app under them, so they do not count.
+/// Control Center.
 fn covered(screen: &Screen, control_center: bool) -> bool {
     control_center || (screen.system_front() && screen.apps.iter().any(|a| a.name.is_some()))
+}
+
+/// A system surface with no app under it: the Home Screen, or a panel pulled
+/// over it (Control Center without its Focus control, Notification Center),
+/// which the tree cannot tell apart.
+fn home_or_panel(screen: &Screen) -> bool {
+    screen.system_front() && screen.apps.iter().all(|a| a.name.is_none())
 }
 
 /// The five rows, in order, from what the probes found.
@@ -138,7 +144,10 @@ pub fn rows(f: &Facts, ko: bool) -> Vec<Row> {
                 "Close the alert, banner, Control Center or Notification Center on the phone, then try again.",
             ),
         ),
-        Some(AxProbe::Answered(Some(_))) => Row::ok("uncovered", "nothing covers the screen"),
+        Some(AxProbe::Answered(Some(screen))) if home_or_panel(screen) => {
+            Row::unknown("uncovered", "the Home Screen or a system panel is in front")
+        }
+        Some(AxProbe::Answered(Some(_))) => Row::ok("uncovered", "nothing covers the app"),
         Some(_) => Row::unknown("uncovered", "the screen could not be read"),
     };
 
