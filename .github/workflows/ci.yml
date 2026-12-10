@@ -60,11 +60,19 @@ jobs:
       - run: cargo test --doc --locked
 
   app-api:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-kor python3-pil fonts-dejavu-core
-      - run: tesseract --version; tesseract --list-langs; python3 -c 'import PIL;print(PIL.__version__)'; which python3; fc-list | grep -i dejavu; node app-api/test/zz-debug.mjs
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-kor python3-pil fonts-dejavu-core
+      - if: runner.os == 'macOS'
+        run: brew install tesseract tesseract-lang && python3 -m pip install --break-system-packages Pillow
+      - run: tesseract --version | head -1; node app-api/test/zz-debug.mjs
+      - run: node --test app-api/test/*.test.mjs
