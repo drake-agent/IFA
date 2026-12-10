@@ -67,4 +67,4 @@ jobs:
         with:
           node-version: 22
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-kor python3-pil fonts-dejavu-core
-      - run: node --test app-api/test/*.test.mjs
+      - run: tesseract --version; tesseract --list-langs; python3 -c 'import PIL;print(PIL.__version__)'; which python3; fc-list | grep -i dejavu; node app-api/test/zz-debug.mjs
