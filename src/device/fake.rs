@@ -44,7 +44,8 @@ pub struct FakeState {
     pub gesture_log: Vec<tokio::time::Instant>,
     /// How long a phone read takes (tokio time).
     pub read_cost: Duration,
-    /// How long a phone read blocks its thread first (no timer can end it).
+    /// How long a phone read blocks its task's thread first (no timer can end
+    /// it; multi-thread runtime only).
     pub read_blocks: Duration,
     /// How old a new reading says it is.
     pub reading_age: Duration,
@@ -280,7 +281,10 @@ impl Link for Fake {
             s.read_log.push(tokio::time::Instant::now());
             s.read_blocks
         });
-        std::thread::sleep(blocks);
+        if !blocks.is_zero() {
+            // The worker hands its other tasks on first (multi-thread runtime only).
+            tokio::task::block_in_place(|| std::thread::sleep(blocks));
+        }
         tokio::time::sleep(cost).await;
         self.with(|s| {
             s.phone_reads += 1;

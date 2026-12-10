@@ -213,6 +213,7 @@ fn watchdog(daemon: std::sync::Weak<Daemon>) {
         let Some(r) = d.overdue() else { continue };
         let secs = (r.budget + d.extra).as_secs();
         log::line(&format!("hung for {secs} s, stopping"));
+        d.cleanup_files();
         if let Some(back) = &r.back {
             let f = Fail::unknown(
                 crate::codes::DAEMON_TIMEOUT,
@@ -224,7 +225,6 @@ fn watchdog(daemon: std::sync::Weak<Daemon>) {
             ));
             back.say(&f.to_json(ms(r.started)));
         }
-        d.cleanup_files();
         d.end_process(secs);
         return;
     }

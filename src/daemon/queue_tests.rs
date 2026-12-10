@@ -134,6 +134,11 @@ async fn a_daemon_hung_on_its_running_request_stops_itself() {
     assert_eq!(crate::reply::exit_code(&v), 2);
     assert!(waited >= Duration::from_millis(1900) && waited < Duration::from_millis(3500), "{waited:?}");
 
+    // The reply goes out just before the stop is recorded.
+    let until = Instant::now() + Duration::from_secs(1);
+    while stops(&d).is_empty() && Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(stops(&d), vec![2], "the watchdog did not stop the daemon");
     assert!(!d.ep.pid.exists() && !d.ep.sock.exists(), "the stopped daemon's files stayed");
 }
