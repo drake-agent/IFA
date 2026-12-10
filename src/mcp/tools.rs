@@ -227,14 +227,17 @@ pub fn tool(name: &str) -> Option<(&'static str, Value)> {
         "ifa_batch" => (
             "Run a list of steps in order and stop at the first failure.",
             schema(
-                vec![(
-                    "steps",
-                    with(
-                        prop(json!("array"), "The steps, each an object with one kind key."),
-                        "items",
-                        json!({"type": "object"}),
+                vec![
+                    (
+                        "steps",
+                        with(
+                            prop(json!("array"), "The steps, each an object with one kind key."),
+                            "items",
+                            json!({"type": "object"}),
+                        ),
                     ),
-                )],
+                    ("check_ready", check_ready_p()),
+                ],
                 &["steps"],
             ),
         ),
@@ -244,6 +247,7 @@ pub fn tool(name: &str) -> Option<(&'static str, Value)> {
                 vec![
                     ("code", str_p("The body of a function of `args`; `return` sets the outputs.")),
                     ("args", prop(json!("object"), "Values the script reads as `args`.")),
+                    ("check_ready", check_ready_p()),
                 ],
                 &["code"],
             ),
@@ -254,6 +258,7 @@ pub fn tool(name: &str) -> Option<(&'static str, Value)> {
                 vec![
                     ("name", str_p("The saved script's name (see ifa_scripts).")),
                     ("args", prop(json!("object"), "Values the script reads as `args`.")),
+                    ("check_ready", check_ready_p()),
                 ],
                 &["name"],
             ),
@@ -272,9 +277,22 @@ pub fn tool(name: &str) -> Option<(&'static str, Value)> {
                 &[],
             ),
         ),
+        "ifa_ready" => (
+            "Check, without touching the phone, that it is connected, unlocked, uncovered, charged enough and \
+             answering accessibility; each row ok, fail or unknown.",
+            schema(vec![], &[]),
+        ),
         _ => return None,
     };
     Some(t)
+}
+
+/// The `check_ready` property of the tools that run a scenario.
+fn check_ready_p() -> Value {
+    bool_p(
+        "Check the phone is ready first and send nothing if a check fails (phone_not_ready); \
+         omit to follow the config, false to skip.",
+    )
 }
 
 /// The `udid` property every phone tool takes.

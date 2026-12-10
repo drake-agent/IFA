@@ -179,6 +179,23 @@ code contains `launch(` are fixed.
 
 ---
 
+### 1.7 Readiness gate (`check_ready`)
+
+A script or batch request may first check the phone with the `ready` check (`cli.md` §3.9). The gate is on when the
+request says `check_ready: true` (`--check-ready`, MCP `check_ready: true`), or when it leaves `check_ready` out and
+`[script] check_ready` is on; a request's `check_ready: false` turns it off whatever the config says. The CLI flag can
+only turn it on. With the gate off no probe runs.
+
+- The daemon runs the check in the same turn as the run, before any call (a launch included), so nothing another
+  client sends lands between the check and the run. A batch is checked once, before its first step; the check is a
+  snapshot and is not repeated.
+- Its time is the shorter of 30 s and what is left of the request's budget; the run's own time limit starts after it.
+- Any `fail` row: nothing is sent, exit 1, `outcome: "not_sent"`, code `phone_not_ready`, message
+  `the phone is not ready: <failing ids joined by ", ">`, a hint naming `ifa ready`, and a top-level `failing` with
+  the ids. It is the request's own error, not a failed step.
+- Only `ok` and `unknown` rows: the run goes on. A check that learned nothing at all (every row `unknown`) fails
+  closed with `phone_not_ready`, `failing: []`.
+
 ## 2. Batch steps
 
 `ifa batch` / `ifa_batch` takes `{steps: [...]}`. `steps` missing or not an array → `invalid_argument`

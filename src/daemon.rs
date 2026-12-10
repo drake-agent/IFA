@@ -273,7 +273,9 @@ async fn serve(daemon: Arc<Daemon>, conn: Conn) {
     let mut state = daemon.state.lock().await;
     daemon.touch();
     let budget = Duration::from_secs(command.budget_secs);
-    let result = tokio::time::timeout(budget, dispatch(&daemon, &mut state, command.run, req.args)).await;
+    let deadline = tokio::time::Instant::now() + budget;
+    let result =
+        tokio::time::timeout_at(deadline, dispatch(&daemon, &mut state, command.run, req.args, deadline)).await;
     let result = match result {
         Ok(r) => r,
         Err(_) => {
@@ -333,7 +335,13 @@ fn real_link(udid: &str, config: Arc<Config>) -> Box<dyn crate::model::link::Lin
 }
 
 /// Run a command the registry says this daemon serves.
-async fn dispatch(daemon: &Daemon, state: &mut State, run: Run, args: Value) -> Res<Fields> {
+async fn dispatch(
+    daemon: &Daemon,
+    state: &mut State,
+    run: Run,
+    args: Value,
+    deadline: tokio::time::Instant,
+) -> Res<Fields> {
     match run {
         Run::Phone(handler) => handler(ctx_of(daemon, state), args).await,
         Run::Status => Ok(status(daemon, state).await),
@@ -345,20 +353,33 @@ async fn dispatch(daemon: &Daemon, state: &mut State, run: Run, args: Value) -> 
             let s = ctx_of(daemon, state).session.debug_media_status().await?;
             Ok(crate::reply::obj([("status", json!(s))]))
         }
-        Run::Batch => {
+        Run::Batch | Run::Script => {
             let mut c = calls::DaemonCalls::new(daemon, state);
-            crate::batch::run(args, &mut c).await
-        }
-        Run::Script => {
-            let limits = crate::script::Limits {
-                timeout_secs: daemon.config.script.timeout_secs,
-                memory_mb: daemon.config.script.memory_mb,
-            };
-            let mut c = calls::DaemonCalls::new(daemon, state);
-            crate::script::run(args, limits, &mut c).await
+            scenario(run, args, &daemon.config.script, deadline, &mut c).await
         }
         // Answered before a command is queued.
         Run::Ping | Run::Shutdown | Run::View => Ok(Fields::new()),
+    }
+}
+
+/// A batch or script: the readiness gate first when the request or the
+/// config asks for it (before any call, a launch included), then the run,
+/// whose own timer starts after the gate.
+async fn scenario(
+    run: Run,
+    args: Value,
+    config: &crate::config::ScriptConfig,
+    deadline: tokio::time::Instant,
+    calls: &mut dyn crate::script::Calls,
+) -> Res<Fields> {
+    let (args, gate) = crate::ready::wanted(args, config.check_ready)?;
+    if gate {
+        let found = calls.ready(crate::ready::gate_deadline(deadline)).await;
+        crate::ready::verdict(&found)?;
+    }
+    match run {
+        Run::Batch => crate::batch::run(args, calls).await,
+        _ => crate::script::run(args, crate::script::Limits::from_config(config), calls).await,
     }
 }
 
@@ -435,6 +456,9 @@ async fn housekeeping(daemon: Arc<Daemon>) {
         }
     }
 }
+
+#[cfg(test)]
+mod gate_tests;
 
 #[cfg(test)]
 mod tests {

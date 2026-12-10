@@ -130,6 +130,11 @@ fn panel(screen: &Screen, names: &Names, base_system: bool) -> Panel {
     }
 }
 
+/// Whether Control Center, or its Focus list, is in front.
+pub(crate) fn control_center_open(ctx: &Ctx, screen: &Screen) -> bool {
+    matches!(panel(screen, &Names::from(ctx), true), Panel::ControlCenter | Panel::List)
+}
+
 async fn read(ctx: &mut Ctx) -> Res<Reading> {
     ctx.session.reading(Fresh::Force, false, BuildOptions::default()).await
 }

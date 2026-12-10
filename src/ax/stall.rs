@@ -199,7 +199,13 @@ mod tests {
 
     #[test]
     fn timeout_failure_shape() {
-        let seen = |waited_ms, empty, unparsed| ReadFailure { closed: false, waited_ms, empty, unparsed };
+        let seen = |waited_ms, empty, unparsed| ReadFailure {
+            closed: false,
+            waited_ms,
+            empty,
+            unparsed,
+            received: empty + unparsed,
+        };
         let f = ax_timeout(&seen(14000, 3, 0), Some(false), Stall::EmptyOnly, false, false, Some(SKIP_RECENT));
         assert_eq!(f.code, "ax_timeout");
         assert_eq!(f.outcome, Outcome::NotSent);
