@@ -11,15 +11,31 @@ use std::time::{Duration, Instant};
 use common::*;
 use serde_json::{Value, json};
 
-/// Send one raw line to the daemon's socket and read one reply line.
-fn raw(sock: &Path, line: &str) -> Option<Value> {
+/// Send one raw line to the daemon's socket; the status lines before the
+/// reply, then the reply line.
+fn raw_lines(sock: &Path, line: &str) -> (Vec<Value>, Option<Value>) {
     let mut s = UnixStream::connect(sock).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     s.write_all(line.as_bytes()).unwrap();
     s.write_all(b"\n").unwrap();
-    let mut out = String::new();
-    BufReader::new(s).read_line(&mut out).ok()?;
-    serde_json::from_str(out.trim()).ok()
+    let mut reader = BufReader::new(s);
+    let mut statuses = Vec::new();
+    loop {
+        let mut out = String::new();
+        if reader.read_line(&mut out).is_err() {
+            return (statuses, None);
+        }
+        let Ok(v) = serde_json::from_str::<Value>(out.trim()) else { return (statuses, None) };
+        if v.get("ok").is_some() {
+            return (statuses, Some(v));
+        }
+        statuses.push(v);
+    }
+}
+
+/// Send one raw line to the daemon's socket and read the reply line.
+fn raw(sock: &Path, line: &str) -> Option<Value> {
+    raw_lines(sock, line).1
 }
 
 fn ping(sb: &Sandbox) -> Value {
@@ -88,8 +104,10 @@ fn d3_4_6_7_wire_contract() {
     // A blank line or EOF: closed with no reply.
     assert!(raw(&sock, "   ").is_none());
 
-    // status needs no phone.
-    let v = raw(&sock, &json!({"build": build, "cmd": "status", "args": null}).to_string()).unwrap();
+    // status needs no phone; it takes the session, so a `started` line comes first.
+    let (statuses, v) = raw_lines(&sock, &json!({"build": build, "cmd": "status", "args": null}).to_string());
+    let v = v.unwrap();
+    assert_eq!(statuses, vec![json!({"started": true, "budget_ms": 90_000, "pid": p["pid"]})]);
     assert_eq!(v["ok"], true, "{v}");
     assert_eq!(v["udid"], UDID);
     assert_eq!(v["tunnel"], false);
@@ -150,6 +168,23 @@ fn d12_ping_answers_while_a_script_runs() {
     let o = sb.run(&["debug", "status"]);
     assert_eq!(code(&o), 0);
     assert!(t.elapsed() > Duration::from_millis(1500), "status did not wait for the script");
+    let out = read_all(script.stdout.take().unwrap());
+    script.wait().unwrap();
+    assert!(out.contains("\"ok\":true"), "{out}");
+
+    // Queued behind a script, the daemon names the script's budget and how
+    // long it has run, then says when the queued request starts.
+    let build = ping(&sb)["build"].as_str().unwrap().to_string();
+    let mut script =
+        sb.cmd().args(["script", js.to_str().unwrap()]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let (statuses, v) = raw_lines(&sb.sock(UDID), &json!({"build": build, "cmd": "status"}).to_string());
+    assert_eq!(v.unwrap()["ok"], true);
+    let (first, last) = (&statuses[0], statuses.last().unwrap());
+    assert_eq!(first["queued"], true, "{statuses:?}");
+    assert_eq!(first["running"]["budget_ms"], 900_000, "{statuses:?}");
+    assert!(first["running"]["running_ms"].as_u64().unwrap() >= 300, "{statuses:?}");
+    assert_eq!(*last, json!({"started": true, "budget_ms": 90_000, "pid": first["pid"]}));
     let out = read_all(script.stdout.take().unwrap());
     script.wait().unwrap();
     assert!(out.contains("\"ok\":true"), "{out}");

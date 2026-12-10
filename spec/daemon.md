@@ -45,7 +45,10 @@ For each request:
 3. Poll the endpoint every 40 ms for up to 8 s. If it never answers → `daemon_unreachable`, message
    `the daemon did not come up; see <log path>` (exact form).
 4. Send the request (section 4). A write failure → `daemon_unreachable`, message `write: <OS error>`.
-5. Read one reply line, waiting at most **the command's budget + 100 s** (section 6).
+5. Read the daemon's status lines, then one reply line (section 4). The client never gives up because of time spent
+   waiting for its turn: it counts the daemon as hung only when **the request the daemon runs passed its own budget
+   + 100 s, counted from when that request started** (section 6), or when the daemon wrote no line at all within
+   100 s of the send.
 
 All `daemon_unreachable` results are `not_sent` (exit 1).
 
@@ -64,9 +67,20 @@ daemon (syslog capture buffer, a recording) ends with it, with the reason
 
 ## 4. Wire contract
 
-One connection carries **one request line and one reply line**, then both sides close. Lines are UTF-8 JSON objects
-terminated by `\n` (the JSON itself contains no raw newline). The one exception is `view` (`view.md` §4): after its
-reply line the daemon keeps writing records on the same connection until the view ends.
+One connection carries **one request line, the daemon's status lines and one reply line**, then both sides close.
+Lines are UTF-8 JSON objects terminated by `\n` (the JSON itself contains no raw newline). The one exception is `view`
+(`view.md` §4): after its reply line the daemon keeps writing records on the same connection until the view ends.
+
+Status lines come only for a request that takes the session (every row below marked "its result", plus `status` and
+the debug commands; not `ping`, `shutdown`, `view` or a refused request). A status line has no `ok` key:
+
+- `{"queued": true, "running": {"budget_ms": <int>, "running_ms": <int>} | null, "pid": <int>}`: the request waits for
+  its turn behind the request that has run `running_ms` of its `budget_ms` (`null`: housekeeping holds the session).
+  Written when the request starts waiting and again each time another request takes the session.
+- `{"started": true, "budget_ms": <int>, "pid": <int>}`: the request now runs, for at most its budget. Written before
+  any work; when it cannot be written (the client is gone), the request does not run.
+
+`pid` is the daemon's process id.
 
 Request:
 
@@ -142,10 +156,18 @@ connections are dropped (a syslog capture and a recording end, with a reason tha
 `error.code: "timeout"`, message ``` `<cmd>` did not finish within <N> s ``` (exact form), hint (localized): some input
 may have gone out, check the screen with `ifa read`.
 
-Client patience is budget + 100 s. If the daemon has not replied by then, the client kills it (section 7.1) and
-returns `outcome: "unknown"`, `error.code: "daemon_timeout"`, message
-`the daemon did not answer within <N> s and was stopped` (N = budget + 100), hint (localized): the input may have
-gone out, do not resend, check the screen with `ifa read`. Exit 2.
+Client patience counts from the start of the request the daemon runs, never from the client's send: that request's
+budget + 100 s (the 100 s cover the reset, the after-command cleanup and the reply write that follow the budget with
+the session still held). The client learns the running request and how long it has run from the status lines
+(section 4) and moves its deadline with each one: while queued, the request in front; after `started`, its own.
+Before any status line it waits 100 s for the daemon's first line. Time spent queued behind a healthy request never
+runs the deadline out, however long the queue.
+
+If the deadline passes with no reply, the daemon is hung: the client kills it (section 7.1) and returns
+`outcome: "unknown"`, `error.code: "daemon_timeout"`, message `the daemon did not answer within <N> s and was stopped`
+(N = the running request's budget + 100, or 100 when the daemon wrote no line), hint (localized): the input may have
+gone out, do not resend, check the screen with `ifa read`. Exit 2. A queued client that stops the daemon for a hang
+of the request in front reports the same for its own request.
 
 ## 7. Stopping (`ifa stop`, replacement)
 
@@ -164,7 +186,13 @@ it (SIGKILL on macOS, `taskkill /F` on Windows). "Same program": the process's e
 executable's file name (case-insensitive). "This phone's daemon": its arguments after the program are exactly the
 `daemon` word once plus `--udid <udid>` or `--udid=<udid>`, optionally with `--human`/`--json`, in any order, and
 nothing else. (macOS reads `ps -o comm=` and `ps -o args=`; Windows reads the command line through CIM.) A reused pid
-or another program is never killed. Then remove the socket file and the pid file either way.
+or another program is never killed. Then remove the socket file and the pid file.
+
+When a client found the daemon hung after its status lines, it kills only that daemon: the pid its status lines named
+(with the same check), not whatever the pid file names now. If the pid file names another live daemon of this phone
+(one started after the hang was found, for example by `ifa stop` and the next command), that daemon is never killed
+and its socket and pid files stay. A pid file naming no live daemon (a dead or unrelated process) is removed with the
+socket file, as above. With no status line, the pid file's pid is the one checked.
 
 Examples: ` daemon --udid 0000-AB` ✓; ` --udid 0000-AB daemon` ✓; ` --human daemon --udid=0000-AB` ✓;
 ` daemon --udid 0000-CD` ✗; ` read --udid 0000-AB` ✗; ` --udid 0000-AB type daemon` ✗;
@@ -196,8 +224,8 @@ re-sent by the daemon.
 
 - Connections are accepted concurrently, but **commands run one at a time** per daemon, in arrival order (a fair
   lock). There is no command that may run beside another: a `read` sent while a `script` runs waits until the script
-  ends (and its wait counts against its own client patience, not its daemon budget, which starts when it gets the
-  lock).
+  ends. Its daemon budget starts when it gets the lock; while it waits, its client counts patience from the start of
+  the request in front (section 6), so a queue behind a healthy long request never stops the daemon.
 - `ping` never waits for the lock.
 - `shutdown` waits for the command in flight.
 - Long-lived work that runs *between* commands (a recording, a syslog capture, a live view) lives in the daemon and
@@ -212,9 +240,15 @@ re-sent by the daemon.
   `the daemon closed the connection before answering` (exact), hint (localized): the input may have gone out, do not
   resend, check the screen with `ifa read`. Exit 2. **The request is never sent again**, whatever the command (this
   holds for `type`, `tap` and `script`, on sockets and named pipes).
+  That holds once the daemon said `started`, or when it wrote no status line at all.
+- **Connection closed while queued** (the daemon said `queued` and never `started`, for example a `shutdown` ahead of
+  it ended the daemon): the daemon never ran it, so the client returns `outcome: "not_sent"`,
+  `error.code: "daemon_unreachable"`, message `the daemon closed the connection before running the request` (exact).
+  Exit 1. Still never sent again by the client.
 - **Cannot connect or write before sending**: `daemon_unreachable`, `not_sent` (section 3).
 - **Client goes away mid-command** (Ctrl+C, closed pipe): the daemon finishes the command anyway; writing the reply
-  fails and is logged as `connection error: <detail>`. The input is not undone.
+  fails and is logged as `connection error: <detail>`. The input is not undone. A client that went away while its
+  request was queued: the request runs only if the daemon can still write its `started` line.
 - The only automatic resend is after `daemon_outdated`, which the daemon guarantees came before any work.
 
 ## 11. Logs and files
@@ -241,9 +275,19 @@ Request payloads, screen contents and pairing records are never written to the l
 8. The budget of each name equals `acceptance-data/daemon_budget.txt` line by line (25 lines, `no_such_command 90s`).
 9. A fake daemon that reads one request and closes: the CLI prints `daemon_connection_lost`, `unknown`, exit 2, and no
    second connection arrives within 100 ms.
-10. A fake daemon that never replies to `read`: after 190 s the CLI prints `daemon_timeout` with
-    `the daemon did not answer within 190 s and was stopped`, exit 2; a pid file pointing at an unrelated process is
+10. A fake daemon that never writes a line for `read`: after 100 s the CLI prints `daemon_timeout` with
+    `the daemon did not answer within 100 s and was stopped`, exit 2; a pid file pointing at an unrelated process is
     not killed.
+10a. With shortened budgets (`script` 5 s, `status` 1 s, extra 1 s): a recording runs, a `script` holds the daemon
+    for 3 s, and a `status` queued behind it waits past its old send-time patience (2 s); the daemon is not stopped,
+    both get their replies, and `record stop` publishes the MP4.
+10b. A daemon whose running request holds the session past its budget (1 s) + extra (1 s): a queued `read` gets
+    `daemon_timeout`, `unknown`, `the daemon did not answer within 2 s and was stopped`, exit 2; the socket and pid
+    files are removed; a pid file naming an unrelated process does not get it killed; the read never ran.
+10c. A daemon that says `queued` and closes: `daemon_unreachable`, `not_sent`; one that says `started` and closes:
+    `daemon_connection_lost`, `unknown`. Either way the request line was written once.
+10d. A hung daemon's client kills the daemon its status lines named; a newer daemon named in the pid file is never
+    killed and its files stay.
 11. `ifa stop` with a daemon running → `stopped: true`; socket and pid files are gone within 5 s.
 12. `ping` sent while a long `script` runs is answered at once; `read` sent at the same time is answered after the
     script ends.

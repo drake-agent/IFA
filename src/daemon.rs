@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, MutexGuard, Notify, watch};
 
 use crate::client::{Conn, Endpoint};
 use crate::config::Config;
@@ -63,6 +63,13 @@ struct State {
     ctx: Option<Ctx>,
 }
 
+/// The request that holds the session: its budget and when it started.
+#[derive(Clone, Copy)]
+struct Running {
+    budget: Duration,
+    started: Instant,
+}
+
 struct Daemon {
     udid: String,
     stamp: String,
@@ -70,17 +77,46 @@ struct Daemon {
     debug: bool,
     ep: Endpoint,
     state: Mutex<State>,
+    /// Set while a request holds the session; queued requests watch it.
+    running: watch::Sender<Option<Running>>,
     last: std::sync::Mutex<Instant>,
     exit: Notify,
+    /// Shortened budgets by command name.
+    #[cfg(test)]
+    budgets: std::collections::HashMap<&'static str, Duration>,
 }
 
 impl Daemon {
+    fn new(udid: &str, stamp: String, config: Arc<Config>, ep: Endpoint, state: State) -> Daemon {
+        Daemon {
+            udid: udid.to_string(),
+            stamp,
+            config,
+            debug: crate::env::debug(),
+            ep,
+            state: Mutex::new(state),
+            running: watch::Sender::new(None),
+            last: std::sync::Mutex::new(Instant::now()),
+            exit: Notify::new(),
+            #[cfg(test)]
+            budgets: Default::default(),
+        }
+    }
+
     fn touch(&self) {
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     }
 
     fn since_last(&self) -> Duration {
         self.last.lock().unwrap_or_else(|e| e.into_inner()).elapsed()
+    }
+
+    fn budget(&self, command: &crate::registry::Command) -> Duration {
+        #[cfg(test)]
+        if let Some(b) = self.budgets.get(command.name) {
+            return *b;
+        }
+        Duration::from_secs(command.budget_secs)
     }
 
     fn cleanup_files(&self) {
@@ -116,16 +152,7 @@ async fn run(udid: &str) -> Result<(), String> {
     let stamp = crate::build::stamp();
     log::line(&format!("daemon for {udid} listening, build {stamp}"));
 
-    let daemon = Arc::new(Daemon {
-        udid: udid.to_string(),
-        stamp,
-        config,
-        debug: crate::env::debug(),
-        ep,
-        state: Mutex::new(State { ctx: None }),
-        last: std::sync::Mutex::new(Instant::now()),
-        exit: Notify::new(),
-    });
+    let daemon = Arc::new(Daemon::new(udid, stamp, config, ep, State { ctx: None }));
 
     let housekeeping = tokio::spawn(housekeeping(daemon.clone()));
     let accept = accept_loop(listener, daemon.clone());
@@ -201,7 +228,8 @@ async fn accept_loop(mut server: Listener, daemon: Arc<Daemon>) {
     }
 }
 
-async fn reply(conn: &mut Conn, v: &Value) {
+/// Write one line; `false` (logged) when the client is gone.
+async fn reply(conn: &mut Conn, v: &Value) -> bool {
     let mut line = v.to_string();
     line.push('\n');
     let r = async {
@@ -209,9 +237,49 @@ async fn reply(conn: &mut Conn, v: &Value) {
         conn.flush().await
     }
     .await;
-    if let Err(e) = r {
+    if let Err(e) = &r {
         log::line(&format!("connection error: {e}"));
     }
+    r.is_ok()
+}
+
+/// Wait for this request's turn at the session. While it waits, each time the
+/// running request changes, tell the client which one runs and for how long it
+/// has run (a `queued` line), so the client counts a hang from that request's
+/// start, never from its own send. When the turn comes, say so (a `started`
+/// line) before any work. `None` when a line cannot be written: the client is
+/// gone and the request never runs.
+async fn take_turn<'a>(daemon: &'a Daemon, conn: &mut Conn, budget: Duration) -> Option<MutexGuard<'a, State>> {
+    let pid = std::process::id();
+    let lock = daemon.state.lock();
+    tokio::pin!(lock);
+    // One poll takes the request's place in the fair queue before any write.
+    let first = std::future::poll_fn(|cx| std::task::Poll::Ready(lock.as_mut().poll(cx))).await;
+    let state = match first {
+        std::task::Poll::Ready(state) => state,
+        std::task::Poll::Pending => {
+            let mut running = daemon.running.subscribe();
+            loop {
+                let now = *running.borrow_and_update();
+                let ahead = now.map(|r| json!({"budget_ms": r.budget.as_millis() as u64, "running_ms": ms(r.started)}));
+                if !reply(conn, &json!({"queued": true, "running": ahead, "pid": pid})).await {
+                    return None;
+                }
+                tokio::select! {
+                    biased;
+                    state = &mut lock => break state,
+                    _ = running.changed() => {}
+                }
+            }
+        }
+    };
+    daemon.running.send_replace(Some(Running { budget, started: Instant::now() }));
+    let line = json!({"started": true, "budget_ms": budget.as_millis() as u64, "pid": pid});
+    if !reply(conn, &line).await {
+        daemon.running.send_replace(None);
+        return None;
+    }
+    Some(state)
 }
 
 /// One connection: one request line, one reply line.
@@ -270,9 +338,9 @@ async fn serve(daemon: Arc<Daemon>, conn: Conn) {
     }
 
     daemon.touch();
-    let mut state = daemon.state.lock().await;
+    let budget = daemon.budget(command);
+    let Some(mut state) = take_turn(&daemon, &mut conn, budget).await else { return };
     daemon.touch();
-    let budget = Duration::from_secs(command.budget_secs);
     let deadline = tokio::time::Instant::now() + budget;
     let result =
         tokio::time::timeout_at(deadline, dispatch(&daemon, &mut state, command.run, req.args, deadline)).await;
@@ -295,6 +363,7 @@ async fn serve(daemon: Arc<Daemon>, conn: Conn) {
         ctx.session.after_command().await;
         ctx.after_reset().await;
     }
+    daemon.running.send_replace(None);
     drop(state);
     daemon.touch();
 
@@ -459,6 +528,8 @@ async fn housekeeping(daemon: Arc<Daemon>) {
 
 #[cfg(test)]
 mod gate_tests;
+#[cfg(test)]
+mod queue_tests;
 
 #[cfg(test)]
 mod tests {
