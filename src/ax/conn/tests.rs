@@ -142,7 +142,7 @@ async fn silent_phone_gives_up_after_14_s() {
     let start = Instant::now();
     let (conn, log, _tx) = open();
     let f = conn.read(Fresh::Force, false, BuildOptions::default()).await.unwrap_err();
-    assert_eq!(f, ReadFailure { closed: false, waited_ms: 14_000, empty: 0, unparsed: 0 });
+    assert_eq!(f, ReadFailure { closed: false, waited_ms: 14_000, empty: 0, unparsed: 0, received: 0 });
     let reqs: Vec<Duration> = log.requests().iter().map(|r| *r - start).collect();
     assert_eq!(reqs, vec![ms(0), ms(6500), ms(13000)]);
     assert_eq!(classify(f.empty, f.unparsed), Stall::Silent);
@@ -271,4 +271,39 @@ async fn dump_dir_keeps_raw_payloads() {
     assert!(dir.path().join("payload-0.raw.bin").exists());
     assert!(dir.path().join("payload-1.raw.bin").exists());
     assert_eq!(std::fs::read(dir.path().join("failed-0.raw.bin")).unwrap(), b"junk");
+}
+
+// ---- the readiness probe (A10) ----
+
+#[tokio::test(start_paused = true)]
+async fn probe_fails_only_on_open_silence_and_skips_the_cached_tree() {
+    let start = Instant::now();
+    let (conn, _log, tx) = open();
+    send_at(&tx, start + ms(1000), calculator("calculator-initial.bin"));
+    conn.read(Fresh::Force, false, BuildOptions::default()).await.unwrap();
+    // A cached tree is there, yet the probe asks afresh and gets nothing.
+    let t0 = Instant::now();
+    assert_eq!(conn.probe().await, AxProbe::Silent);
+    assert_eq!(Instant::now() - t0, GIVE_UP);
+}
+
+#[tokio::test(start_paused = true)]
+async fn probe_sorts_closure_empty_replies_junk_and_answers() {
+    let start = Instant::now();
+    let (conn, _log, tx) = open();
+    send_at(&tx, start + ms(1000), empty_dump());
+    assert_eq!(conn.probe().await, AxProbe::Answered(None), "an empty dump reply is an answer");
+
+    send_at(&tx, Instant::now() + ms(1000), b"junk".to_vec());
+    assert_eq!(conn.probe().await, AxProbe::Answered(None), "a payload not understood still came");
+
+    send_at(&tx, Instant::now() + ms(1000), calculator("calculator-initial.bin"));
+    assert!(matches!(conn.probe().await, AxProbe::Answered(Some(_))));
+
+    let now = Instant::now();
+    tokio::spawn(async move {
+        tokio::time::sleep_until(now + ms(2000)).await;
+        drop(tx);
+    });
+    assert_eq!(conn.probe().await, AxProbe::Closed);
 }

@@ -52,6 +52,9 @@ impl Calls for Fake {
     async fn reset(&mut self, reason: &str) {
         self.resets.push(reason.to_string());
     }
+    async fn ready(&mut self, _deadline: tokio::time::Instant) -> Fields {
+        unreachable!("a script run never asks for the readiness check")
+    }
 }
 
 async fn go(fake: &mut Fake, code: &str, args: Value) -> Res<Fields> {
