@@ -44,6 +44,8 @@ pub struct FakeState {
     pub gesture_log: Vec<tokio::time::Instant>,
     /// How long a phone read takes (tokio time).
     pub read_cost: Duration,
+    /// How long a phone read blocks its thread first (no timer can end it).
+    pub read_blocks: Duration,
     /// How old a new reading says it is.
     pub reading_age: Duration,
     /// Reads that asked the phone.
@@ -135,6 +137,7 @@ impl Default for FakeState {
             read_log: Vec::new(),
             gesture_log: Vec::new(),
             read_cost: Duration::from_millis(100),
+            read_blocks: Duration::ZERO,
             reading_age: Duration::ZERO,
             phone_reads: 0,
             seq: 0,
@@ -273,7 +276,11 @@ impl Link for Fake {
         if let Some(r) = cached {
             return Ok(r);
         }
-        self.with(|s| s.read_log.push(tokio::time::Instant::now()));
+        let blocks = self.with(|s| {
+            s.read_log.push(tokio::time::Instant::now());
+            s.read_blocks
+        });
+        std::thread::sleep(blocks);
         tokio::time::sleep(cost).await;
         self.with(|s| {
             s.phone_reads += 1;

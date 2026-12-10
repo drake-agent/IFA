@@ -136,7 +136,9 @@ localized (section 8).
 ### 3.4 `stop`
 
 Selects the phone and asks its daemon to exit (`daemon.md` §7). Prints `{"ok":true,"outcome":"done","elapsed_ms":N,
-"stopped":B}` where `stopped` is true when a daemon was running. Exits 0 once a phone is selected (running daemon or not); if no
+"stopped":B}` where `stopped` is true when a daemon was running and has stopped. When the daemon gave no answer to
+`shutdown`, or did not let go of the phone within 5 s of its answer, and still owns it (`daemon.md` §7), nothing is killed or removed: `stopped` is false and the result
+adds `"still_running":true`. Exits 0 once a phone is selected (running daemon or not); if no
 phone can be selected it fails like any command (`no_device` / `multiple_devices`, exit 1).
 
 ### 3.5 `connect`

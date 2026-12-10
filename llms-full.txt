@@ -857,7 +857,7 @@ Location: `~/.config/ifa/config.toml` (macOS), `%APPDATA%\ifa\config.toml` (Wind
 
 ## Daemon Time Budgets
 
-Authoritative list: [`spec/acceptance-data/daemon_budget.txt`](../../spec/acceptance-data/daemon_budget.txt). A client counts the daemon as hung when the request it runs passes its budget + 100 s from that request's start; time spent queued never counts.
+Authoritative list: [`spec/acceptance-data/daemon_budget.txt`](../../spec/acceptance-data/daemon_budget.txt). A client waits for its reply with no time limit of its own and never stops a daemon. The daemon's own watchdog stops it when whatever holds its session passes that budget + 100 s; the running request's client then gets `daemon_timeout`. Time spent queued never counts.
 
 | Budget | Commands |
 |---|---|
@@ -1020,6 +1020,6 @@ Because every daemon serves a single UDID, multi-phone operation is isolated by 
 ## Further Reading
 
 - [`spec/README.md`](../../spec/README.md) — Contract boundaries and acceptance data
-- [`spec/daemon.md`](../../spec/daemon.md) — Wire framing, time budgets, and stuck-daemon kill rules
+- [`spec/daemon.md`](../../spec/daemon.md) — Wire framing, time budgets, the ownership lock and the hang watchdog
 - [`spec/device-protocol.md`](../../spec/device-protocol.md) — Discovery, pairing, DDI fetch, and measured iOS quirks
 - [`spec/guard.md`](../../spec/guard.md) — Complete money guard specification

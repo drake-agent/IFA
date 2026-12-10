@@ -161,7 +161,7 @@ Location: `~/.config/ifa/config.toml` (macOS), `%APPDATA%\ifa\config.toml` (Wind
 
 ## Daemon Time Budgets
 
-Authoritative list: [`spec/acceptance-data/daemon_budget.txt`](../../spec/acceptance-data/daemon_budget.txt). A client counts the daemon as hung when the request it runs passes its budget + 100 s from that request's start; time spent queued never counts.
+Authoritative list: [`spec/acceptance-data/daemon_budget.txt`](../../spec/acceptance-data/daemon_budget.txt). A client waits for its reply with no time limit of its own and never stops a daemon. The daemon's own watchdog stops it when whatever holds its session passes that budget + 100 s; the running request's client then gets `daemon_timeout`. Time spent queued never counts.
 
 | Budget | Commands |
 |---|---|

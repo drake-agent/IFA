@@ -2,6 +2,10 @@
 //! one request line, read the daemon's status lines and then one reply line.
 //! A request is never sent twice,
 //! except after `daemon_outdated`, which the daemon answers before any work.
+//! A client waits for its reply with no time limit of its own: only the
+//! daemon decides it is hung (its watchdog), and a client never signals a
+//! daemon. Another process's socket and pid files are removed only while
+//! holding the phone's ownership lock.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -12,9 +16,9 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use crate::i18n::t;
 use crate::reply::{Fail, Res};
 
-/// Extra time a client waits beyond the budget of the request the daemon runs
-/// (it covers the reset, cleanup and reply write after the budget), and the
-/// longest wait for the daemon's first line.
+/// Extra time beyond a hold's budget before the daemon's watchdog ends it (it
+/// covers the reset, cleanup and reply write after the budget); also what a
+/// `view` client adds to its budget while it waits for its reply line.
 pub const PATIENCE_EXTRA_SECS: u64 = 100;
 /// How often a starting daemon is polled, and for how long.
 const POLL_EVERY: Duration = Duration::from_millis(40);
@@ -36,6 +40,8 @@ pub struct Endpoint {
     pub sock: PathBuf,
     pub pid: PathBuf,
     pub log: PathBuf,
+    /// The ownership lock: the daemon holds it for its whole life.
+    pub lock: PathBuf,
 }
 
 impl Endpoint {
@@ -55,6 +61,7 @@ impl Endpoint {
             sock,
             pid: dir.join(format!("{udid}.pid")),
             log: dir.join(format!("{udid}.log")),
+            lock: dir.join(format!("{udid}.lock")),
         }
     }
 }
@@ -110,7 +117,7 @@ fn connection_lost() -> Fail {
 /// return its reply as it came (an envelope, or the raw `ping` reply).
 pub async fn request(udid: &str, cmd: &str, args: Value) -> Res<Value> {
     let ep = Endpoint::for_udid(udid);
-    let opts = Opts { stamp: crate::build::stamp(), extra: Duration::from_secs(PATIENCE_EXTRA_SECS), spawn: true };
+    let opts = Opts { stamp: crate::build::stamp(), spawn: true };
     request_at(&ep, cmd, args, &opts).await
 }
 
@@ -144,16 +151,14 @@ pub async fn forward(udid: &str, cmd: &str, args: Value, since: Instant) -> Valu
 pub async fn connect_wifi(udid: &str, ip: &str) -> Res<crate::reply::Fields> {
     let mut fields = crate::connect::run(udid, ip).await?;
     let stopped = stop(udid).await;
-    fields.insert("daemon_stopped".into(), json!(stopped));
+    fields.insert("daemon_stopped".into(), json!(stopped == Stop::Stopped));
     Ok(fields)
 }
 
-/// Knobs of one request (tests shorten the extra time).
+/// Knobs of one request.
 #[derive(Debug, Clone)]
 pub struct Opts {
     pub stamp: String,
-    /// `PATIENCE_EXTRA_SECS`, as a duration.
-    pub extra: Duration,
     /// Start a daemon when none answers.
     pub spawn: bool,
 }
@@ -168,19 +173,8 @@ pub async fn request_at(ep: &Endpoint, cmd: &str, args: Value, opts: &Opts) -> R
         };
         conn.write_all(line.as_bytes()).await.map_err(|e| unreachable(format!("write: {e}")))?;
         let _ = conn.flush().await;
-        let reply = match wait_reply(conn, opts.extra).await {
+        let reply = match wait_reply(conn).await {
             Wait::Reply(v) => v,
-            Wait::Hung { secs, pid } => {
-                kill_stuck(ep, pid);
-                return Err(Fail::unknown(
-                    crate::codes::DAEMON_TIMEOUT,
-                    format!("the daemon did not answer within {secs} s and was stopped"),
-                )
-                .hint(t(
-                    "입력이 이미 폰에 닿았을 수 있습니다. 다시 보내지 말고 `ifa read`로 화면을 확인하세요.",
-                    "The input may have gone out. Do not send it again; check the screen with `ifa read`.",
-                )));
-            }
             Wait::Closed { queued: true } => {
                 return Err(unreachable("the daemon closed the connection before running the request"));
             }
@@ -236,12 +230,6 @@ pub async fn open_stream(udid: &str, cmd: &str, args: Value) -> Res<(Value, BufR
 #[derive(Debug)]
 enum Wait {
     Reply(Value),
-    /// No reply line by the hang deadline: `secs` is that wait as counted from
-    /// the running request's start, `pid` the daemon that said it runs it.
-    Hung {
-        secs: u64,
-        pid: Option<u32>,
-    },
     /// The connection ended with no reply; `queued`: the daemon said the
     /// request waits for its turn and never said it started, so it never ran.
     Closed {
@@ -249,60 +237,31 @@ enum Wait {
     },
 }
 
-/// What one daemon line before the reply says: how long from now the client
-/// waits before it counts the daemon as hung, that wait in whole seconds as
-/// counted from the running request's start, the daemon's pid, and whether
-/// the request is still queued. `None`: the line is the reply.
-///
-/// `{"started": true, "budget_ms"}`: this request now runs, for at most its
-/// budget. `{"queued": true, "running": {"budget_ms", "running_ms"} | null}`:
-/// it waits behind the request that has run `running_ms` of its budget (null:
-/// the daemon holds the session between requests).
-fn status(v: &Value, extra: Duration) -> Option<(Duration, u64, Option<u32>, bool)> {
-    if v.get("ok").is_some() {
-        return None;
-    }
-    let pid = v.get("pid").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok());
-    let ms = |o: &Value, k: &str| Duration::from_millis(o.get(k).and_then(Value::as_u64).unwrap_or(0));
-    let (budget, ran, queued) = if v.get("started") == Some(&Value::Bool(true)) {
-        (ms(v, "budget_ms"), Duration::ZERO, false)
-    } else if v.get("queued") == Some(&Value::Bool(true)) {
-        match v.get("running") {
-            Some(r @ Value::Object(_)) => (ms(r, "budget_ms"), ms(r, "running_ms"), true),
-            _ => (Duration::ZERO, Duration::ZERO, true),
-        }
-    } else {
-        return None;
-    };
-    let total = budget + extra;
-    Some((total.saturating_sub(ran), total.as_secs(), pid, queued))
-}
-
-/// Read the daemon's lines up to the reply. The hang deadline is the daemon's
-/// first line within `extra`, then whatever the latest status line says: the
-/// running request's start plus its budget plus `extra`. Time spent queued
-/// behind a healthy request never runs it out.
-async fn wait_reply(conn: Conn, extra: Duration) -> Wait {
+/// Read the daemon's lines up to the reply, however long that takes. A line
+/// with no `ok` key that says `queued` or `started` is a status line (only
+/// whether the request still waits matters here); any other line is the
+/// reply. The daemon's watchdog answers a hung request itself.
+async fn wait_reply(conn: Conn) -> Wait {
     let mut reader = BufReader::new(conn);
-    let mut deadline = tokio::time::Instant::now() + extra;
-    let (mut secs, mut pid, mut queued) = (extra.as_secs(), None, false);
+    let mut queued = false;
     loop {
         let mut buf = Vec::new();
-        let line = match tokio::time::timeout_at(deadline, reader.read_until(b'\n', &mut buf)).await {
-            Err(_) => return Wait::Hung { secs, pid },
-            Ok(Ok(0) | Err(_)) => return Wait::Closed { queued },
-            Ok(Ok(_)) => match serde_json::from_slice::<Value>(&buf) {
+        let line = match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => return Wait::Closed { queued },
+            Ok(_) => match serde_json::from_slice::<Value>(&buf) {
                 Ok(v @ Value::Object(_)) => v,
                 _ => return Wait::Closed { queued },
             },
         };
-        match status(&line, extra) {
-            None => return Wait::Reply(line),
-            Some((left, s, p, q)) => {
-                deadline = tokio::time::Instant::now() + left;
-                (secs, queued) = (s, q);
-                pid = p.or(pid);
-            }
+        if line.get("ok").is_some() {
+            return Wait::Reply(line);
+        }
+        if line.get("started") == Some(&Value::Bool(true)) {
+            queued = false;
+        } else if line.get("queued") == Some(&Value::Bool(true)) {
+            queued = true;
+        } else {
+            return Wait::Reply(line);
         }
     }
 }
@@ -377,57 +336,88 @@ fn spawn_daemon(ep: &Endpoint) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Ask the phone's daemon to exit. `true` when one was running.
-pub async fn stop(udid: &str) -> bool {
+/// What `ifa stop` found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    /// No daemon answered.
+    NotRunning,
+    /// The daemon exited, or it gave no answer and nobody holds the lock (its
+    /// stale files were removed).
+    Stopped,
+    /// It gave no answer, or did not let go after its answer, and still owns
+    /// the phone: nothing was removed.
+    StillRunning,
+}
+
+/// Ask the phone's daemon to exit.
+pub async fn stop(udid: &str) -> Stop {
     stop_at(&Endpoint::for_udid(udid)).await
 }
 
-pub async fn stop_at(ep: &Endpoint) -> bool {
+pub async fn stop_at(ep: &Endpoint) -> Stop {
     stop_with(ep, crate::registry::budget("shutdown")).await
 }
 
-pub async fn stop_with(ep: &Endpoint, wait: Duration) -> bool {
-    let Ok(mut conn) = connect(ep).await else { return false };
+/// Send `shutdown` and wait up to `wait` for its reply. With a reply, wait up
+/// to 5 s for the daemon to let go of the phone (its endpoint stops answering
+/// and its lock is free), so a replacement can start. With none, never kill:
+/// remove the files only if nobody owns the phone ([`clear_stale`]).
+pub async fn stop_with(ep: &Endpoint, wait: Duration) -> Stop {
+    let Ok(mut conn) = connect(ep).await else { return Stop::NotRunning };
     let line = request_line(&crate::build::stamp(), "shutdown", &Value::Null);
     let sent = conn.write_all(line.as_bytes()).await.is_ok();
     let replied = sent && matches!(tokio::time::timeout(wait, read_reply(conn)).await, Ok(Some(_)));
     if !replied {
-        kill_stuck(ep, None);
-        return true;
+        return if clear_stale(ep) { Stop::Stopped } else { Stop::StillRunning };
     }
     let until = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < until {
-        if connect(ep).await.is_err() {
-            break;
+    loop {
+        if connect(ep).await.is_err() && owner_gone(ep) {
+            return Stop::Stopped;
+        }
+        if Instant::now() >= until {
+            return Stop::StillRunning;
         }
         tokio::time::sleep(POLL_EVERY).await;
     }
+}
+
+/// Take the phone's ownership lock if it is free: `None` when another
+/// process holds it. Created 0600; the file itself is never removed.
+pub fn own(ep: &Endpoint) -> std::io::Result<Option<std::fs::File>> {
+    let f = crate::paths::private_options().create(true).truncate(false).write(true).open(&ep.lock)?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// Whether nobody owns the phone now: the lock is free and the pid file names
+/// no live daemon of this phone (an older build that takes no lock).
+fn owner_gone(ep: &Endpoint) -> bool {
+    matches!(own(ep), Ok(Some(_))) && !older_daemon_alive(ep)
+}
+
+/// Remove the phone's socket and pid files, only while holding its lock and
+/// only when the pid file names no live daemon of this phone. `true` when
+/// nobody owned the phone (the stale files, if any, are gone).
+pub fn clear_stale(ep: &Endpoint) -> bool {
+    let Ok(Some(_lock)) = own(ep) else { return false };
+    if older_daemon_alive(ep) {
+        return false;
+    }
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(&ep.sock);
+    let _ = std::fs::remove_file(&ep.pid);
     true
 }
 
-/// Kill the daemon found hung (`hung`: its pid as it told the client; else the
-/// one the pid file names), only when that pid is this same program run as
-/// this phone's daemon; then remove the socket and pid files, unless the pid
-/// file now names another live daemon (one started after the hang was found).
-pub fn kill_stuck(ep: &Endpoint, hung: Option<u32>) {
+/// Whether the pid file names a live process other than this one that is
+/// this phone's daemon (one that does not take the lock: an older build).
+pub fn older_daemon_alive(ep: &Endpoint) -> bool {
     let named = std::fs::read_to_string(&ep.pid).ok().and_then(|s| s.trim().parse::<u32>().ok());
-    let (kill, remove) = stop_plan(hung, named, |p| is_our_daemon(p, &ep.udid));
-    if let Some(pid) = kill {
-        kill_pid(pid);
-    }
-    if remove {
-        #[cfg(unix)]
-        let _ = std::fs::remove_file(&ep.sock);
-        let _ = std::fs::remove_file(&ep.pid);
-    }
-}
-
-/// Which pid to kill and whether to remove the files, from the hung daemon's
-/// pid, the pid file's pid and a test for "this phone's daemon".
-fn stop_plan(hung: Option<u32>, named: Option<u32>, is_daemon: impl Fn(u32) -> bool) -> (Option<u32>, bool) {
-    let newer = matches!((hung, named), (Some(h), Some(n)) if n != h && n > 1 && is_daemon(n));
-    let kill = hung.or(named).filter(|p| *p > 1 && is_daemon(*p));
-    (kill, !newer)
+    named.is_some_and(|p| p > 1 && p != std::process::id() && is_our_daemon(p, &ep.udid))
 }
 
 fn is_our_daemon(pid: u32, udid: &str) -> bool {
@@ -481,19 +471,6 @@ fn process_command(pid: u32) -> Option<(String, String)> {
     Some((exe.clone(), format!("{exe} {rest}")))
 }
 
-#[cfg(unix)]
-fn kill_pid(pid: u32) {
-    // SAFETY: plain kill(2) on a pid we checked.
-    unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGKILL);
-    }
-}
-
-#[cfg(windows)]
-fn kill_pid(pid: u32) {
-    let _ = std::process::Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).output();
-}
-
 /// Whether the words after the program are exactly `daemon` once and
 /// `--udid <udid>` (or `--udid=<udid>`) once, optionally with `--human` /
 /// `--json`, in any order, and nothing else.
@@ -544,48 +521,22 @@ mod tests {
         }
     }
 
-    // Real case: the lines a daemon writes before its reply while a 900 s
-    // `script` holds the phone and a `read` waits behind it.
+    // Real case: `view` still waits for its reply line from its send.
     #[test]
-    fn hang_counts_from_the_running_request_start_plus_its_budget_plus_100() {
-        let extra = Duration::from_secs(PATIENCE_EXTRA_SECS);
-        let s = |v: Value| status(&v, extra);
-        let queued = json!({"queued": true, "running": {"budget_ms": 900_000, "running_ms": 240_000}, "pid": 42});
-        assert_eq!(s(queued), Some((Duration::from_secs(760), 1000, Some(42), true)));
-        assert_eq!(
-            s(json!({"started": true, "budget_ms": 90_000, "pid": 42})),
-            Some((Duration::from_secs(190), 190, Some(42), false))
-        );
-        assert_eq!(s(json!({"queued": true, "running": null})), Some((extra, 100, None, true)));
-        let overdue = json!({"queued": true, "running": {"budget_ms": 90_000, "running_ms": 200_000}});
-        assert_eq!(s(overdue), Some((Duration::ZERO, 190, None, true)));
-        assert_eq!(s(json!({"ok": true, "outcome": "done"})), None);
-        assert_eq!(s(json!({"ok": true, "build": "b", "pid": 42})), None, "a ping reply");
-        // `view` still waits for its reply line from its send.
+    fn view_patience_is_its_budget_plus_100() {
         assert_eq!(patience("view").as_secs(), 190);
-    }
-
-    // Real case: a client finds the daemon it waited on hung while `ifa stop`
-    // plus the next command already started a new one for the same phone.
-    #[test]
-    fn only_the_daemon_found_hung_is_stopped() {
-        let daemons = |p: u32| p == 10 || p == 20;
-        assert_eq!(stop_plan(Some(10), Some(10), daemons), (Some(10), true), "the hung one");
-        assert_eq!(stop_plan(Some(10), Some(20), daemons), (Some(10), false), "a newer daemon keeps its files");
-        assert_eq!(stop_plan(Some(10), Some(30), daemons), (Some(10), true), "stale pid file of no daemon");
-        assert_eq!(stop_plan(Some(10), None, daemons), (Some(10), true));
-        assert_eq!(stop_plan(None, Some(30), daemons), (None, true), "an unrelated process is never killed");
-        assert_eq!(stop_plan(None, Some(20), daemons), (Some(20), true), "no word from the daemon: the pid file");
-        assert_eq!(stop_plan(Some(1), Some(1), |_| true), (None, true));
     }
 
     fn short_dir() -> tempfile::TempDir {
         tempfile::Builder::new().prefix("iphc").tempdir_in("/tmp").unwrap()
     }
 
+    // Real case: a daemon that says nothing for longer than the old patience
+    // (for example frozen, then resumed): the client waits, signals nothing
+    // and removes no file.
     #[cfg(unix)]
     #[tokio::test]
-    async fn silent_daemon_is_timed_out_and_an_unrelated_pid_survives() {
+    async fn a_silent_daemon_is_waited_for_and_never_stopped() {
         let dir = short_dir();
         let ep = Endpoint::in_dir(dir.path(), "FAKE");
         let listener = tokio::net::UnixListener::bind(&ep.sock).unwrap();
@@ -593,17 +544,46 @@ mod tests {
         std::fs::write(&ep.pid, other.id().to_string()).unwrap();
         let server = tokio::spawn(async move {
             let (s, _) = listener.accept().await.unwrap();
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            drop(s);
+            let mut r = BufReader::new(s);
+            let mut line = String::new();
+            r.read_line(&mut line).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            r.get_mut().write_all(b"{\"ok\":true,\"outcome\":\"done\",\"elapsed_ms\":1}\n").await.unwrap();
         });
-        let opts = Opts { stamp: "s".into(), extra: Duration::from_secs(1), spawn: false };
-        let e = request_at(&ep, "read", json!({}), &opts).await.unwrap_err();
-        assert_eq!(e.code, "daemon_timeout");
-        assert_eq!(e.outcome, crate::reply::Outcome::Unknown);
-        assert_eq!(e.message, "the daemon did not answer within 1 s and was stopped");
+        let opts = Opts { stamp: "s".into(), spawn: false };
+        let sent = Instant::now();
+        let v = request_at(&ep, "read", json!({}), &opts).await.unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert!(sent.elapsed() >= Duration::from_millis(1900));
         assert!(other.try_wait().unwrap().is_none(), "an unrelated process was killed");
-        assert!(!ep.pid.exists());
+        assert!(ep.pid.exists() && ep.sock.exists(), "the daemon's files were removed");
         let _ = other.kill();
+        server.await.unwrap();
+    }
+
+    // Real case: `ifa stop` finds a daemon that takes `shutdown` but never
+    // answers. Nobody holds the lock: its stale files go and it counts as
+    // stopped. A daemon holds the lock: nothing is removed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_without_answer_removes_files_only_when_nobody_owns_the_phone() {
+        let dir = short_dir();
+        let ep = Endpoint::in_dir(dir.path(), "FAKE");
+        let listener = tokio::net::UnixListener::bind(&ep.sock).unwrap();
+        std::fs::write(&ep.pid, "1").unwrap();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = listener.accept().await {
+                held.push(s);
+            }
+        });
+        let owner = own(&ep).unwrap().expect("the lock is free");
+        assert_eq!(stop_with(&ep, Duration::from_millis(200)).await, Stop::StillRunning);
+        assert!(ep.sock.exists() && ep.pid.exists(), "an owned phone's files were removed");
+        drop(owner);
+        assert_eq!(stop_with(&ep, Duration::from_millis(200)).await, Stop::Stopped);
+        assert!(!ep.sock.exists() && !ep.pid.exists(), "the stale files stayed");
+        assert_eq!(stop_with(&ep, Duration::from_millis(200)).await, Stop::NotRunning);
         server.abort();
     }
 
@@ -622,7 +602,7 @@ mod tests {
             let again = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
             (line, again.is_ok())
         });
-        let opts = Opts { stamp: "s".into(), extra: Duration::from_secs(5), spawn: false };
+        let opts = Opts { stamp: "s".into(), spawn: false };
         let e = request_at(&ep, "type", json!({"text": "x"}), &opts).await.unwrap_err();
         assert_eq!(e.code, "daemon_connection_lost");
         assert_eq!(e.message, "the daemon closed the connection before answering");
@@ -652,7 +632,7 @@ mod tests {
             let again = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
             usize::from(line.contains("\"type\"")) + usize::from(!more.is_empty()) + usize::from(again.is_ok())
         });
-        let opts = Opts { stamp: "s".into(), extra: Duration::from_secs(5), spawn: false };
+        let opts = Opts { stamp: "s".into(), spawn: false };
         let e = request_at(&ep, "type", json!({"text": "x"}), &opts).await.unwrap_err();
         (e, server.await.unwrap())
     }
@@ -704,7 +684,7 @@ mod tests {
             }
             seen
         });
-        let opts = Opts { stamp: "s".into(), extra: Duration::from_secs(5), spawn: false };
+        let opts = Opts { stamp: "s".into(), spawn: false };
         let e = request_at(&ep, "read", json!({}), &opts).await.unwrap_err();
         assert_eq!(e.code, "daemon_unreachable");
         assert_eq!(e.message, "the daemon keeps reporting an older build");
