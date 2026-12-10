@@ -53,9 +53,9 @@ fn d1_started_once_then_reused() {
     assert!(a.get("outcome").is_none());
     let b = ping(&sb);
     assert_eq!(a["pid"], b["pid"]);
-    let pid_file = std::fs::read_to_string(sb.state().join(format!("{UDID}.pid"))).unwrap();
+    let pid_file = std::fs::read_to_string(sb.pid(UDID)).unwrap();
     assert_eq!(pid_file.trim(), a["pid"].to_string());
-    let log = std::fs::read_to_string(sb.state().join(format!("{UDID}.log"))).unwrap();
+    let log = std::fs::read_to_string(sb.log(UDID)).unwrap();
     assert!(log.contains(&format!("daemon for {UDID} listening, build ")), "{log}");
     assert!(log.starts_with("[20"), "{log}");
     sb.stop();
@@ -144,10 +144,8 @@ fn d11_stop_removes_files() {
     let o = sb.run(&["stop"]);
     let v = json_out(&o);
     assert_eq!(v["stopped"], true);
-    assert!(wait_until(Duration::from_secs(5), || {
-        !sb.sock(UDID).exists() && !sb.state().join(format!("{UDID}.pid")).exists()
-    }));
-    let log = std::fs::read_to_string(sb.state().join(format!("{UDID}.log"))).unwrap();
+    assert!(wait_until(Duration::from_secs(5), || { !sb.sock(UDID).exists() && !sb.pid(UDID).exists() }));
+    let log = std::fs::read_to_string(sb.log(UDID)).unwrap();
     assert!(log.contains("shutdown requested"));
     assert_eq!(json_out(&sb.run(&["stop"]))["stopped"], false);
 }
@@ -204,9 +202,9 @@ fn d13_idle_exit_has_a_30_s_floor() {
     assert!(wait_until(Duration::from_secs(25), || !sb.sock(UDID).exists()));
     let gone = t.elapsed();
     assert!(gone >= Duration::from_secs(29), "{gone:?}");
-    let log = std::fs::read_to_string(sb.state().join(format!("{UDID}.log"))).unwrap();
+    let log = std::fs::read_to_string(sb.log(UDID)).unwrap();
     assert!(log.contains("idle, exiting"), "{log}");
-    assert!(!sb.state().join(format!("{UDID}.pid")).exists());
+    assert!(!sb.pid(UDID).exists());
 }
 
 #[test]
@@ -215,7 +213,7 @@ fn d15_guard27_private_files() {
     ping(&sb);
     assert_eq!(mode(&sb.state()), 0o700);
     assert_eq!(mode(&sb.sock(UDID)), 0o600);
-    assert_eq!(mode(&sb.state().join(format!("{UDID}.log"))), 0o600);
+    assert_eq!(mode(&sb.log(UDID)), 0o600);
     let ev = sb.state().join("events");
     assert_eq!(mode(&ev), 0o700);
     for f in std::fs::read_dir(&ev).unwrap().filter_map(Result::ok) {
@@ -232,7 +230,7 @@ fn config_invalid_daemon_never_comes_up() {
     let o = sb.run(&["--udid", "X", "apps"]);
     let v = json_out(&o);
     assert_eq!(v["error"]["code"], "daemon_unreachable");
-    let log = sb.state().join("X.log");
+    let log = sb.log("X");
     assert_eq!(v["error"]["message"], format!("the daemon did not come up; see {}", log.display()));
     assert_eq!(code(&o), 1);
     let text = std::fs::read_to_string(&log).unwrap();
@@ -264,7 +262,7 @@ fn d16_a_frozen_daemon_is_waited_for_and_never_killed() {
     let mut status = sb.cmd().args(["debug", "status"]).stdout(std::process::Stdio::piped()).spawn().unwrap();
     std::thread::sleep(Duration::from_secs(3));
     assert!(status.try_wait().unwrap().is_none(), "the client gave up on a frozen daemon");
-    assert!(sb.sock(UDID).exists() && sb.state().join(format!("{UDID}.pid")).exists());
+    assert!(sb.sock(UDID).exists() && sb.pid(UDID).exists());
     signal(&p["pid"], "-CONT");
     let out = read_all(status.stdout.take().unwrap());
     assert!(status.wait().unwrap().success(), "{out}");
@@ -284,7 +282,7 @@ async fn d17_a_late_cleanup_never_touches_the_replacement_daemon() {
     let sb = Sandbox::new();
     std::fs::create_dir_all(sb.state()).unwrap();
     let ep = ifa::client::Endpoint::in_dir(&sb.state(), UDID);
-    let pid_file = sb.state().join(format!("{UDID}.pid"));
+    let pid_file = sb.pid(UDID);
 
     // The old daemon: takes connections and never answers; its pid file names
     // a process that is not a daemon.
@@ -312,7 +310,11 @@ async fn d17_a_late_cleanup_never_touches_the_replacement_daemon() {
         std::thread::spawn(move || ifa::client::clear_stale(&ep2)),
     ];
     for t in late {
-        assert!(!t.join().unwrap(), "a cleanup ran while the new daemon owns the phone");
+        assert_eq!(
+            t.join().unwrap(),
+            ifa::client::Stop::StillRunning,
+            "a cleanup ran while the new daemon owns the phone"
+        );
     }
     assert!(sb.sock(UDID).exists(), "the new daemon's socket was removed");
     assert_eq!(std::fs::read_to_string(&pid_file).unwrap(), named, "the new daemon's pid file changed");
@@ -324,5 +326,22 @@ async fn d17_a_late_cleanup_never_touches_the_replacement_daemon() {
 
     let _ = other.kill();
     drop(held);
+    sb.stop();
+}
+
+/// Real case (R3): one phone typed in upper case by one client and in lower
+/// case by another gets one daemon: a second daemon started with the other
+/// spelling refuses as already running, and both find the same files.
+#[test]
+fn one_daemon_for_every_spelling_of_a_udid() {
+    let sb = Sandbox::new();
+    let p = ping(&sb);
+    let lower = UDID.to_ascii_lowercase();
+    assert_ne!(lower, UDID);
+    assert_eq!(sb.sock(&lower), sb.sock(UDID));
+    let o = sb.run(&["daemon", "--udid", &lower]);
+    assert_eq!(code(&o), 1, "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("is already running"));
+    assert_eq!(ping(&sb)["pid"], p["pid"], "the daemon was replaced");
     sb.stop();
 }

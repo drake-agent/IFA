@@ -31,10 +31,13 @@ pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 pub type Conn = Box<dyn Stream>;
 
-/// Where one phone's daemon lives.
+/// Where one phone's daemon lives. Its files are named by the phone's key,
+/// the UDID in ASCII lowercase, so every spelling of one UDID finds the same
+/// daemon; `udid` stays as typed, for reaching the phone.
 #[derive(Debug, Clone)]
 pub struct Endpoint {
     pub udid: String,
+    pub key: String,
     pub dir: PathBuf,
     /// The Unix socket path (macOS) or the pipe name (Windows).
     pub sock: PathBuf,
@@ -50,18 +53,17 @@ impl Endpoint {
     }
 
     pub fn in_dir(dir: &Path, udid: &str) -> Endpoint {
-        let sock = if cfg!(windows) {
-            PathBuf::from(format!(r"\\.\pipe\ifa-{udid}"))
-        } else {
-            dir.join(format!("{udid}.sock"))
-        };
+        let key = udid.to_ascii_lowercase();
+        let sock =
+            if cfg!(windows) { PathBuf::from(format!(r"\\.\pipe\ifa-{key}")) } else { dir.join(format!("{key}.sock")) };
         Endpoint {
             udid: udid.to_string(),
             dir: dir.to_path_buf(),
             sock,
-            pid: dir.join(format!("{udid}.pid")),
-            log: dir.join(format!("{udid}.log")),
-            lock: dir.join(format!("{udid}.lock")),
+            pid: dir.join(format!("{key}.pid")),
+            log: dir.join(format!("{key}.log")),
+            lock: dir.join(format!("{key}.lock")),
+            key,
         }
     }
 }
@@ -339,13 +341,13 @@ fn spawn_daemon(ep: &Endpoint) -> std::io::Result<()> {
 /// What `ifa stop` found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop {
-    /// No daemon answered.
+    /// No daemon answered, nobody owns the phone and it left no files.
     NotRunning,
-    /// The daemon exited, or it gave no answer and nobody holds the lock (its
+    /// The daemon exited, or it gave no answer and nobody owns the phone (its
     /// stale files were removed).
     Stopped,
-    /// It gave no answer, or did not let go after its answer, and still owns
-    /// the phone: nothing was removed.
+    /// It gave no answer, or did not let go after its answer, and ownership
+    /// could not be ruled out: nothing was removed.
     StillRunning,
 }
 
@@ -360,15 +362,12 @@ pub async fn stop_at(ep: &Endpoint) -> Stop {
 
 /// Send `shutdown` and wait up to `wait` for its reply. With a reply, wait up
 /// to 5 s for the daemon to let go of the phone (its endpoint stops answering
-/// and its lock is free), so a replacement can start. With none, never kill:
-/// remove the files only if nobody owns the phone ([`clear_stale`]).
+/// and its lock is free), so a replacement can start. Anything else (no
+/// connection, a failed write, no reply in time, a line that is not a reply)
+/// never kills: it goes to [`clear_stale`].
 pub async fn stop_with(ep: &Endpoint, wait: Duration) -> Stop {
-    let Ok(mut conn) = connect(ep).await else { return Stop::NotRunning };
-    let line = request_line(&crate::build::stamp(), "shutdown", &Value::Null);
-    let sent = conn.write_all(line.as_bytes()).await.is_ok();
-    let replied = sent && matches!(tokio::time::timeout(wait, read_reply(conn)).await, Ok(Some(_)));
-    if !replied {
-        return if clear_stale(ep) { Stop::Stopped } else { Stop::StillRunning };
+    if !shutdown_replied(ep, wait).await {
+        return clear_stale(ep);
     }
     let until = Instant::now() + Duration::from_secs(5);
     loop {
@@ -380,6 +379,16 @@ pub async fn stop_with(ep: &Endpoint, wait: Duration) -> Stop {
         }
         tokio::time::sleep(POLL_EVERY).await;
     }
+}
+
+/// Whether the daemon answered `shutdown` within `wait`.
+async fn shutdown_replied(ep: &Endpoint, wait: Duration) -> bool {
+    let Ok(mut conn) = connect(ep).await else { return false };
+    let line = request_line(&crate::build::stamp(), "shutdown", &Value::Null);
+    if conn.write_all(line.as_bytes()).await.is_err() {
+        return false;
+    }
+    matches!(tokio::time::timeout(wait, read_reply(conn)).await, Ok(Some(_)))
 }
 
 /// Take the phone's ownership lock if it is free: `None` when another
@@ -400,17 +409,28 @@ fn owner_gone(ep: &Endpoint) -> bool {
 }
 
 /// Remove the phone's socket and pid files, only while holding its lock and
-/// only when the pid file names no live daemon of this phone. `true` when
-/// nobody owned the phone (the stale files, if any, are gone).
-pub fn clear_stale(ep: &Endpoint) -> bool {
-    let Ok(Some(_lock)) = own(ep) else { return false };
+/// only when the pid file names no live daemon of this phone.
+/// [`Stop::Stopped`]: nobody owned the phone and its files are gone;
+/// [`Stop::NotRunning`]: nobody owned it and there were none;
+/// [`Stop::StillRunning`]: the lock is held or cannot be checked, or a live
+/// daemon of this phone is named, and nothing was removed.
+pub fn clear_stale(ep: &Endpoint) -> Stop {
+    if !ep.dir.exists() {
+        return Stop::NotRunning;
+    }
+    let Ok(Some(_lock)) = own(ep) else { return Stop::StillRunning };
     if older_daemon_alive(ep) {
-        return false;
+        return Stop::StillRunning;
+    }
+    let sock = cfg!(unix) && std::fs::symlink_metadata(&ep.sock).is_ok();
+    let pid = std::fs::symlink_metadata(&ep.pid).is_ok();
+    if !sock && !pid {
+        return Stop::NotRunning;
     }
     #[cfg(unix)]
     let _ = std::fs::remove_file(&ep.sock);
     let _ = std::fs::remove_file(&ep.pid);
-    true
+    Stop::Stopped
 }
 
 /// Whether the pid file names a live process other than this one that is
@@ -472,8 +492,8 @@ fn process_command(pid: u32) -> Option<(String, String)> {
 }
 
 /// Whether the words after the program are exactly `daemon` once and
-/// `--udid <udid>` (or `--udid=<udid>`) once, optionally with `--human` /
-/// `--json`, in any order, and nothing else.
+/// `--udid <udid>` (or `--udid=<udid>`, the UDID in any ASCII case) once,
+/// optionally with `--human` / `--json`, in any order, and nothing else.
 pub fn daemon_args_match(rest: &str, udid: &str) -> bool {
     let words: Vec<&str> = rest.split_whitespace().collect();
     let (mut daemon, mut udids) = (0, 0);
@@ -483,14 +503,14 @@ pub fn daemon_args_match(rest: &str, udid: &str) -> bool {
             "daemon" => daemon += 1,
             "--human" | "--json" => {}
             "--udid" => {
-                if words.get(i + 1) != Some(&udid) {
+                if !words.get(i + 1).is_some_and(|u| u.eq_ignore_ascii_case(udid)) {
                     return false;
                 }
                 udids += 1;
                 i += 1;
             }
             w => match w.strip_prefix("--udid=") {
-                Some(u) if u == udid => udids += 1,
+                Some(u) if u.eq_ignore_ascii_case(udid) => udids += 1,
                 _ => return false,
             },
         }
@@ -509,6 +529,8 @@ mod tests {
         for a in ok {
             assert!(daemon_args_match(a, "0000-AB"), "{a}");
         }
+        assert!(daemon_args_match(" daemon --udid 0000-ab", "0000-AB"), "case");
+        assert!(daemon_args_match(" daemon --udid=0000-AB", "0000-ab"), "case");
         let bad = [
             " daemon --udid 0000-CD",
             " read --udid 0000-AB",
@@ -585,6 +607,67 @@ mod tests {
         assert!(!ep.sock.exists() && !ep.pid.exists(), "the stale files stayed");
         assert_eq!(stop_with(&ep, Duration::from_millis(200)).await, Stop::NotRunning);
         server.abort();
+    }
+
+    // Real case (R3): one phone typed `0000810A-00AB` in one place and
+    // `0000810a-00ab` in another must reach one daemon, so both spellings
+    // name the same files; the phone itself is reached as typed.
+    #[test]
+    fn every_spelling_of_a_udid_names_the_same_daemon_files() {
+        let dir = Path::new("/tmp/x");
+        let (a, b) = (Endpoint::in_dir(dir, "0000810A-00AB"), Endpoint::in_dir(dir, "0000810a-00ab"));
+        assert_eq!((&a.sock, &a.pid, &a.log, &a.lock), (&b.sock, &b.pid, &b.log, &b.lock));
+        assert_eq!(a.key, "0000810a-00ab");
+        assert_eq!(a.lock, dir.join("0000810a-00ab.lock"));
+        assert_eq!(a.udid, "0000810A-00AB");
+    }
+
+    /// A pid that names no process: a child that has exited.
+    #[cfg(unix)]
+    fn dead_pid() -> u32 {
+        let mut c = std::process::Command::new("true").spawn().unwrap();
+        c.wait().unwrap();
+        c.id()
+    }
+
+    /// A socket file nothing listens on (connecting is refused).
+    #[cfg(unix)]
+    fn refused_socket(ep: &Endpoint) {
+        drop(std::os::unix::net::UnixListener::bind(&ep.sock).unwrap());
+        assert!(std::os::unix::net::UnixStream::connect(&ep.sock).is_err());
+    }
+
+    // Real case (R4): the daemon was killed; its socket file refuses
+    // connections and its pid file names a dead process. With nobody holding
+    // the lock, `ifa stop` removes both and reports stopped; with another
+    // process holding it, nothing is removed and it reports not stopped.
+    // With no files at all, nothing was running.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_clears_a_killed_daemon_only_when_nobody_owns_the_phone() {
+        let dir = short_dir();
+        let ep = Endpoint::in_dir(dir.path(), "FAKE");
+        let wait = Duration::from_millis(200);
+
+        refused_socket(&ep);
+        std::fs::write(&ep.pid, dead_pid().to_string()).unwrap();
+        let mut holder = std::process::Command::new("perl")
+            .args(["-e", "use Fcntl ':flock'; open(F, '>>', $ARGV[0]) or die; flock(F, LOCK_EX) or die; $| = 1; print \"held\\n\"; sleep 30"])
+            .arg(&ep.lock)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(holder.stdout.take().unwrap()), &mut said).unwrap();
+        assert_eq!(said.trim(), "held");
+        assert_eq!(stop_with(&ep, wait).await, Stop::StillRunning);
+        assert!(ep.sock.exists() && ep.pid.exists(), "an owned phone's files were removed");
+        let _ = holder.kill();
+        let _ = holder.wait();
+
+        assert_eq!(stop_with(&ep, wait).await, Stop::Stopped);
+        assert!(!ep.sock.exists() && !ep.pid.exists(), "the killed daemon's files stayed");
+        assert_eq!(stop_with(&ep, wait).await, Stop::NotRunning);
     }
 
     #[cfg(unix)]

@@ -47,6 +47,11 @@ pub struct FakeState {
     /// How long a phone read blocks its task's thread first (no timer can end
     /// it; multi-thread runtime only).
     pub read_blocks: Duration,
+    /// How long starting a video blocks its task's thread (as `read_blocks`).
+    pub video_blocks: Duration,
+    /// How long asking the media status blocks its task's thread (as
+    /// `read_blocks`).
+    pub media_status_blocks: Duration,
     /// How old a new reading says it is.
     pub reading_age: Duration,
     /// Reads that asked the phone.
@@ -139,6 +144,8 @@ impl Default for FakeState {
             gesture_log: Vec::new(),
             read_cost: Duration::from_millis(100),
             read_blocks: Duration::ZERO,
+            video_blocks: Duration::ZERO,
+            media_status_blocks: Duration::ZERO,
             reading_age: Duration::ZERO,
             phone_reads: 0,
             seq: 0,
@@ -262,6 +269,14 @@ fn no_tree() -> Fail {
         .with("phone_locked", false)
 }
 
+/// Block this task's thread for `d` (no timer can end it); the worker hands
+/// its other tasks on first (multi-thread runtime only).
+fn block_thread(d: Duration) {
+    if !d.is_zero() {
+        tokio::task::block_in_place(|| std::thread::sleep(d));
+    }
+}
+
 #[async_trait]
 impl Link for Fake {
     async fn read(&mut self, fresh: Fresh, full: bool, _opts: BuildOptions) -> Res<Reading> {
@@ -281,10 +296,7 @@ impl Link for Fake {
             s.read_log.push(tokio::time::Instant::now());
             s.read_blocks
         });
-        if !blocks.is_zero() {
-            // The worker hands its other tasks on first (multi-thread runtime only).
-            tokio::task::block_in_place(|| std::thread::sleep(blocks));
-        }
+        block_thread(blocks);
         tokio::time::sleep(cost).await;
         self.with(|s| {
             s.phone_reads += 1;
@@ -506,6 +518,7 @@ impl Link for Fake {
     }
 
     async fn video_start(&mut self, display: i64, session_id: &str) -> Res<VideoFeed> {
+        block_thread(self.with(|s| s.video_blocks));
         self.with(|s| {
             s.use_tunnel();
             s.opened.push(display);
@@ -520,6 +533,7 @@ impl Link for Fake {
     }
 
     async fn media_status(&mut self) -> Res<plist::Value> {
+        block_thread(self.with(|s| s.media_status_blocks));
         self.with(|s| s.media_statuses.pop_front().unwrap_or_else(|| Ok(status_of(&[]))))
     }
 

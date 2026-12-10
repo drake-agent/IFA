@@ -104,8 +104,18 @@ impl Sandbox {
     pub fn config(&self) -> PathBuf {
         self.dir.path().join("c")
     }
+    /// The daemon's endpoint for `udid` (its files go by the UDID's key).
+    pub fn ep(&self, udid: &str) -> ifa::client::Endpoint {
+        ifa::client::Endpoint::in_dir(&self.state(), udid)
+    }
     pub fn sock(&self, udid: &str) -> PathBuf {
-        self.state().join(format!("{udid}.sock"))
+        self.ep(udid).sock
+    }
+    pub fn pid(&self, udid: &str) -> PathBuf {
+        self.ep(udid).pid
+    }
+    pub fn log(&self, udid: &str) -> PathBuf {
+        self.ep(udid).log
     }
 
     /// `ifa` with the sandbox env, `IFA_UDID` set, English, no stdin.
@@ -146,7 +156,7 @@ impl Sandbox {
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        if self.state().join(format!("{UDID}.pid")).exists() {
+        if self.pid(UDID).exists() {
             self.stop();
         }
     }

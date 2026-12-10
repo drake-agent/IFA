@@ -243,9 +243,9 @@ impl Phone {
         self.own.as_ref().map(|o| o.dir.path().to_path_buf()).unwrap_or_else(ifa::paths::state_dir)
     }
 
-    /// The daemon's log file (`<state dir>/<udid>.log`).
+    /// The daemon's log file (named by the UDID's key).
     pub fn log_path(&self) -> PathBuf {
-        self.state_dir().join(format!("{}.log", self.udid))
+        ifa::client::Endpoint::in_dir(&self.state_dir(), &self.udid).log
     }
 
     /// Bytes in the daemon log now: a mark for [`Phone::log_since`].
