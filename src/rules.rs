@@ -217,7 +217,8 @@ impl Applied<'_> {
 
     /// A touch at the panel point (x, y), at each point the rounding could
     /// move it to: what it presses is checked against `deny`, the control
-    /// it presses against `allow`, and a submit key as Return.
+    /// it presses against `allow`, a keyboard key as typing into the
+    /// focused field, and a submit key as Return.
     pub fn check_touch(&self, screen: &Screen, x: f64, y: f64) -> Result<(), Fail> {
         self.check_read_only()?;
         for (x, y) in around(screen, (x, y)) {
@@ -227,6 +228,10 @@ impl Applied<'_> {
                 if is_submit_key(el) {
                     self.check_denied_on_screen(screen)?;
                 }
+            }
+            if pressed.iter().any(|e| e.role == "key") {
+                self.check_typing(screen)?;
+                continue;
             }
             let target = pressed.iter().find(|e| is_control(e)).or(pressed.first()).copied();
             self.check_allow(screen, target)?;

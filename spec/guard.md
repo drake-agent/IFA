@@ -242,7 +242,8 @@ double tap, drag / swipe / scroll, pinch, `ifa key`, `ifa type` and Return after
 `[guard] enabled = false`. **Never judged:** hardware buttons and `ifa launch`. Reads and screenshots send no input,
 so rules never touch them; a read that scrolls the screen sends a drag, which is judged like any other.
 
-**Which app.** The front app's bundle id, else the one installed app whose name is exactly the shown name. When any
+**Which app.** The front app's bundle id, else the one installed app whose name is exactly the shown name, looked up
+in a list of installed apps asked anew for each judged input. When any
 rule is loaded and the front app cannot be told this way (home screen, a system panel, two installed apps with that
 name), every judged input is refused: `it cannot tell which app is in front`. A rule applies when its `app` is `*` or
 equals the bundle id, ignoring case; there is no prefix match. Several rules may apply; all are checked in file order
@@ -260,6 +261,7 @@ identifiers makes the gate read the screen with identifiers; a reading without t
 | Any judged input, app read-only | Always: `the app is read-only` |
 | Double tap | Any rule applies (its second touch cannot be judged) |
 | Tap / long press / each pinch finger | At any of the 9 rounding points (§1.5): an element it presses matches `deny`; or, with `allow` set, the control it presses (the innermost control, else the smallest element) does not match `allow`; or it presses a submit key while a denied control is on screen |
+| Keyboard key tapped on screen (role `key`) | `deny` on the key itself, then as `ifa key` below (judged on the focused field, not the key) |
 | Drag that presses what it starts on (§1.6) | As a tap at its start |
 | Any other drag | The element or a control at its start matches `deny`. `allow` is not checked |
 | `ifa key`, `ifa type` | The focused field matches `deny`, or does not match `allow`. With no focused field shown, a rule with `deny` or `allow` refuses |

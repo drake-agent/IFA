@@ -166,15 +166,16 @@ impl Session {
     }
 
     /// The bundle id of the app in front. The reading names the app but
-    /// carries no bundle id, so the name is looked up among the installed
-    /// apps; a name that more than one app (or none) has is not known.
+    /// carries no bundle id, so the name is looked up in a fresh list of the
+    /// installed apps (a kept one may miss an app installed since); a name
+    /// that more than one app (or none) has is not known.
     async fn front_app_id(&mut self, screen: &Screen) -> Option<String> {
         let (bundle, name) = crate::guard::front_app(screen);
         if let Some(b) = bundle.filter(|b| !b.is_empty()) {
             return Some(b.to_string());
         }
         let name = name?.to_string();
-        let installed = self.list_apps(false).await.ok()?;
+        let installed = self.list_apps(true).await.ok()?;
         let mut same = installed.iter().filter(|a| a.name == name);
         match (same.next(), same.next()) {
             (Some(a), None) => Some(a.bundle_identifier.clone()),

@@ -159,6 +159,18 @@ async fn rules_resolve_the_app_by_installed_name() {
     let mut c = ctx_with(&fake, deny_delete(NOTES));
     let e = refused(actions::tap(&mut c, json!({"target": "Delete"})).await);
     assert_eq!(e.extra["app"], NOTES);
+    // An app installed since with the same name: the list is asked anew, so the name no longer tells.
+    fake.with(|s| s.apps.push(entry(OTHER)));
+    let e = refused(actions::tap(&mut c, json!({"target": "Edit"})).await);
+    assert!(e.message.contains("cannot tell which app is in front"), "{}", e.message);
+    // A list that cannot be had does not tell either.
+    fake.with(|s| {
+        s.apps = vec![entry(OTHER)];
+        s.fail_app_list = Some(Fail::not_sent(crate::codes::APPS_FAILED, "gone"));
+    });
+    let e = refused(actions::tap(&mut c, json!({"target": "Edit"})).await);
+    assert!(e.message.contains("cannot tell which app is in front"), "{}", e.message);
+    assert!(fake.gestures().is_empty());
     // A name two apps share, or one no app has, does not tell the app.
     for apps in [vec![entry(NOTES), entry(OTHER)], vec![]] {
         let fake = Fake::showing(notes(None));
@@ -234,11 +246,24 @@ async fn rules_typing_and_return_judge_the_focused_field() {
     let e = refused(actions::key(&mut c, json!({"key": "Return"})).await);
     assert!(e.message.contains("submitting while denied \"Delete\""), "{}", e.message);
     // A field that is not allowed takes no text.
-    let fake = Fake::showing(s);
+    let fake = Fake::showing(s.clone());
     let mut c = ctx_with(&fake, rules(&format!("[[rules]]\napp = \"{NOTES}\"\nallow = [\"Title\"]\n")));
     let e = refused(actions::key(&mut c, json!({"key": "a"})).await);
     assert_eq!(e.extra["label"], "검색");
     assert_eq!(fake.with(|s| s.key_presses.len()), 0);
+    // A key tapped on the on-screen keyboard types into the focused field too.
+    s.elements.push(el("k", "key", Some("a"), (0.0, 600.0, 40.0, 40.0)));
+    let fake = Fake::showing(s.clone());
+    let mut c = ctx_with(&fake, deny_delete(NOTES));
+    actions::tap(&mut c, json!({"target": "label=a role=key", "no_wait": true})).await.unwrap();
+    assert_eq!(fake.gestures().len(), 1);
+    for rule in ["deny = [{ role = \"text_field\" }]", "allow = [\"Title\"]"] {
+        let fake = Fake::showing(s.clone());
+        let mut c = ctx_with(&fake, rules(&format!("[[rules]]\napp = \"{NOTES}\"\n{rule}\n")));
+        let e = refused(actions::tap(&mut c, json!({"target": "label=a role=key"})).await);
+        assert_eq!(e.extra["label"], "검색", "{rule}");
+        assert!(fake.gestures().is_empty(), "{rule}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

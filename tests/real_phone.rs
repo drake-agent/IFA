@@ -135,7 +135,8 @@ fn tap_delete_of(p: &phone::Phone, marker: &str) -> serde_json::Value {
 #[ignore = "REAL-PHONE: guard.md 41 — in Notes with deny = [\"Delete\"], tapping Delete on a note the test made is refused and the note stays"]
 fn guard_t41_app_rule_refuses_delete() {
     // Real case: Notes (English or Korean) on its list or a note; the test makes a note of its own.
-    let marker = format!("ifa-rule-check-{}", std::process::id());
+    // Letters and digits only: typed key by key, so the clipboard is never used.
+    let marker = format!("ifarulecheck{}", std::process::id());
     let config = tempfile::tempdir().unwrap();
     let rules = format!("[[rules]]\napp = \"{NOTES}\"\ndeny = [\"Delete\", \"삭제\"]\n");
     std::fs::write(config.path().join("config.toml"), rules).unwrap();
@@ -147,7 +148,9 @@ fn guard_t41_app_rule_refuses_delete() {
         .expect("Notes shows no New note button; open the notes list and try again");
     p.ok(&["tap", &label_selector(&compose)]);
     sleep_ms(1000);
-    p.ok(&["type", &marker]);
+    for c in marker.chars() {
+        p.ok(&["key", &c.to_string()]);
+    }
     sleep_ms(500);
     assert!(shows(&p, &marker), "the new note does not show {marker}");
     let more = find_label(&p, &["More", "더 보기", "더보기"]).expect("the note shows no More button");
