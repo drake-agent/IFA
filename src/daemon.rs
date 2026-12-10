@@ -119,6 +119,12 @@ impl Daemon {
         Duration::from_secs(command.budget_secs)
     }
 
+    /// Note who holds the session from now on, for at most `budget`
+    /// (`None`: nobody), and tell the queued requests.
+    fn hold(&self, budget: Option<Duration>) {
+        self.running.send_replace(budget.map(|budget| Running { budget, started: Instant::now() }));
+    }
+
     fn cleanup_files(&self) {
         #[cfg(unix)]
         let _ = std::fs::remove_file(&self.ep.sock);
@@ -273,16 +279,16 @@ async fn take_turn<'a>(daemon: &'a Daemon, conn: &mut Conn, budget: Duration) ->
             }
         }
     };
-    daemon.running.send_replace(Some(Running { budget, started: Instant::now() }));
+    daemon.hold(Some(budget));
     let line = json!({"started": true, "budget_ms": budget.as_millis() as u64, "pid": pid});
     if !reply(conn, &line).await {
-        daemon.running.send_replace(None);
+        daemon.hold(None);
         return None;
     }
     Some(state)
 }
 
-/// One connection: one request line, one reply line.
+/// One connection: one request line, status lines, one reply line.
 async fn serve(daemon: Arc<Daemon>, conn: Conn) {
     let mut reader = BufReader::new(conn);
     let mut buf = Vec::new();
@@ -363,7 +369,7 @@ async fn serve(daemon: Arc<Daemon>, conn: Conn) {
         ctx.session.after_command().await;
         ctx.after_reset().await;
     }
-    daemon.running.send_replace(None);
+    daemon.hold(None);
     drop(state);
     daemon.touch();
 
@@ -493,6 +499,7 @@ async fn shutdown(daemon: &Daemon, conn: &mut Conn) {
     log::line("shutdown requested");
     // Wait for the command in flight; nothing runs after this.
     let mut state = daemon.state.lock().await;
+    daemon.hold(Some(crate::registry::budget("shutdown")));
     if let Some(ctx) = state.ctx.as_mut() {
         ctx.shutdown(STOPPED_REASON).await;
     }
@@ -509,6 +516,8 @@ async fn housekeeping(daemon: Arc<Daemon>) {
     loop {
         every.tick().await;
         let Ok(mut state) = daemon.state.try_lock() else { continue };
+        // Queued requests count from here, as behind a request of the default budget.
+        daemon.hold(Some(Duration::from_secs(crate::registry::DEFAULT_BUDGET_SECS)));
         if let Some(ctx) = state.ctx.as_mut() {
             ctx.tick().await;
         }
@@ -523,6 +532,7 @@ async fn housekeeping(daemon: Arc<Daemon>) {
             std::mem::forget(state);
             return;
         }
+        daemon.hold(None);
     }
 }
 

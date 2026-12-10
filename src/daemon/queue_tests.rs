@@ -109,7 +109,7 @@ async fn a_daemon_hung_on_its_running_request_is_stopped() {
     let mut other = unrelated(&d);
 
     let held = d.state.lock().await;
-    d.running.send_replace(Some(Running { budget: Duration::from_secs(1), started: Instant::now() }));
+    d.hold(Some(Duration::from_secs(1)));
 
     let sent = Instant::now();
     let e = request_at(&d.ep, "read", json!({}), &opts()).await.unwrap_err();

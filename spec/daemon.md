@@ -75,7 +75,8 @@ Status lines come only for a request that takes the session (every row below mar
 the debug commands; not `ping`, `shutdown`, `view` or a refused request). A status line has no `ok` key:
 
 - `{"queued": true, "running": {"budget_ms": <int>, "running_ms": <int>} | null, "pid": <int>}`: the request waits for
-  its turn behind the request that has run `running_ms` of its `budget_ms` (`null`: housekeeping holds the session).
+  its turn behind the request that has run `running_ms` of its `budget_ms` (`null`: the session is between two
+  holders). Housekeeping (section 8) counts as a holder with the default budget, `shutdown` with its own.
   Written when the request starts waiting and again each time another request takes the session.
 - `{"started": true, "budget_ms": <int>, "pid": <int>}`: the request now runs, for at most its budget. Written before
   any work; when it cannot be written (the client is gone), the request does not run.
@@ -165,7 +166,7 @@ runs the deadline out, however long the queue.
 
 If the deadline passes with no reply, the daemon is hung: the client kills it (section 7.1) and returns
 `outcome: "unknown"`, `error.code: "daemon_timeout"`, message `the daemon did not answer within <N> s and was stopped`
-(N = the running request's budget + 100, or 100 when the daemon wrote no line), hint (localized): the input may have
+(N = the running request's budget + 100, or 100 when no line named one), hint (localized): the input may have
 gone out, do not resend, check the screen with `ifa read`. Exit 2. A queued client that stops the daemon for a hang
 of the request in front reports the same for its own request.
 

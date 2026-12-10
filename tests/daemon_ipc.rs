@@ -107,7 +107,8 @@ fn d3_4_6_7_wire_contract() {
     // status needs no phone; it takes the session, so a `started` line comes first.
     let (statuses, v) = raw_lines(&sock, &json!({"build": build, "cmd": "status", "args": null}).to_string());
     let v = v.unwrap();
-    assert_eq!(statuses, vec![json!({"started": true, "budget_ms": 90_000, "pid": p["pid"]})]);
+    assert_eq!(statuses.last(), Some(&json!({"started": true, "budget_ms": 90_000, "pid": p["pid"]})));
+    assert!(statuses[..statuses.len() - 1].iter().all(|s| s["queued"] == true), "{statuses:?}");
     assert_eq!(v["ok"], true, "{v}");
     assert_eq!(v["udid"], UDID);
     assert_eq!(v["tunnel"], false);
