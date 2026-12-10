@@ -77,7 +77,7 @@ flowchart LR
 | **Read & Search** | Reads the live accessibility tree (`read`, `find`) with roles, labels, values, identifiers, and frames. |
 | **Touch & Input** | Sends taps, long presses, swipes, drags, two-finger pinches/rotations, scrolls, clipboard-based Unicode typing, hardware keys, and buttons. |
 | **Apps & System** | Lists and launches apps with arguments/env (`apps`, `launch`), toggles Do Not Disturb (`dnd`), and captures live `syslog`. |
-| **Media** | Captures private (`0600`) PNG `screenshot` files and never-overwrite HEVC-to-MP4 screen recordings (`record`). |
+| **Media** | Captures private (`0600`) PNG `screenshot` files and never-overwrite HEVC-to-MP4 screen recordings (`record`), and shows the screen live in a local browser page (`ifa view`, 127.0.0.1 only). |
 | **Automation** | Runs sandboxed QuickJS scripts (`script`, `run`, `scripts`) and JSON step batches (`batch`) inside the daemon. |
 | **Multi-Phone** | Runs one daemon per UDID; CLI `--udid` and MCP `udid` calls to different iPhones execute in parallel while per-phone calls stay ordered. |
 | **Optional App API** | [`app-api/`](app-api/README.md) adds zero-dependency Node REST/MCP endpoints over QuickJS recipes (Coupang read-only, Toss read-only, KakaoTalk read + 2-step confirmed send), Apple Vision / Korean PaddleOCR Set-of-Mark (`--som`), and a multi-iPhone fleet manager. |

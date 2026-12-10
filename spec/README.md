@@ -16,6 +16,7 @@ spec: what each command, daemon request, tool and file does today.
 | `device-protocol.md` | Discovery, pairing, DDI, tunnel, iOS services, input session, measured quirks |
 | `accessibility.md` | Reading and decoding the accessibility tree; output form |
 | `media.md` | Screenshot, HEVC recording to MP4, displays, rotation, iPhone Duo |
+| `view.md` | `ifa view`: the screen live in a browser on 127.0.0.1 |
 | `syslog.md` | Syslog capture |
 | `guard.md` | The money guard, private files, never-overwrite outputs |
 | `acceptance-data/` | Data the build must reproduce or decode (see below) |
