@@ -177,6 +177,107 @@ when no such frame exists. A syntax error reports the line it was found on.
 The four example files are product data; only their names, their non-empty descriptions and that `settings-version`'s
 code contains `launch(` are fixed.
 
+### 1.7 Recording a script (`record-script`)
+
+A person shows a flow once on the phone; ifa saves it as a saved script (§1.6) that `ifa run` and `ifa_run` replay.
+
+- `ifa record-script start [--name <name>]` / MCP `ifa_record_script {action: "start", name?}`; daemon request
+  `record_script {action, name?}`. One recording per daemon, like video `record`'s one slot: a second `start` →
+  `not_sent` `recording_running`. Any CLI or MCP client of the same daemon may stop it. `start` takes one reading
+  (failing as a reading fails) and answers `{state: "recording", name?, screen}` (`screen` = the first screen's title).
+  `ifa record-script status` / `{action: "status"}` answers `{state: "recording", name?, steps}` (`steps` = settled
+  steps so far) or `{state: "idle"}`; it reads nothing from the phone. Any client that reaches that phone's daemon may
+  call `status` or `stop`; there is no per-caller ownership.
+- **Private draft.** While it runs, the recording is only a private draft in the daemon's state folder:
+  `<state dir>/record-script/<udid>.draft` (the UDID in lower case; folder 0700, file 0600; one per phone, a fixed short name that never ends
+  in `.js`), holding the name given at `start` (or none) on its first line and the script below it. Nothing of a
+  running recording is in the scripts folder, so `ifa scripts` never lists it. Whenever the script it would hold
+  changes (a settled step, or a new watch-list value that hides a written string), the daemon rebuilds the whole text
+  from the steps with the watch list so far and replaces the draft atomically (a private temp file in the same folder,
+  synced, renamed over), then syncs the folder. A step is durable once its write finished: a daemon that ends in any
+  way (SIGKILL and power loss included) leaves a complete draft with every durable step; at most the step being
+  settled is lost. Until `stop` a launch names the app as the phone shows it; replay resolves that name (§1.6). The
+  watch list is never written anywhere. `start` keeps the name checks below and creates nothing in the scripts folder; a
+  taken name → `not_sent` `write_failed` (`path` = that file), a draft folder it cannot write → `not_sent`
+  `write_failed`, and nothing is recorded.
+- **One publish at `stop`.** `ifa record-script stop [--name <name>]` / `{action: "stop", name?}`: one last reading,
+  launches by bundle id, the final draft written, then the script is published once as `<config dir>/scripts/<name>.js`
+  (the daemon's config dir; the name `--name`, else `start`'s, else `recorded-<YYYYMMDDTHHMMSSmmmZ>` with `-2`, `-3`… if
+  taken): a 0600 temp file of a short fixed-length name in the scripts folder, linked or renamed to the target without
+  replacing anything, the folder synced, then the draft removed (kept when that sync fails: the file is published all
+  the same, and recovery removes the draft next to the same text). New folders are synced into their parents. The answer is `{path, name, known_steps,
+  unknown_steps, skipped_steps}`; exactly one file is left, under that name, and no draft. A name already used by a
+  file (also one written there by someone else during the recording) → `not_sent` `write_failed` (`path` = that file):
+  that file, the draft and the recording stay as they are, and `stop --name <free>` can still publish. A publish that
+  fails for another reason (a scripts folder it cannot write) is answered the same way, `write_failed` with the target
+  path: the draft and the recording stay and `stop` can be retried. With no recording → `not_sent` `no_recording` `no
+  script recording to stop`. A name `ifa run` would refuse (§1.6), with surrounding spaces or control characters, or a
+  built-in example's name → `invalid_argument`. Other keys or actions → `invalid_argument`.
+- **Recovery.** A draft left behind (the daemon was stopped, killed or crashed, or the power went) is published at the
+  next start of that phone's daemon, before it takes any command (and again before a new `start`): under its start
+  name when free, else a `recorded-…` name, then removed. Recovery publishes only a non-empty, unmarked draft it could
+  first take out of its place (renamed to a claim beside it); a `recorded-…` name is written into the claim before it
+  is used, and a target already holding the draft's exact text means the publish was done, so only the draft is
+  removed (never a second copy). The daemon holds `<state dir>/<udid>.lock` for its life, so one daemon per phone
+  recovers and records. A draft that cannot be published stays in the state folder. The
+  next `record_script` call on that phone (whatever it answers) carries `recovered: [{path}]` once: the published file,
+  or the draft left behind with `error`.
+- **A write that fails** ends the recording there, and the next `record_script` call (`stop`, `start` or `status`) answers once
+  `not_sent` `write_failed` with `<draft path>: <I/O error>` and `path` (no field value, no step text); the call after
+  that works as usual. The last good draft stays and is recovered as above. When that write had to hide a value newly
+  added to the watch list, the draft is made unpublishable instead and its steps are lost (a typed value is worse than
+  a recording the person can redo): it is deleted, else emptied in place, else marked by `<udid>.hidden` in the draft
+  folder; until one works the daemon retries every 5 s and at exit. Left case, accepted: every one of those failed,
+  the daemon died, and the folder is writable again; recovery then publishes that draft (owner-only), which holds only
+  text the phone showed before any field held it.
+- While recording, the daemon reads the phone every 500 ms between commands (a command in flight is never waited for;
+  a failed reading is skipped), for at most `record_max_secs` (config, default 1800 s); until then the recording keeps
+  the daemon from exiting for idleness. A recording left running longer is no longer read. No exit has a rule of its
+  own for a recording: `ifa stop`, idle exit, a newer build taking over and signals stop the daemon as they always do
+  (a stop it does not answer in time is killed), and the daemon log names the recording's draft. A newer client stops
+  a daemon that refuses `shutdown` the hard way too.
+- A screen's **title** is the topmost labelled `header` element (role or trait) of the front app (the first listed
+  app). Two readings differ when the front app, the title, or the value of a switch, text field, search field or
+  secure text field present on both differs; scrolling, focus, the keyboard and other text do not count. A different
+  reading becomes a step only when the next reading agrees with it (settled).
+- Each settled change becomes one step, in this order of precedence:
+  1. A new named front app → `launch(<bundle id>)` (the app's name when no single installed app has it), with
+     `{ restart: true }` the first time that app comes to the front during the recording. The home screen or another
+     system surface coming up is unknown.
+  2. A new title → `tap({"label": <title>, "role": <role>})` on the one element of the screen before whose label is the
+     new title (a row, or a back button); when several carry it, the one button, link, tab, cell or other. None, or
+     still several → unknown.
+  3. The same title: one switch's value changed → `tap({label, role: "switch"})`. One text, search or secure text
+     field's value changed → the comment `// typed text not recorded: <field>` (`<field>` = its label, else its
+     identifier, else `field`); typed text is never written, and the person fills it in by hand. Several changed →
+     unknown.
+  
+  A `tap` needs a selector that picks one element on its screen (by label, else identifier, with the role); otherwise
+  it is unknown. A `tap` is preceded by `scroll("down", { until: <its selector> })`
+  when its element was not on screen in the first settled reading of that screen (the person scrolled to it), and
+  always on the screen an app was launched fresh on (its scroll position at the start is not the replay's). After a `launch` or a title `tap`, `waitFor({label, role})` on the new screen's title follows (none when
+  it has no title). More typing into the same field gives one comment. The app in front at `start` is the first step: `launch(<app>, { restart: true })` and a wait for
+  its title.
+- An unexplained change is the comment `// unknown step: <title before> → <title after>` (the app's name when a screen
+  has no title, `?` when neither), never a coordinate tap. A script with unknown or skipped steps is still saved; the
+  comments tell the person what to fill in, and replaying it past them is not promised.
+- **Typed text stays out.** The **watch list** is every non-empty value any text, search or secure text field showed in
+  any reading the recorder took (settled or not), plus each field's value at `start` unless it equals that field's
+  label (a placeholder). A **phone string** is any string copied from a reading into the file: app names and bundle
+  ids, selector labels, identifiers and roles, `waitFor`/`scroll` targets, description-line titles, `// unknown step:`
+  titles and `<field>`. A phone string containing a watch-list value as a substring (compared after the selector NFC
+  and trim, before escaping) is never written: its step (with its `scroll` and `waitFor`) becomes
+  `// step hidden: it showed typed text`, and a description-line title becomes `?`. Short values are not exempt: a
+  one-letter value hides every step whose phone strings contain it. The generator's own text (call names, comment
+  words such as `field`) is not a phone string. Values the recorder never read are outside the rule.
+- The file: the first line is the description `// 기록한 흐름: <title> › <title> …` (English: `Recorded flow: …`), then
+  one call or comment per line. Phone strings are written as JSON string and object literals (U+2028/U+2029 escaped),
+  so they stay data when the script runs; comment text is kept on one line (control characters become spaces).
+  `known_steps` counts `launch` and `tap` steps, `skipped_steps` the `typed text not recorded` and `step hidden`
+  comments, `unknown_steps` the unknown comments. With `--human` the `stop` line shows `path` and the three counts.
+- Not recorded: coordinate taps, swipes, pinches, scrolls, keys and buttons as steps; several phones; editing a
+  recorded script.
+
 ---
 
 ## 2. Batch steps
@@ -832,3 +933,33 @@ Actions, keys, typing, geometry:
     `12,300`.
 52. End check: Settings › General at the end, a short forward reading 104 pt back → nothing past the end; a list that
     moves on shows exactly the four rows past the old last row; a smeared reading → cannot be lined up.
+53. Record script, against the fake phone: Settings home → 일반 → 정보 (each settled) gives
+    `launch("com.apple.Preferences", { restart: true })`, taps on 일반 and 정보 each followed by a wait on that title,
+    saved as `<dir>/<name>.js` (0600) with a `기록한 흐름`/`Recorded flow` description; 3 known, 0 unknown.
+54. Replaying that saved script on the fake phone, whose screens follow the replay's own launch, scroll and taps, ends
+    on 정보 with no error and 4 inputs sent (the `scroll` to 일반 counts though it finds it at once). A row below the
+    fold when its screen came up gets a `scroll("down", { until })` before its tap, and the replay scrolls to it.
+55. A title change no element explains gives exactly one `// unknown step: 설정 → 개인정보` line; a back button labelled
+    with the next title is a tap. Typing into one field gives one `// typed text not recorded: <field>` and no `type(`;
+    a flipped switch is a tap on it. A screen seen in one reading only is no step.
+56. A label holding quotes, `);`, `//`, a newline and U+2028 stays one JSON string in each line; the file has no raw
+    U+2028.
+57. `stop` with no recording → `no_recording` `no script recording to stop`; a taken name refuses `start` and `stop`
+    with `write_failed`, leaves the old file and the recording's file unchanged and keeps the recording; `stop --name
+    <other>` then leaves exactly one file under that name; `stop --name <its own>` is a plain stop; a generated name
+    loads with `ifa run`. Path-like, built-in or space-padded names and unknown actions or keys →
+    `invalid_argument`.
+58. Write-through, against the fake phone: Settings › 일반 › 정보 recorded with no `stop` has each tap in the file once
+    its screen settled, the folder holds only `<name>.js` (listed by `ifa scripts`) after every write, and with the
+    recording dropped (no exit hook) the file (0600) replays to 정보. With the folder made read-only mid-recording the
+    next write fails: the file keeps its last good bytes, no temp file is left, the recording ends, the next `stop`
+    answers `write_failed` with the path and no screen text, the one after `no_recording`, and shutdown goes ahead.
+    `start` into a folder it cannot write is refused and writes nothing; a file rewritten by someone else mid-recording
+    is left as theirs and the next `start` tells it once.
+59. Typed text never reaches the file: an unlabelled, unidentified field typed `Zq8` then `Zq81-mp` gives one
+    `// typed text not recorded: field`; `geheim-Wx42` in a plain field labelled Kennwort is absent; `echo-Pt73` typed
+    and then shown as the next title, or as the label of the row tapped next, hides that step as
+    `// step hidden: it showed typed text` (the description shows `?`); a field holding `pre-Kv55` at `start` hides
+    a later title showing it; a one-letter value hides the tap whose label holds it. `skipped_steps` equals those
+    comments and `known_steps` the `launch` and `tap` calls. The file on disk after every write holds no value a field
+    showed before that write.

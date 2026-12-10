@@ -308,8 +308,11 @@ pub async fn stop_with(ep: &Endpoint, wait: Duration) -> bool {
     let Ok(mut conn) = connect(ep).await else { return false };
     let line = request_line(&crate::build::stamp(), "shutdown", &Value::Null);
     let sent = conn.write_all(line.as_bytes()).await.is_ok();
-    let replied = sent && matches!(tokio::time::timeout(wait, read_reply(conn)).await, Ok(Some(_)));
-    if !replied {
+    let reply = if sent { tokio::time::timeout(wait, read_reply(conn)).await.ok().flatten() } else { None };
+    // No answer, or a refusal (an unreleased build that kept its script
+    // recording in memory): it is ended the hard way.
+    let stopped = reply.is_some_and(|r| r.get("ok") == Some(&Value::Bool(true)));
+    if !stopped {
         kill_stuck(ep);
         return true;
     }

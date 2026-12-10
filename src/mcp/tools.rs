@@ -224,6 +224,16 @@ pub fn tool(name: &str) -> Option<(&'static str, Value)> {
                 &["action"],
             ),
         ),
+        "ifa_record_script" => (
+            "Watch a person use the phone and save what they did as a saved script for ifa_run.",
+            schema(
+                vec![
+                    ("action", enum_p(&["start", "stop", "status"], "What to do.")),
+                    ("name", str_p("The saved script's name (default: recorded-<time>).")),
+                ],
+                &["action"],
+            ),
+        ),
         "ifa_batch" => (
             "Run a list of steps in order and stop at the first failure.",
             schema(

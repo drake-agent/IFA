@@ -61,6 +61,9 @@ pub fn known_command(name: &str, debug: bool) -> bool {
 
 struct State {
     ctx: Option<Ctx>,
+    /// Script recordings recovered at start, told by the first
+    /// `record_script` call.
+    recovered: Vec<crate::record::script::Recovered>,
 }
 
 struct Daemon {
@@ -106,6 +109,9 @@ async fn run(udid: &str) -> Result<(), String> {
         .try_init();
 
     let dir = crate::paths::ensure_state_dir().map_err(|e| format!("{}: {e}", crate::paths::state_dir().display()))?;
+    // Held for the daemon's life: one daemon per phone owns its socket and
+    // its script-recording draft.
+    let _lock = lock_phone(&dir, udid).await?;
     let ep = Endpoint::in_dir(&dir, udid);
     if crate::client::connect(&ep).await.is_ok() {
         return Err(format!("a daemon for {udid} is already running"));
@@ -115,6 +121,10 @@ async fn run(udid: &str) -> Result<(), String> {
     let _ = std::fs::write(&ep.pid, std::process::id().to_string());
     let stamp = crate::build::stamp();
     log::line(&format!("daemon for {udid} listening, build {stamp}"));
+    // A script recording an earlier daemon left behind is published before
+    // any command is taken (scripting.md §1.7).
+    let recovered =
+        crate::record::script::recover(udid, &crate::paths::record_script_dir(), &crate::paths::scripts_dir());
 
     let daemon = Arc::new(Daemon {
         udid: udid.to_string(),
@@ -122,19 +132,50 @@ async fn run(udid: &str) -> Result<(), String> {
         config,
         debug: crate::env::debug(),
         ep,
-        state: Mutex::new(State { ctx: None }),
+        state: Mutex::new(State { ctx: None, recovered }),
         last: std::sync::Mutex::new(Instant::now()),
         exit: Notify::new(),
     });
 
     let housekeeping = tokio::spawn(housekeeping(daemon.clone()));
+    let watching = tokio::spawn(watch_script_recording(daemon.clone()));
     let accept = accept_loop(listener, daemon.clone());
     tokio::select! {
         _ = accept => {}
         _ = daemon.exit.notified() => {}
     }
     housekeeping.abort();
+    watching.abort();
     daemon.cleanup_files();
+    Ok(())
+}
+
+/// Take `<state dir>/<udid>.lock` (an exclusive lock, released when the
+/// process ends), waiting up to 5 s for a daemon that is stopping.
+#[cfg(unix)]
+async fn lock_phone(dir: &std::path::Path, udid: &str) -> Result<std::fs::File, String> {
+    use std::os::fd::AsRawFd;
+    let path = dir.join(format!("{udid}.lock"));
+    let file = crate::paths::private_options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    for _ in 0..50 {
+        // SAFETY: the descriptor belongs to `file`, open for this call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(file);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(format!("a daemon for {udid} is already running"))
+}
+
+/// Windows: the first pipe instance (`bind`) is the phone's one daemon.
+#[cfg(windows)]
+async fn lock_phone(_dir: &std::path::Path, _udid: &str) -> Result<(), String> {
     Ok(())
 }
 
@@ -320,10 +361,13 @@ fn ms(since: Instant) -> u64 {
 
 /// Make the phone context on first use (the phone is not contacted here).
 fn ctx_of<'a>(daemon: &Daemon, state: &'a mut State) -> &'a mut Ctx {
+    let recovered = &mut state.recovered;
     state.ctx.get_or_insert_with(|| {
         let link = real_link(&daemon.udid, daemon.config.clone());
         let session = crate::device::session::Session::new(link, daemon.config.clone());
-        Ctx::new(daemon.udid.clone(), daemon.config.clone(), session)
+        let mut ctx = Ctx::new(daemon.udid.clone(), daemon.config.clone(), session);
+        ctx.script_recorder.add_recovered(std::mem::take(recovered));
+        ctx
     })
 }
 
@@ -436,9 +480,41 @@ async fn housekeeping(daemon: Arc<Daemon>) {
     }
 }
 
+/// While a script recording runs, read the phone every poll period between
+/// commands (a command in flight is never waited for).
+async fn watch_script_recording(daemon: Arc<Daemon>) {
+    let mut every = tokio::time::interval(crate::record::script::POLL);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        let Ok(mut state) = daemon.state.try_lock() else { continue };
+        if let Some(ctx) = state.ctx.as_mut()
+            && ctx.script_recording()
+        {
+            let budget = Duration::from_secs(crate::registry::DEFAULT_BUDGET_SECS);
+            if tokio::time::timeout(budget, ctx.poll_script_recording()).await.is_err() {
+                ctx.session.reset("a script recording read did not finish in time").await;
+                ctx.after_reset().await;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn one_daemon_per_phone_holds_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = lock_phone(dir.path(), "PHONE").await.unwrap();
+        let e = lock_phone(dir.path(), "PHONE").await.unwrap_err();
+        assert!(e.contains("already running"), "{e}");
+        assert!(lock_phone(dir.path(), "OTHER").await.is_ok());
+        drop(held);
+        assert!(lock_phone(dir.path(), "PHONE").await.is_ok());
+    }
 
     #[test]
     fn idle_floor_and_hold() {

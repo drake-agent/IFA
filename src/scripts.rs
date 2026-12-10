@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
+use crate::ctx::Ctx;
+use crate::i18n::t;
 use crate::reply::{Fail, Fields, Res};
 
 pub struct Saved {
@@ -23,7 +25,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
 
 /// The folder personal scripts live in.
 pub fn personal_dir() -> PathBuf {
-    crate::paths::config_dir().join("scripts")
+    crate::paths::scripts_dir()
 }
 
 pub fn list() -> Vec<Saved> {
@@ -63,7 +65,7 @@ pub fn description(code: &str) -> String {
     }
 }
 
-fn file_like(name: &str) -> bool {
+pub(crate) fn file_like(name: &str) -> bool {
     name.is_empty() || name.ends_with(".js") || name.starts_with('.') || name.contains(['/', '\\', ':', '\0'])
 }
 
@@ -136,6 +138,130 @@ pub fn load_in(dir: &Path, name: &str) -> Res<Saved> {
         &format!("저장된 스크립트는 `ifa scripts` 로 볼 수 있습니다. 개인 스크립트는 {} 에 둡니다.", folder.display()),
         &format!("List saved scripts with `ifa scripts`. Personal scripts live in {}.", folder.display()),
     )))
+}
+
+// ---- `record_script`: a person's flow saved as a script (§1.7) ----
+
+/// The keys `record_script` takes.
+pub const RECORD_ARGS: &[&str] = &["action", "name"];
+
+enum RecordReq {
+    Start(Option<String>),
+    Stop(Option<String>),
+    Status,
+}
+
+fn record_parse(args: &Value) -> Res<RecordReq> {
+    let m = crate::actions::strict("record_script", args, RECORD_ARGS)?;
+    let action = match m.get("action").filter(|v| !v.is_null()) {
+        None => return Err(Fail::invalid("record_script needs an action: start, stop or status")),
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+    };
+    let name = match m.get("name").filter(|v| !v.is_null()) {
+        None => None,
+        Some(Value::String(s)) => Some(new_name(s)?),
+        Some(_) => return Err(Fail::invalid("`name` takes the name of a saved script")),
+    };
+    match action.as_str() {
+        "start" => Ok(RecordReq::Start(name)),
+        "stop" => Ok(RecordReq::Stop(name)),
+        "status" => Ok(RecordReq::Status),
+        _ => Err(Fail::invalid(format!("unknown record_script action `{action}` (start, stop, status)"))),
+    }
+}
+
+/// A name `ifa run` loads as a personal script, and not a built-in's.
+fn new_name(name: &str) -> Res<String> {
+    if file_like(name) || name.trim() != name || name.chars().any(char::is_control) {
+        return Err(Fail::invalid(format!("\"{name}\" cannot be the name of a saved script")).hint(t(
+            "슬래시, `.js`, 앞의 점, 앞뒤 공백 없이 이름만 주세요.",
+            "Give a plain name: no slashes, no `.js`, no leading dot, no surrounding spaces.",
+        )));
+    }
+    if BUILTINS.iter().any(|(n, _)| *n == name) {
+        return Err(Fail::invalid(format!("\"{name}\" is the name of a built-in script"))
+            .hint(t("다른 이름을 주세요.", "Give another name.")));
+    }
+    Ok(name.to_string())
+}
+
+/// The `record_script` command: its script goes to the personal folder.
+pub async fn record(ctx: &mut Ctx, args: Value) -> Res<Fields> {
+    record_in(ctx, args, &personal_dir()).await
+}
+
+pub(crate) async fn record_in(ctx: &mut Ctx, args: Value, dir: &Path) -> Res<Fields> {
+    let result = record_run(ctx, args, dir).await;
+    // Recordings a daemon left behind and recovery published (or could not)
+    // are told once, by whichever call comes next.
+    let recovered = ctx.script_recorder.take_recovered();
+    if recovered.is_empty() {
+        return result;
+    }
+    let list: Vec<Value> = recovered
+        .iter()
+        .map(|r| match &r.error {
+            None => json!({"path": r.path.to_string_lossy()}),
+            Some(e) => json!({"path": r.path.to_string_lossy(), "error": e}),
+        })
+        .collect();
+    match result {
+        Ok(mut f) => {
+            f.insert("recovered".into(), Value::Array(list));
+            Ok(f)
+        }
+        Err(e) => Err(e.with("recovered", Value::Array(list))),
+    }
+}
+
+async fn record_run(ctx: &mut Ctx, args: Value, dir: &Path) -> Res<Fields> {
+    use crate::record::script::{exists, taken};
+    let rec = &mut ctx.script_recorder;
+    match record_parse(&args)? {
+        RecordReq::Start(name) => {
+            rec.check_free()?;
+            if let Some(n) = &name
+                && exists(dir, n)
+            {
+                return Err(taken(dir, n));
+            }
+            let shown = rec.start(&mut ctx.session, name.clone(), dir).await?;
+            let mut f = Fields::new();
+            f.insert("state".into(), json!("recording"));
+            if let Some(n) = name {
+                f.insert("name".into(), json!(n));
+            }
+            f.insert("screen".into(), json!(shown));
+            Ok(f)
+        }
+        RecordReq::Stop(name) => {
+            let saved = rec.save(&mut ctx.session, name).await?;
+            let mut f = Fields::new();
+            f.insert("path".into(), json!(saved.path.to_string_lossy()));
+            f.insert("name".into(), json!(saved.name));
+            f.insert("known_steps".into(), json!(saved.known));
+            f.insert("unknown_steps".into(), json!(saved.unknown));
+            f.insert("skipped_steps".into(), json!(saved.skipped));
+            Ok(f)
+        }
+        RecordReq::Status => {
+            let mut f = Fields::new();
+            match rec.status()? {
+                None => {
+                    f.insert("state".into(), json!("idle"));
+                }
+                Some((name, steps)) => {
+                    f.insert("state".into(), json!("recording"));
+                    if let Some(n) = name {
+                        f.insert("name".into(), json!(n));
+                    }
+                    f.insert("steps".into(), json!(steps));
+                }
+            }
+            Ok(f)
+        }
+    }
 }
 
 #[cfg(test)]

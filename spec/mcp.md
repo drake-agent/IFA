@@ -127,14 +127,15 @@ One server can drive several iPhones at once.
 
 Canonical order (also the `tools/list` order): `ifa_devices`, `ifa_connect`, `ifa_read`, `ifa_find`, `ifa_tap`, `ifa_swipe`,
 `ifa_pinch`, `ifa_scroll`, `ifa_type`, `ifa_key`, `ifa_button`, `ifa_launch`, `ifa_apps`, `ifa_dnd`, `ifa_syslog`,
-`ifa_screenshot`, `ifa_record`, `ifa_batch`, `ifa_script`, `ifa_run`, `ifa_scripts`, `ifa_doctor`.
+`ifa_screenshot`, `ifa_record`, `ifa_record_script`, `ifa_batch`, `ifa_script`, `ifa_run`, `ifa_scripts`,
+`ifa_doctor`.
 
 Every input schema is `{"type": "object", "properties": ..., "required": [...], "additionalProperties": false}`. A
 selector-typed property has `"type": ["string", "object"]` (a selector string or a structured selector object, see
 `scripting.md`). The server does not validate against the schema itself; the daemon's argument parsing rejects unknown
 keys and wrong types with `invalid_argument` / `not_sent` for read, find, tap, swipe, pinch, scroll, type, key, button,
-launch and dnd. The argument parsing of syslog, record and doctor is specified in `syslog.md`, `media.md` and
-`cli.md`.
+launch and dnd. The argument parsing of syslog, record, record_script and doctor is specified in `syslog.md`,
+`media.md`, `scripting.md` §1.7 and `cli.md`.
 
 | Tool | Required | Inputs and defaults | What it does | Success fields (besides `ok`, `outcome`, `elapsed_ms`) |
 |---|---|---|---|---|
@@ -155,6 +156,7 @@ launch and dnd. The argument parsing of syslog, record and doctor is specified i
 | `ifa_syslog` | `action` | `action` start/read/stop/status; start: `app` [string], `process` [string], `pid` int, `level` debug/info/notice/error/fault, `buffer_entries` 1..1000000 default 100000, `buffer_mb` 1..1024 default 64, `output` absolute path, `max_mb` 1..4096 default 64 (with `output`); read: `after` int (cursor), `grep` regex, `max` default 50, at most 1000; stop: `grep`, `max` | Background log capture. | `syslog.md` |
 | `ifa_screenshot` | `path` | `path` (made absolute by the server) | PNG to a file on the computer. | `path`, `bytes` (see `media.md`) |
 | `ifa_record` | `action` | `action` start/stop/status; start: `path` absolute (default: in ifa's state directory), `display` int | Screen recording to MP4. | `media.md` (stop: `path`, `duration_s`, `frames`, `lost_packets`, `first_loss_s`?, `packets_lost` warning?) |
+| `ifa_record_script` | `action` | `action` start/stop/status; `name` (a saved script's name; start or stop, default `recorded-<time>`) | Watch a person use the phone and save the flow as a saved script for `ifa_run` (`scripting.md` §1.7). Any client of the same daemon may stop it. | start: `state`, `name`?, `screen`; status: `state` (`recording`/`idle`), `name`?, `steps`?; stop: `path`, `name`, `known_steps`, `unknown_steps`, `skipped_steps` |
 | `ifa_batch` | `steps` | `steps` array of step objects | Run steps in order; stop at the first failure (`scripting.md` "Batch steps"). | `steps`, `outputs` |
 | `ifa_script` | `code` | `code` string (function body), `args` object | Run JavaScript (`scripting.md`). | `outputs`, `logs`, `calls`, `inputs_sent`, `recording`? |
 | `ifa_run` | `name` | `name`, `args` object | Run a saved script by name. Same result as `ifa_script` plus `script`, `source`. | as `ifa_script` |
@@ -280,3 +282,5 @@ REAL-PHONE: Control Center layout, labels and the 800 ms hold opening the list w
 31. Started with A and B and no default, then `udid = B` written to the config: a call without `udid` →
     `multiple_devices`; no daemon contacted.
 32. Two slow calls to A queued, stdin closed, then stdout closed: A's daemon gets only the first; exit 1.
+33. `ifa_record_script` schema requires `action` (enum `start, stop, status`) and has `name` and `udid` (strings); its call is forwarded
+    as daemon request `record_script` unchanged.

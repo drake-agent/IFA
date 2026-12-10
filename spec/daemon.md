@@ -237,7 +237,7 @@ Request payloads, screen contents and pairing records are never written to the l
 5. After replacing the `ifa` binary, `ifa read` stops the old daemon and the reply comes from a new pid.
 6. `{"build":<ok>,"cmd":"no_such_command"}` → `invalid_argument`, ``unknown command `no_such_command` ``.
 7. `debug_drop_tunnel` without `IFA_DEBUG=1` in the daemon's env → unknown command.
-8. The budget of each name equals `acceptance-data/daemon_budget.txt` line by line (25 lines, `no_such_command 90s`).
+8. The budget of each name equals `acceptance-data/daemon_budget.txt` line by line (26 lines, `no_such_command 90s`).
 9. A fake daemon that reads one request and closes: the CLI prints `daemon_connection_lost`, `unknown`, exit 2, and no
    second connection arrives within 100 ms.
 10. A fake daemon that never replies to `read`: after 190 s the CLI prints `daemon_timeout` with

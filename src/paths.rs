@@ -32,6 +32,17 @@ pub fn config_dir() -> PathBuf {
     }
 }
 
+/// The personal saved-scripts folder, `<config dir>/scripts`.
+pub fn scripts_dir() -> PathBuf {
+    config_dir().join("scripts")
+}
+
+/// Where a running script recording keeps its private draft,
+/// `<state dir>/record-script` (scripting.md §1.7).
+pub fn record_script_dir() -> PathBuf {
+    state_dir().join("record-script")
+}
+
 /// `<state dir>/<udid><suffix>`, e.g. `.sock`, `.pid`, `.log`.
 pub fn state_file(udid: &str, suffix: &str) -> PathBuf {
     state_dir().join(format!("{udid}{suffix}"))
@@ -109,6 +120,44 @@ pub fn write_atomic_private(target: &Path, bytes: &[u8]) -> std::io::Result<()> 
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+/// Make the names in `dir` durable (a rename or removal inside it survives
+/// a power loss). Windows has no folder handle to sync: nothing to do.
+pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
+/// Create `dir` (and its parents) if missing, syncing each parent a new
+/// folder was made in, so the new path survives a power loss.
+pub fn create_dir_synced(dir: &Path) -> std::io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        create_dir_synced(parent)?;
+    }
+    match std::fs::create_dir(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => return Ok(()),
+        // Something else is at that path: not a taken name.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(std::io::Error::other(format!("not a folder: {}", dir.display())));
+        }
+        Err(e) => return Err(e),
+    }
+    match dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => sync_dir(parent),
+        None => Ok(()),
+    }
 }
 
 /// Same, through a temp name `<file>.<uuid>.tmp` (the saved Wi-Fi address).

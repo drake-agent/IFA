@@ -2,6 +2,7 @@
 //! `screenshot` (media.md §1, §2; guard.md §3.1).
 
 mod report;
+pub mod script;
 pub mod start;
 mod task;
 
