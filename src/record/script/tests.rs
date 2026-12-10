@@ -78,7 +78,7 @@ fn rec_ctx(fake: &Fake, state: &Path) -> Ctx {
 
 /// The fake phone's draft in `state`.
 fn draft(state: &Path) -> PathBuf {
-    state.join("fake.draft")
+    state.join("FAKE.draft")
 }
 
 fn draft_text(state: &Path) -> String {
@@ -555,7 +555,7 @@ async fn every_settled_step_is_in_the_draft_and_recovered_after_a_kill() {
         // Nothing of it in the scripts folder; one draft, never a `.js` name.
         assert!(names(dir.path()).is_empty());
         assert!(crate::scripts::list_in(dir.path()).iter().all(|s| s.source.starts_with("builtin:")));
-        assert_eq!(names(state.path()), ["fake.draft"]);
+        assert_eq!(names(state.path()), ["FAKE.draft"]);
     }
     // Each step is in the draft once its screen settled (the second look).
     assert_eq!(taps, [0, 1, 1, 2]);
@@ -602,9 +602,7 @@ fn recovery_cases() {
     let dir = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let (d, st) = (dir.path(), state.path());
-    let put = |udid: &str, content: &str| {
-        std::fs::write(st.join(format!("{}.draft", udid.to_ascii_lowercase())), content).unwrap()
-    };
+    let put = |udid: &str, content: &str| std::fs::write(st.join(format!("{udid}.draft")), content).unwrap();
 
     // Published already (the draft not yet removed): only the draft goes.
     std::fs::write(d.join("done.js"), "// x\ntap(1);\n").unwrap();
@@ -633,7 +631,7 @@ fn recovery_cases() {
     put("FAKE", "empty\n");
     assert!(super::recover("FAKE", st, d).is_empty());
     put("FAKE", "marked\n// geheim-Wx42\n");
-    std::fs::write(st.join("fake.hidden"), "").unwrap();
+    std::fs::write(st.join("FAKE.hidden"), "").unwrap();
     assert!(super::recover("FAKE", st, d).is_empty());
     assert!(names(st).is_empty());
     assert_eq!(names(d).len(), 3);
@@ -641,7 +639,7 @@ fn recovery_cases() {
     // Another phone's draft (even one whose UDID starts with this one's) is left alone.
     put("FAKE-2", "other\n// o\n");
     assert!(super::recover("FAKE", st, d).is_empty());
-    assert_eq!(names(st), ["fake-2.draft"]);
+    assert_eq!(names(st), ["FAKE-2.draft"]);
     assert_eq!(super::recover("FAKE-2", st, d)[0].path, d.join("other.js"));
 
     // A scripts folder it cannot use: the draft stays (claimed) and is reported.
@@ -701,7 +699,7 @@ async fn a_failed_write_ends_the_recording_and_keeps_the_last_good_draft() {
     writable(state.path());
     assert!(!c.script_recorder.live(), "the recording ends at the failed write");
     assert_eq!(draft_text(state.path()), good, "the last good draft is kept");
-    assert_eq!(names(state.path()), ["fake.draft"], "no temp file is left");
+    assert_eq!(names(state.path()), ["FAKE.draft"], "no temp file is left");
     assert!(names(dir.path()).is_empty());
     // The next call tells it once: the path and the I/O error only.
     let e = command(&mut c, dir.path(), json!({"action": "stop"})).await.unwrap_err();
@@ -923,7 +921,7 @@ async fn a_short_value_hides_every_step_it_is_in() {
 fn a_recovery_cut_short_never_publishes_twice() {
     let dir = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
-    let claim = state.path().join(format!("fake-{}.claim", crate::paths::hex32()));
+    let claim = state.path().join(format!("FAKE-{}.claim", crate::paths::hex32()));
     std::fs::write(&claim, "\n// q\n").unwrap();
     let first = super::publish_claim(&claim, dir.path()).unwrap().unwrap();
     // The daemon dies before the claim is removed; the next start retries.
@@ -961,7 +959,7 @@ async fn a_publish_that_cannot_sync_is_still_published_once() {
     let r = r.unwrap();
     assert_eq!(r["name"], "first");
     assert!(!c.script_recorder.live(), "a second stop cannot make a second file");
-    assert_eq!(names(state.path()), ["fake.draft"], "the draft waits for a durable publish");
+    assert_eq!(names(state.path()), ["FAKE.draft"], "the draft waits for a durable publish");
     let rec = super::recover("FAKE", state.path(), &scripts);
     assert_eq!(rec, [super::Recovered { path: scripts.join("first.js"), error: None }]);
     assert_eq!(names(&scripts), ["first.js"]);
@@ -997,16 +995,6 @@ async fn status_reports_the_recording() {
     assert_eq!(r["state"], "idle");
 }
 
-#[test]
-fn one_draft_per_phone_whatever_the_udid_case() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir().unwrap();
-    std::fs::write(state.path().join("abc-1.draft"), "cased\n// c\n").unwrap();
-    let rec = super::recover("ABC-1", state.path(), dir.path());
-    assert_eq!(rec, [super::Recovered { path: dir.path().join("cased.js"), error: None }]);
-    assert!(names(state.path()).is_empty());
-}
-
 /// A value the last reading of `stop` shows in a field is hidden on disk
 /// before `stop` waits for anything else: a daemon killed while it lists
 /// the apps leaves no draft holding it.
@@ -1033,4 +1021,107 @@ async fn stop_hides_a_value_from_its_last_reading_before_listing_apps() {
     assert!(tokio::time::timeout(Duration::from_secs(1), stop).await.is_err(), "killed while listing apps");
     assert!(!draft_text(state.path()).contains("일반"), "{}", draft_text(state.path()));
     assert!(names(dir.path()).is_empty());
+}
+
+/// Unix mode `mode` on `dir`.
+#[cfg(unix)]
+fn mode(dir: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// A target already holding the draft's text removes the claim only once
+/// the scripts folder syncs; until then it stays, and no second copy is made.
+#[cfg(unix)]
+#[test]
+fn an_already_published_draft_stays_until_its_folder_syncs() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let (d, st) = (dir.path(), state.path());
+    std::fs::write(d.join("same.js"), "// t\n").unwrap();
+    std::fs::write(st.join("FAKE.draft"), "same\n// t\n").unwrap();
+    // Writable and searchable, not readable: the folder cannot be synced.
+    mode(d, 0o300);
+    if std::fs::File::open(d).is_ok() {
+        mode(d, 0o700);
+        eprintln!("skipped: this user opens unreadable folders");
+        return;
+    }
+    let rec = super::recover("FAKE", st, d);
+    mode(d, 0o700);
+    assert_eq!(rec, [super::Recovered { path: d.join("same.js"), error: None }]);
+    assert_eq!(names(st).len(), 1, "the claim stays");
+    assert_eq!(names(d), ["same.js"]);
+    assert_eq!(super::recover("FAKE", st, d), [super::Recovered { path: d.join("same.js"), error: None }]);
+    assert!(names(st).is_empty(), "removed once the folder synced");
+    assert_eq!(names(d), ["same.js"]);
+}
+
+/// Making a draft unpublishable counts only once its folder synced: the
+/// slot retries until then.
+#[cfg(unix)]
+#[test]
+fn a_scrub_is_retried_until_its_folder_syncs() {
+    let state = tempfile::tempdir().unwrap();
+    let st = state.path();
+    std::fs::write(st.join("FAKE.draft"), "x\n// geheim-Wx42\n").unwrap();
+    let mut slot = super::Slot::new("FAKE", st.to_path_buf());
+    slot.scrub = true;
+    mode(st, 0o300);
+    if std::fs::File::open(st).is_ok() {
+        mode(st, 0o700);
+        eprintln!("skipped: this user opens unreadable folders");
+        return;
+    }
+    slot.tick();
+    mode(st, 0o700);
+    assert!(names(st).is_empty(), "the draft is deleted");
+    assert!(slot.scrub, "not done before the folder synced");
+    slot.tick();
+    assert!(!slot.scrub);
+    assert!(super::recover("FAKE", st, tempfile::tempdir().unwrap().path()).is_empty());
+}
+
+/// A failed write judges what it must hide against the draft on disk: a
+/// bundle id written by a `stop` whose publish failed, then typed into a
+/// field, leaves no draft recovery would publish.
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn a_value_only_the_draft_on_disk_shows_is_hidden() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let blocked = dir.path().join("file");
+    std::fs::write(&blocked, "").unwrap();
+    let scripts = blocked.join("scripts");
+    let fake = phone(settings_home(), &[]);
+    let mut c = rec_ctx(&fake, state.path());
+    command(&mut c, &scripts, json!({"action": "start", "name": "b"})).await.unwrap();
+    // The publish fails; the final draft names the app by bundle id.
+    fake.with(|s| s.reads.push_back(Ok(settings_home())));
+    let e = command(&mut c, &scripts, json!({"action": "stop"})).await.unwrap_err();
+    assert_eq!(e.code, "write_failed");
+    assert!(c.script_recorder.live());
+    assert!(draft_text(state.path()).contains(SETTINGS));
+    // The bundle id is typed into a field; that write fails.
+    let mut typed = settings_home();
+    let mut f = el("f", "search_field", Some("검색"), (0.0, 150.0, 400.0, 44.0));
+    f.value = Some(SETTINGS.into());
+    typed.elements.push(f);
+    fake.with(|s| {
+        s.reads.push_back(Ok(typed.clone()));
+        s.reads.push_back(Ok(typed));
+    });
+    if !read_only(state.path()) {
+        eprintln!("skipped: this user writes read-only folders");
+        return;
+    }
+    for _ in 0..2 {
+        c.script_recorder.poll(&mut c.session, Duration::from_secs(60)).await;
+    }
+    writable(state.path());
+    c.tick().await;
+    assert!(!c.script_recorder.live());
+    let out = tempfile::tempdir().unwrap();
+    assert!(super::recover("FAKE", state.path(), out.path()).is_empty());
+    assert!(names(out.path()).is_empty(), "nothing published");
 }

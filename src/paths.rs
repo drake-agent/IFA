@@ -56,6 +56,8 @@ pub fn private_dir(dir: &Path) -> std::io::Result<()> {
 
 pub fn ensure_state_dir() -> std::io::Result<PathBuf> {
     let d = state_dir();
+    // Synced into its parents when new: a draft saved in it survives a power loss.
+    create_dir_synced(&d)?;
     private_dir(&d)?;
     Ok(d)
 }

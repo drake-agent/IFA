@@ -196,9 +196,7 @@ impl Slot {
     /// The slot of phone `udid`, its draft in `drafts` (nothing is touched
     /// on disk here).
     pub fn new(udid: &str, drafts: PathBuf) -> Slot {
-        // One draft per phone, whatever case the UDID was given in.
-        let udid = udid.to_ascii_lowercase();
-        Slot { udid, drafts, live: None, failed: None, scrub: false, recovered: Vec::new() }
+        Slot { udid: udid.to_string(), drafts, live: None, failed: None, scrub: false, recovered: Vec::new() }
     }
 
     /// `status`: the running recording's start name and settled step
@@ -397,7 +395,12 @@ impl Slot {
             }
             Err(e) => {
                 // Would the newest watch-list values have hidden anything?
-                let hides = !live.written.is_empty() && live.render_with(apps, &live.watch[..live.watched]).0 != text;
+                // Judged on the text on disk too: it was rendered with other
+                // app names than this write.
+                let new = &live.watch[live.watched..];
+                let hides = !live.written.is_empty()
+                    && (live.render_with(apps, &live.watch[..live.watched]).0 != text
+                        || infer::shows(draft_text(&live.written), new));
                 let hint = if hides {
                     t(
                         "기록은 끝났습니다. 입력한 값이 남지 않도록 이 기록은 버립니다.",
@@ -438,8 +441,8 @@ impl Slot {
             f.sync_all()
         };
         let marked = || crate::paths::write_atomic_private(&marker_path(&self.drafts, &self.udid), b"");
-        if gone || emptied().is_ok() || marked().is_ok() {
-            let _ = crate::paths::sync_dir(&self.drafts);
+        // Done only once the folder holding that change is synced.
+        if (gone || emptied().is_ok() || marked().is_ok()) && crate::paths::sync_dir(&self.drafts).is_ok() {
             crate::log::line(&format!("the dropped recording's draft is unpublishable: {}", draft.display()));
             self.scrub = false;
         }
@@ -496,7 +499,6 @@ fn is_claim_of(file: &str, udid: &str) -> bool {
 /// of the phone's daemon, before it takes any command (and before a new
 /// recording starts).
 pub fn recover(udid: &str, drafts: &Path, scripts: &Path) -> Vec<Recovered> {
-    let udid = &udid.to_ascii_lowercase();
     let mut out = Vec::new();
     let draft = draft_path(drafts, udid);
     let marker = marker_path(drafts, udid);
@@ -576,7 +578,10 @@ fn publish_claim(claim: &Path, scripts: &Path) -> std::io::Result<Option<Publish
         if !name.is_empty() {
             let target = script_path(scripts, &name);
             if std::fs::read(&target).is_ok_and(|now| now == text.as_bytes()) {
-                return Ok(Some(Published { path: target, durable: true }));
+                // Published before; the claim goes only once that file's
+                // folder is synced.
+                let durable = crate::paths::sync_dir(scripts).is_ok();
+                return Ok(Some(Published { path: target, durable }));
             }
             match publish_new(scripts, &name, text) {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}

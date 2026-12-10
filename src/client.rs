@@ -259,6 +259,7 @@ async fn connect_or_start(ep: &Endpoint) -> Res<Conn> {
 /// Start `<this exe> daemon --udid <udid>` detached, output to its log.
 fn spawn_daemon(ep: &Endpoint) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
+    crate::paths::create_dir_synced(&ep.dir)?;
     crate::paths::private_dir(&ep.dir)?;
     let log = crate::paths::open_private_append(&ep.log)?;
     let exe = std::env::current_exe()?;

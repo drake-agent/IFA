@@ -7,6 +7,7 @@ pub fn render(cmd: &str, v: &Value) -> String {
     let mut out = Vec::new();
     if v.get("ok") != Some(&Value::Bool(true)) {
         failure(v, &mut out);
+        recovered(v, &mut out);
         return out.join("\n");
     }
     match cmd {
@@ -22,7 +23,20 @@ pub fn render(cmd: &str, v: &Value) -> String {
         "syslog" => syslog(v, &mut out),
         _ => plain(cmd, v, &mut out),
     }
+    recovered(v, &mut out);
     out.join("\n")
+}
+
+/// Script recordings a daemon left behind (`record_script`'s `recovered`):
+/// one line each, the saved file or the draft kept with its error.
+fn recovered(v: &Value, out: &mut Vec<String>) {
+    for r in v.get("recovered").and_then(Value::as_array).into_iter().flatten() {
+        let path = s(r, "path").unwrap_or("");
+        match s(r, "error") {
+            None => out.push(format!("recovered  {path}")),
+            Some(e) => out.push(format!("not recovered  {path}: {e}")),
+        }
+    }
 }
 
 fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
@@ -375,6 +389,7 @@ const PLAIN_KEYS: &[(&str, bool)] = &[
     ("clipboard_restored", false),
     ("path", false),
     ("state", false),
+    ("steps", false),
     ("known_steps", false),
     ("unknown_steps", false),
     ("skipped_steps", false),
@@ -422,6 +437,23 @@ mod tests {
         assert_eq!(
             render("record_script", &v),
             "✓  path=/c/scripts/a.js  known_steps=3  unknown_steps=1  skipped_steps=0  9 ms"
+        );
+    }
+
+    #[test]
+    fn recovered_recordings_are_shown() {
+        let v = json!({"ok": true, "state": "idle", "elapsed_ms": 3,
+            "recovered": [{"path": "/c/scripts/r.js"}, {"path": "/s/x.claim", "error": "denied"}]});
+        assert_eq!(
+            render("record_script", &v),
+            "✓  state=idle  3 ms\nrecovered  /c/scripts/r.js\nnot recovered  /s/x.claim: denied"
+        );
+        let v = json!({"ok": false, "error": {"code": "no_recording", "message": "no script recording to stop"},
+            "recovered": [{"path": "/c/scripts/r.js"}]});
+        assert!(
+            render("record_script", &v).ends_with("\nrecovered  /c/scripts/r.js"),
+            "{}",
+            render("record_script", &v)
         );
     }
 

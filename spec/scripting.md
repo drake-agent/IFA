@@ -189,7 +189,7 @@ A person shows a flow once on the phone; ifa saves it as a saved script (§1.6) 
   steps so far) or `{state: "idle"}`; it reads nothing from the phone. Any client that reaches that phone's daemon may
   call `status` or `stop`; there is no per-caller ownership.
 - **Private draft.** While it runs, the recording is only a private draft in the daemon's state folder:
-  `<state dir>/record-script/<udid>.draft` (the UDID in lower case; folder 0700, file 0600; one per phone, a fixed short name that never ends
+  `<state dir>/record-script/<udid>.draft` (the UDID as given, like the daemon's socket; folder 0700, file 0600; one per phone, a fixed short name that never ends
   in `.js`), holding the name given at `start` (or none) on its first line and the script below it. Nothing of a
   running recording is in the scripts folder, so `ifa scripts` never lists it. Whenever the script it would hold
   changes (a settled step, or a new watch-list value that hides a written string), the daemon rebuilds the whole text
@@ -218,7 +218,7 @@ A person shows a flow once on the phone; ifa saves it as a saved script (§1.6) 
   name when free, else a `recorded-…` name, then removed. Recovery publishes only a non-empty, unmarked draft it could
   first take out of its place (renamed to a claim beside it); a `recorded-…` name is written into the claim before it
   is used, and a target already holding the draft's exact text means the publish was done, so only the draft is
-  removed (never a second copy). The daemon holds `<state dir>/<udid in lower case>.lock` for its life, so one daemon per phone
+  removed (never a second copy). The daemon holds `<state dir>/<udid>.lock` for its life, so one daemon per phone
   recovers and records. A draft that cannot be published stays in the state folder. The
   next `record_script` call on that phone (whatever it answers) carries `recovered: [{path}]` once: the published file,
   or the draft left behind with `error`.
