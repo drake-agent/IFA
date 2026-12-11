@@ -87,6 +87,8 @@ impl Scratch {
         for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR"] {
             cmd.env_remove(var);
         }
+        // Scratch git ignores the developer's own config (signing, global hooks).
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
         match fail_at {
             Some(f) => cmd.env("FAIL_AT", f),
             None => cmd.env_remove("FAIL_AT"),
@@ -196,6 +198,20 @@ fn broken_module_anywhere_fails_before_tests() {
     }
 }
 
+/// R1: a folder the file listing cannot read fails the check before any file is syntax-checked or tested.
+#[test]
+fn unreadable_folder_fails_before_tests() {
+    let s = Scratch::new();
+    let locked = s.root().join("app-api/locked");
+    fs::create_dir_all(&locked).unwrap();
+    fs::write(locked.join("hidden.mjs"), "SYNTAX_ERROR (\n").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let out = s.run(&["app-api"], None);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!out.status.success());
+    assert!(s.calls().is_empty(), "{:?}", s.calls());
+}
+
 /// A1/A3: the Node tests run against a fresh fleet state folder, never the inherited operator one, and it is removed
 /// afterwards.
 #[test]
@@ -295,7 +311,8 @@ fn linux_and_macos_jobs_run_the_rust_target() {
 fn app_api_job_keeps_its_setup_before_the_script() {
     let j = job("app-api");
     assert!(j.contains("runs-on: macos-latest"));
-    assert!(j.contains("node-version: 22"));
+    assert!(j.contains("actions/setup-node@v4\n        with:\n          node-version: 22"));
+    assert!(before(&j, "node-version: 22", "run: scripts/check.sh app-api"));
     assert!(before(&j, "brew install tesseract tesseract-lang", "run: scripts/check.sh app-api"));
     assert!(before(&j, "pip install --break-system-packages Pillow", "run: scripts/check.sh app-api"));
     assert!(!j.contains("run: node"), "app-api still runs node inline");

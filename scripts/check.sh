@@ -19,15 +19,19 @@ check_rust() {
 }
 
 check_app_api() {
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+
+  # List first, so a find error (an unreadable folder) fails the check instead of skipping files.
+  find app-api -name node_modules -prune -o -name '*.mjs' -type f -print0 > "$work/mjs"
   local file
   while IFS= read -r -d '' file; do
     node --check "$file"
-  done < <(find app-api -name node_modules -prune -o -name '*.mjs' -type f -print0)
+  done < "$work/mjs"
 
   # The tests start fleet managers; give them a fresh state folder so they never load or run an operator's jobs.
-  fleet_state=$(mktemp -d)
-  trap 'rm -rf "$fleet_state"' EXIT
-  IFA_FLEET_STATE_DIR="$fleet_state" node --test app-api/test/*.test.mjs
+  mkdir "$work/fleet"
+  IFA_FLEET_STATE_DIR="$work/fleet" node --test app-api/test/*.test.mjs
 }
 
 [ $# -le 1 ] || usage
