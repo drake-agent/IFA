@@ -208,6 +208,40 @@ fn dnd_check(ko: bool) -> Check {
     ))
 }
 
+/// The loaded `[[rules]]`: listed in the detail, with a warning for each
+/// rule or word that can never match. Not required: rules only refuse.
+fn rules_check(rules: &Result<crate::rules::Rules, String>, ko: bool) -> Check {
+    let rules = match rules {
+        Ok(r) => r,
+        Err(e) => {
+            return Check::new("app_rules", false, Status::Fail).detail(e.clone()).action(pick(
+                ko,
+                "config.toml의 [[rules]]를 고치세요. 이 상태로는 데몬이 시작되지 않습니다.",
+                "Fix [[rules]] in config.toml. The daemon does not start with it as it is.",
+            ));
+        }
+    };
+    if rules.is_empty() {
+        return Check::new("app_rules", false, Status::Info).detail("no [[rules]] loaded");
+    }
+    let listed: Vec<String> = rules.0.iter().map(|r| r.summary().to_string()).collect();
+    let mut warnings = Vec::new();
+    for r in &rules.0 {
+        let words = r.deny.iter().map(|e| ("deny", e)).chain(r.allow.iter().flatten().map(|e| ("allow", e)));
+        for (key, _) in words.filter(|(_, e)| e.is_empty_word()) {
+            warnings.push(format!("rule {}: an empty word in {key} never matches", r.index));
+        }
+        if let Some(why) = r.never_matches() {
+            warnings.push(format!("rule {}: {why}", r.index));
+        }
+    }
+    let detail = format!("{} rule(s): {}", rules.0.len(), listed.join("; "));
+    if warnings.is_empty() {
+        return Check::new("app_rules", false, Status::Info).detail(detail);
+    }
+    Check::new("app_rules", false, Status::Warn).detail(detail).action(warnings.join("; "))
+}
+
 /// The result fields from the ordered checks.
 fn result(udid: &str, connection: Option<&str>, checks: &[Check]) -> Fields {
     let failing: Vec<&str> = checks.iter().filter(|c| c.required && c.status != Status::Ok).map(|c| c.check).collect();
@@ -365,6 +399,7 @@ pub async fn run(ctx: &mut Ctx, args: Value) -> Res<Fields> {
         };
         checks.push(touch);
     }
+    checks.push(rules_check(&crate::rules::Rules::compile(&ctx.config.rules), ko));
     checks.push(auto_lock_check(ko));
     if crate::paths::state_file(&udid, ".dnd.json").exists() {
         checks.push(dnd_check(ko));

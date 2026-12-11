@@ -111,6 +111,8 @@ async fn run(udid: &str) -> Result<(), String> {
         return Err(format!("a daemon for {udid} is already running"));
     }
     let config = Arc::new(Config::load()?);
+    // A rule whose selector does not parse stops the daemon as a bad file does.
+    crate::rules::Rules::compile(&config.rules).map_err(|e| format!("{}: {e}", Config::path().display()))?;
     let listener = bind(&ep)?;
     let _ = std::fs::write(&ep.pid, std::process::id().to_string());
     let stamp = crate::build::stamp();

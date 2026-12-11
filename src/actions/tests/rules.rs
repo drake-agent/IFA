@@ -1,0 +1,333 @@
+//! guard.md §3 (app rules), through actions, the gate, batches and scripts.
+//! Bundle ids here are made up.
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+
+use super::{ctx_with, drag, field_screen, guarded, system, tap_at};
+use crate::actions;
+use crate::config::Config;
+use crate::ctx::Ctx;
+use crate::device::fake::{Fake, el, screen};
+use crate::model::gesture::Gesture;
+use crate::model::link::{AppEntry, Fresh};
+use crate::model::tree::Screen;
+use crate::registry::script_call;
+use crate::reply::{Fail, Fields, Outcome, Res};
+
+const NOTES: &str = "test.fixture.notes";
+const OTHER: &str = "test.fixture.other";
+
+/// A screen of the app `bundle`: Edit at the top, Delete at the bottom.
+fn notes(bundle: Option<&str>) -> Screen {
+    let mut s = screen(
+        "Notes",
+        400.0,
+        800.0,
+        vec![
+            el("e", "button", Some("Edit"), (0.0, 0.0, 400.0, 60.0)),
+            el("s", "button", Some("Share"), (0.0, 300.0, 400.0, 60.0)),
+            el("d", "button", Some("Delete"), (0.0, 700.0, 400.0, 60.0)),
+        ],
+    );
+    s.apps[0].bundle_id = bundle.map(String::from);
+    s
+}
+
+fn rules(text: &str) -> Config {
+    Config::parse(text).unwrap()
+}
+
+fn deny_delete(app: &str) -> Config {
+    rules(&format!("[[rules]]\napp = \"{app}\"\ndeny = [\"Delete\"]\n"))
+}
+
+fn refused(r: Res<Fields>) -> Fail {
+    let e = r.unwrap_err();
+    assert_eq!(e.code, "app_rule_refused", "{e:?}");
+    assert_eq!(e.outcome, Outcome::NotSent, "{e:?}");
+    e
+}
+
+fn ok(r: Res<()>) -> Res<Fields> {
+    r.map(|_| Fields::new())
+}
+
+#[tokio::test(start_paused = true)]
+async fn rules_deny_word_refuses_delete_in_that_app_only() {
+    let fake = Fake::showing(notes(Some(NOTES)));
+    let mut c = ctx_with(&fake, deny_delete(NOTES));
+    let e = refused(actions::tap(&mut c, json!({"target": "Delete"})).await);
+    assert_eq!(crate::reply::exit_code(&e.to_json(0)), 1);
+    assert_eq!(e.extra["app"], NOTES);
+    assert_eq!(e.extra["rule"]["index"], 0);
+    assert_eq!(e.extra["rule"]["app"], NOTES);
+    assert_eq!(e.extra["label"], "Delete");
+    assert_eq!(e.extra["element"]["id"], "d");
+    assert!(e.message.contains("app rule 0") && e.message.contains("deny \"Delete\""), "{}", e.message);
+    // By point too.
+    refused(actions::tap(&mut c, json!({"target": "200,730"})).await);
+    assert!(fake.gestures().is_empty());
+    // Other controls in the app, and Delete in another app, go out.
+    actions::tap(&mut c, json!({"target": "Edit", "no_wait": true})).await.unwrap();
+    let fake = Fake::showing(notes(Some(OTHER)));
+    let mut c = ctx_with(&fake, deny_delete(NOTES));
+    actions::tap(&mut c, json!({"target": "Delete", "no_wait": true})).await.unwrap();
+    assert_eq!(fake.gestures().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rules_deny_by_selector() {
+    let mut s = notes(Some(NOTES));
+    s.elements.push(el("t", "text", Some("Trash"), (0.0, 500.0, 400.0, 60.0)));
+    s.elements.push(el("tb", "button", Some("Trash"), (0.0, 600.0, 400.0, 60.0)));
+    let fake = Fake::showing(s);
+    let config = rules(&format!("[[rules]]\napp = \"{NOTES}\"\ndeny = [{{ label = \"Trash\", role = \"button\" }}]\n"));
+    let mut c = ctx_with(&fake, config);
+    let e = refused(actions::tap(&mut c, json!({"target": "200,630"})).await);
+    assert_eq!(e.extra["element"]["id"], "tb");
+    assert!(e.message.contains("{label=\"Trash\" role=button}"), "{}", e.message);
+    // The text with the same label is not a button: sent.
+    actions::tap(&mut c, json!({"target": "200,530", "no_wait": true})).await.unwrap();
+    assert_eq!(fake.gestures().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rules_allow_list() {
+    let fake = Fake::showing(notes(Some(NOTES)));
+    let mut c = ctx_with(&fake, rules(&format!("[[rules]]\napp = \"{NOTES}\"\nallow = [\"edit\"]\n")));
+    actions::tap(&mut c, json!({"target": "Edit", "no_wait": true})).await.unwrap();
+    let e = refused(actions::tap(&mut c, json!({"target": "Share"})).await);
+    assert!(e.message.contains("not in its allow list"), "{}", e.message);
+    assert_eq!(e.extra["label"], "Share");
+    assert_eq!(fake.gestures().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rules_read_only_app() {
+    let mut s = field_screen(Some(""));
+    s.apps[0].bundle_id = Some(NOTES.into());
+    s.apps[0].pid = 100;
+    s.elements.push(el("b", "button", Some("Edit"), (0.0, 700.0, 400.0, 60.0)));
+    let fake = Fake::showing(s);
+    let mut c = ctx_with(&fake, rules(&format!("[[rules]]\napp = \"{NOTES}\"\nmode = \"read-only\"\n")));
+    let e = refused(actions::tap(&mut c, json!({"target": "Edit"})).await);
+    assert!(e.message.contains("the app is read-only"), "{}", e.message);
+    refused(crate::typing::run(&mut c, json!({"text": "hi"})).await);
+    refused(actions::key(&mut c, json!({"key": "Return"})).await);
+    refused(actions::scroll(&mut c, json!({"direction": "down"})).await);
+    assert_eq!(fake.with(|s| (s.gestures.len(), s.key_presses.len(), s.clip_sets.len())), (0, 0, 0));
+    // Reading, a launch and a hardware button go out.
+    actions::read(&mut c, json!({})).await.unwrap();
+    actions::launch(&mut c, json!({"app": NOTES})).await.unwrap();
+    actions::button(&mut c, json!({"button": "home"})).await.unwrap();
+    assert_eq!(fake.with(|s| s.launches.len()), 1);
+    assert!(matches!(fake.gestures()[..], [Gesture::Button { .. }]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn rules_star_applies_to_every_app() {
+    for bundle in [NOTES, OTHER] {
+        let fake = Fake::showing(notes(Some(bundle)));
+        let mut c = ctx_with(&fake, deny_delete("*"));
+        let e = refused(actions::tap(&mut c, json!({"target": "Delete"})).await);
+        assert_eq!((e.extra["app"].as_str(), e.extra["rule"]["app"].as_str()), (Some(bundle), Some("*")));
+        actions::tap(&mut c, json!({"target": "Edit", "no_wait": true})).await.unwrap();
+        assert_eq!(fake.gestures().len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rules_hold_with_the_guard_off() {
+    let fake = Fake::showing(notes(Some(NOTES)));
+    let config = rules(&format!("[guard]\nenabled = false\n[[rules]]\napp = \"{NOTES}\"\ndeny = [\"Delete\"]\n"));
+    let mut c = ctx_with(&fake, config);
+    refused(actions::tap(&mut c, json!({"target": "200,730"})).await);
+    refused(actions::tap(&mut c, json!({"target": "Edit", "double": true})).await);
+    refused(ok(c.session.press(tap_at(f64::NAN, 10.0)).await));
+    assert!(fake.gestures().is_empty());
+    actions::tap(&mut c, json!({"target": "Edit", "no_wait": true})).await.unwrap();
+    assert_eq!(fake.gestures().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rules_resolve_the_app_by_installed_name() {
+    let entry =
+        |bundle: &str| AppEntry { bundle_identifier: bundle.into(), name: "Notes".into(), ..Default::default() };
+    let fake = Fake::showing(notes(None));
+    fake.with(|s| s.apps = vec![entry(NOTES)]);
+    let mut c = ctx_with(&fake, deny_delete(NOTES));
+    let e = refused(actions::tap(&mut c, json!({"target": "Delete"})).await);
+    assert_eq!(e.extra["app"], NOTES);
+    // An app installed since with the same name: the list is asked anew, so the name no longer tells.
+    fake.with(|s| s.apps.push(entry(OTHER)));
+    let e = refused(actions::tap(&mut c, json!({"target": "Edit"})).await);
+    assert!(e.message.contains("cannot tell which app is in front"), "{}", e.message);
+    // A list that cannot be had does not tell either.
+    fake.with(|s| {
+        s.apps = vec![entry(OTHER)];
+        s.fail_app_list = Some(Fail::not_sent(crate::codes::APPS_FAILED, "gone"));
+    });
+    let e = refused(actions::tap(&mut c, json!({"target": "Edit"})).await);
+    assert!(e.message.contains("cannot tell which app is in front"), "{}", e.message);
+    assert!(fake.gestures().is_empty());
+    // A name two apps share, or one no app has, does not tell the app.
+    for apps in [vec![entry(NOTES), entry(OTHER)], vec![]] {
+        let fake = Fake::showing(notes(None));
+        fake.with(|s| s.apps = apps);
+        let mut c = ctx_with(&fake, deny_delete(NOTES));
+        let e = refused(actions::tap(&mut c, json!({"target": "Edit"})).await);
+        assert!(e.message.contains("cannot tell which app is in front"), "{}", e.message);
+        assert!(fake.gestures().is_empty());
+    }
+    // The other app by name: sent.
+    let fake = Fake::showing(notes(None));
+    fake.with(|s| s.apps = vec![entry(OTHER)]);
+    let mut c = ctx_with(&fake, deny_delete(NOTES));
+    actions::tap(&mut c, json!({"target": "Delete", "no_wait": true})).await.unwrap();
+    assert_eq!(fake.gestures().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rules_drag_starting_on_a_denied_control() {
+    let fake = Fake::showing(notes(Some(NOTES)));
+    let mut c = ctx_with(&fake, deny_delete(NOTES));
+    let e = refused(ok(c.session.press(drag((200.0, 730.0), (200.0, 200.0))).await));
+    assert_eq!(e.extra["label"], "Delete");
+    c.session.press(drag((200.0, 200.0), (200.0, 600.0))).await.unwrap();
+    assert_eq!(fake.gestures().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rules_refuse_on_an_unreadable_screen() {
+    // The guard lets one blind touch close a system panel; a rule cannot
+    // judge it.
+    let fake = Fake::showing(system(screen("x", 400.0, 800.0, vec![])));
+    let mut c = ctx_with(&fake, deny_delete(NOTES));
+    c.session.reading(Fresh::Force, false, Default::default()).await.unwrap();
+    fake.with(|s| {
+        s.current = None;
+        s.changed = true;
+    });
+    let e = refused(ok(c.session.press(tap_at(10.0, 10.0)).await));
+    assert!(e.message.contains("cannot read"), "{}", e.message);
+    // With the guard off the rule reads for itself.
+    let fake = Fake::new();
+    let config = rules(&format!("[guard]\nenabled = false\n[[rules]]\napp = \"{NOTES}\"\ndeny = [\"Delete\"]\n"));
+    let mut c = ctx_with(&fake, config);
+    refused(ok(c.session.press(tap_at(10.0, 10.0)).await));
+    assert!(fake.gestures().is_empty());
+    // Without rules nothing changes: the guard-off touch goes out unread.
+    let fake = Fake::new();
+    let mut c = ctx_with(&fake, rules("[guard]\nenabled = false\nrules = []\n"));
+    c.session.press(tap_at(10.0, 10.0)).await.unwrap();
+    assert_eq!((fake.gestures().len(), fake.with(|s| s.phone_reads)), (1, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn rules_never_let_through_what_the_guard_refuses() {
+    let mut s = notes(Some(NOTES));
+    s.elements.push(el("m", "button", Some("송금"), (0.0, 400.0, 400.0, 60.0)));
+    let fake = Fake::showing(s);
+    let mut c = ctx_with(&fake, rules(&format!("[[rules]]\napp = \"{NOTES}\"\nallow = [\"송금\"]\n")));
+    guarded(actions::tap(&mut c, json!({"target": "송금"})).await);
+    assert!(fake.gestures().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn rules_typing_and_return_judge_the_focused_field() {
+    let mut s = field_screen(Some(""));
+    s.apps[0].bundle_id = Some(NOTES.into());
+    s.elements.push(el("d", "button", Some("Delete"), (0.0, 700.0, 400.0, 60.0)));
+    let fake = Fake::showing(s.clone());
+    // Typing into an allowed field goes out; Return beside Delete does not.
+    let mut c = ctx_with(&fake, deny_delete(NOTES));
+    actions::key(&mut c, json!({"key": "a"})).await.unwrap();
+    let e = refused(actions::key(&mut c, json!({"key": "Return"})).await);
+    assert!(e.message.contains("submitting while denied \"Delete\""), "{}", e.message);
+    // A field that is not allowed takes no text.
+    let fake = Fake::showing(s.clone());
+    let mut c = ctx_with(&fake, rules(&format!("[[rules]]\napp = \"{NOTES}\"\nallow = [\"Title\"]\n")));
+    let e = refused(actions::key(&mut c, json!({"key": "a"})).await);
+    assert_eq!(e.extra["label"], "검색");
+    assert_eq!(fake.with(|s| s.key_presses.len()), 0);
+    // A key tapped on the on-screen keyboard types into the focused field too.
+    s.elements.push(el("k", "key", Some("a"), (0.0, 600.0, 40.0, 40.0)));
+    let fake = Fake::showing(s.clone());
+    let mut c = ctx_with(&fake, deny_delete(NOTES));
+    actions::tap(&mut c, json!({"target": "label=a role=key", "no_wait": true})).await.unwrap();
+    assert_eq!(fake.gestures().len(), 1);
+    for rule in ["deny = [{ role = \"text_field\" }]", "allow = [\"Title\"]"] {
+        let fake = Fake::showing(s.clone());
+        let mut c = ctx_with(&fake, rules(&format!("[[rules]]\napp = \"{NOTES}\"\n{rule}\n")));
+        let e = refused(actions::tap(&mut c, json!({"target": "label=a role=key"})).await);
+        assert_eq!(e.extra["label"], "검색", "{rule}");
+        assert!(fake.gestures().is_empty(), "{rule}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rules_a_broken_selector_refuses_everything() {
+    let fake = Fake::showing(notes(Some(NOTES)));
+    let mut c = ctx_with(&fake, rules("[[rules]]\napp = \"a\"\ndeny = [{ label_regex = \"(\" }]\n"));
+    let e = refused(actions::tap(&mut c, json!({"target": "Edit"})).await);
+    assert!(e.message.contains("failed to load: rules[0].deny[0]"), "{}", e.message);
+    assert!(fake.gestures().is_empty());
+}
+
+/// Batch and script calls straight on a context, as the daemon runs them.
+struct Direct<'a>(&'a mut Ctx);
+
+#[async_trait]
+impl crate::script::Calls for Direct<'_> {
+    async fn call(&mut self, cmd: &str, args: Value) -> Value {
+        crate::reply::envelope(script_call(self.0, cmd, args).await, 0)
+    }
+    async fn front_apps(&mut self) -> Result<(Vec<i64>, Vec<String>, Value), Value> {
+        crate::ctx::front_apps(self.0).await.map_err(|f| f.to_json(0))
+    }
+    async fn end_recording(&mut self, _reason: &str) -> Value {
+        Value::Null
+    }
+    async fn reset(&mut self, _reason: &str) {}
+}
+
+#[tokio::test(start_paused = true)]
+async fn rules_batch_stops_at_the_denied_step() {
+    let fake = Fake::showing(notes(Some(NOTES)));
+    let mut c = ctx_with(&fake, deny_delete(NOTES));
+    let steps = json!({"steps": [{"tap": "Delete"}, {"tap": "Edit"}]});
+    let e = crate::batch::run(steps, &mut Direct(&mut c)).await.unwrap_err();
+    assert_eq!(e.code, "step_failed");
+    assert_eq!(e.extra["reason"]["code"], "app_rule_refused");
+    assert_eq!(e.extra["failed_step"]["index"], 1);
+    assert!(fake.gestures().is_empty());
+
+    refused(script_call(&mut c, "tap", json!({"target": "Delete"})).await);
+    assert!(fake.gestures().is_empty());
+}
+
+// Scripts run on a thread of their own with a real time limit, so this one
+// runs on real time.
+#[tokio::test]
+async fn rules_script_denied_call_fails() {
+    let fake = Fake::showing(notes(Some(NOTES)));
+    let mut c = ctx_with(&fake, deny_delete(NOTES));
+    let limits = || crate::script::Limits { timeout_secs: 20, memory_mb: 64 };
+    let code = "try { tap('Delete'); return 'sent' } catch (e) { return e.code }";
+    let f = crate::script::run(json!({"code": code}), limits(), &mut Direct(&mut c)).await.unwrap();
+    assert_eq!(f["outputs"]["result"], "app_rule_refused", "{f:?}");
+    let e = crate::script::run(json!({"code": "tap('Delete')"}), limits(), &mut Direct(&mut c)).await.unwrap_err();
+    assert_eq!((e.code.as_str(), &e.extra["reason"]["code"]), ("script_failed", &json!("app_rule_refused")));
+    assert!(fake.gestures().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn rules_none_or_empty_gate_as_before() {
+    for config in [Config::default(), rules("rules = []")] {
+        let fake = Fake::showing(notes(None));
+        let mut c = ctx_with(&fake, config);
+        actions::tap(&mut c, json!({"target": "Delete", "no_wait": true})).await.unwrap();
+        assert_eq!(fake.gestures().len(), 1);
+    }
+}

@@ -21,7 +21,7 @@ const LAYERS: &[(&str, &[&str])] = &[
     ("context", &["ctx"]),
     ("streams", &["syslog", "record", "view"]),
     ("device", &["device", "video", "ddi"]),
-    ("reading", &["ax", "selector", "geometry", "guard", "keys"]),
+    ("reading", &["ax", "selector", "geometry", "guard", "rules", "keys"]),
     ("model", &["model"]),
     ("transport", &["usbmux", "route", "addr", "wireless"]),
     ("base", &["build", "reply", "codes", "config", "env", "log", "paths", "i18n", "events", "clock"]),

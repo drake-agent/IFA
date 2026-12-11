@@ -47,6 +47,8 @@ pub struct Session {
     pub changed_at: Option<Instant>,
     /// Only for links that keep no list of their own (`Link::caches_apps`).
     apps: AppCache,
+    /// `config.rules` compiled; why not, when a selector there fails.
+    pub(super) rules: Result<Arc<crate::rules::Rules>, String>,
 }
 
 /// What a paste left on the clipboard: what it held before and the text put
@@ -60,7 +62,16 @@ pub struct Pasted {
 impl Session {
     /// A session over a link. Nothing is sent to the phone here.
     pub fn new(link: Box<dyn Link>, config: Arc<Config>) -> Session {
-        Session { link, config, guard_system_seen: None, known: None, changed_at: None, apps: AppCache::default() }
+        let rules = crate::rules::Rules::compile(&config.rules).map(Arc::new);
+        Session {
+            link,
+            config,
+            guard_system_seen: None,
+            known: None,
+            changed_at: None,
+            apps: AppCache::default(),
+            rules,
+        }
     }
 
     // ---- readings ----

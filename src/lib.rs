@@ -10,7 +10,7 @@
 //! connect, scripts) → context (ctx: what a daemon holds for its phone) →
 //! streams (syslog, record, view) → device (device: the session, the input gate
 //! and the phones; video, ddi) → reading (ax, selector, geometry, guard,
-//! keys) → model (display, gesture, link, tree) → transport (usbmux, route,
+//! rules, keys) → model (display, gesture, link, tree) → transport (usbmux, route,
 //! addr, wireless) → base (reply, codes, config, env, log, paths, i18n,
 //! clock, events, build).
 
@@ -44,6 +44,7 @@ pub mod ax;
 pub mod geometry;
 pub mod guard;
 pub mod keys;
+pub mod rules;
 pub mod selector;
 
 // device

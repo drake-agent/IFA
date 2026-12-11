@@ -41,6 +41,9 @@ A refusal sends nothing to the phone (outcome `not_sent`), except where a list o
 
 If `[guard] enabled = false`, the gate passes everything; the screen is not even read for the guard.
 
+The same gate also judges the person's own app rules (`[[rules]]`, §1.12) right after the money guard. They
+hold whether the guard is on or off.
+
 ### 1.2 What decides a finance app
 
 The guard first decides whether the **app in front** is a finance app. The app in front is the first app of the
@@ -227,6 +230,84 @@ In `~/.config/ifa/config.toml` (`IFA_CONFIG_DIR` overrides the folder). All keys
 - The config is read when the daemon starts. A change takes effect on the next daemon (after `ifa stop`, or its idle
   exit). No CLI flag, env var, MCP argument, script value or batch step can turn the guard off or narrow it.
 
+### 1.12 App rules (`[[rules]]`)
+
+App rules are limits the person writes per app in `config.toml` (keys in `config-env.md` §1.1). Each rule names an
+app (`app`: a bundle id, or `*` for every app) and any of: `deny` (controls never pressed), `allow` (only these may be
+pressed) and `mode = "read-only"` (no touch, key or text at all). `src/rules.rs` holds the matching; where this text
+and it disagree, `src/rules.rs` wins.
+
+**Where they are judged.** In the one gate (§1.1), after the money guard passed the input, for: tap, long press,
+double tap, drag / swipe / scroll, pinch, `ifa key`, `ifa type` and Return after typing. Also with
+`[guard] enabled = false`. **Never judged:** hardware buttons and `ifa launch`. Reads and screenshots send no input,
+so rules never touch them; a read that scrolls the screen sends a drag, which is judged like any other.
+
+**Which app.** The front app's bundle id, else the one installed app whose name is exactly the shown name, looked up
+in a list of installed apps asked anew for each judged input. When any
+rule is loaded and the front app cannot be told this way (home screen, a system panel, two installed apps with that
+name), every judged input is refused: `it cannot tell which app is in front`. A rule applies when its `app` is `*` or
+equals the bundle id, ignoring case; there is no prefix match. Several rules may apply; all are checked in file order
+and the first one that refuses is reported.
+
+**Matching an element.** A word entry matches when, with whitespace removed and lowercased (NFC), it is a substring of
+the element's label, value or hint. A selector entry (an inline table in the selector form of `scripting.md` §3, e.g.
+`{ identifier = "delete-button" }`) matches the elements it finds on the screen. A rule whose selectors need
+identifiers makes the gate read the screen with identifiers; a reading without them refuses.
+
+**The checks.**
+
+| Input | Refused when |
+|---|---|
+| Any judged input, app read-only | Always: `the app is read-only` |
+| Double tap | Any rule applies (its second touch cannot be judged) |
+| Tap / long press / each pinch finger | At any of the 9 rounding points (§1.5): an element it presses matches `deny`; or, with `allow` set, the control it presses (the innermost control, else the smallest element) does not match `allow`; or it presses a submit key while a denied control is on screen |
+| Keyboard key tapped on screen (role `key`) | `deny` on the key itself, then as `ifa key` below (judged on the focused field, not the key) |
+| Drag that presses what it starts on (§1.6) | As a tap at its start |
+| Any other drag | The element or a control at its start matches `deny`. `allow` is not checked |
+| `ifa key`, `ifa type` | The focused field matches `deny`, or does not match `allow`. With no focused field shown, a rule with `deny` or `allow` refuses |
+| Return, Enter, Space; `ifa type` with submit | As typing, and also while any on-screen control matches `deny` (Return may press it) |
+
+`allow = []` lets nothing be pressed. `deny = []` and an empty word never match (doctor warns).
+
+**Fail closed.** These are refused with no rule named, message `ifa does not press this under the app rules: <why>`:
+a screen that cannot be read (`a touch on a screen ifa cannot read`; no blind exception), a point that is not a number,
+an aim on another display, a reading without the identifiers a selector needs, and rules that failed to load
+(`the [[rules]] in config.toml failed to load: rules[<i>].deny[<j>]: <reason>`).
+
+**The refusal.** The common failure envelope, outcome `not_sent`, exit code 1:
+
+```
+{ "ok": false,
+  "outcome": "not_sent",
+  "error": { "code": "app_rule_refused",
+             "message": "ifa does not press this: app rule 0 for `com.example.notes` in `com.example.notes`: deny \"Delete\" matched",
+             "hint": "<hint>" },
+  "app": "com.example.notes",
+  "rule": { "index": 0, "app": "com.example.notes", "deny": ["Delete"] },
+  "element": { "id", "role", "label"?, "value"?, "identifier"?, "frame"? },
+  "label": "Delete",
+  "elapsed_ms": <n> }
+```
+
+- `message`: `ifa does not press this: app rule <index> for `<rule app>` in `<front app>`: <what>`, where `<what>` is
+  one of `deny "<word>" matched`, `deny {<selector>} matched`, `not in its allow list`, `the app is read-only`,
+  `a double tap (its second touch cannot be checked)`, `typing where no focused field shows what it goes to`,
+  `submitting while denied <entry> is on screen`.
+- `rule`: the rule as loaded (`index` counts from 0 in file order; `deny`, `allow`, `mode` when set). `app`, `element`
+  and `label` appear when known.
+- `hint`, by UI language:
+  - en: `App rules are limits the user wrote in [[rules]] in config.toml. Nothing was sent. Hand over to the user.`
+  - ko: `앱 규칙은 사용자가 config.toml의 [[rules]]에 직접 적은 제한입니다. 이 입력은 보내지 않았습니다. 사용자에게 넘기세요.`
+- A list of taps cut short, `ifa type` with submit refused after the paste, MCP and scripts behave as in §1.8 and §1.10,
+  with code `app_rule_refused`. A batch fails at the refused step and sends no later step; a refused JS call throws
+  with code `app_rule_refused`.
+- A scroll by drag that is refused at its first start tries the shifted starts, as for `guarded_action`.
+
+**Loading.** A rule of the wrong shape (unknown key, empty `app`, wrong type, a mode other than `read-only`) fails
+config loading with `<config path>: <reason>`. A selector that does not parse fails daemon start with
+`<config path>: rules[<i>].deny[<j>]: <reason>`. `ifa doctor` lists the loaded rules in its `app_rules` check and
+warns about rules that can never refuse anything.
+
 ---
 
 ## 2. Private files
@@ -370,3 +451,15 @@ Guard unit behaviour: every test in `src/guard/tests.rs` passes. Then:
     unchanged. A new report file is 0600.
 35. REAL-PHONE: on a real banking app (e.g. Toss), `ifa read` and vertical scroll work; tapping `송금`, a keypad digit,
     or `확인` is refused and nothing changes on the phone.
+36. `[[rules]] app = "com.example.notes", deny = ["Delete"]`: tap on `Delete` in that app → `app_rule_refused`,
+    outcome `not_sent`, exit 1, `rule.index` 0, `label` `Delete`, no touch sent; the same tap in another app → sent.
+    Same with `[guard] enabled = false`.
+37. `allow = [{ label = "Edit" }]` → `Edit` sent, `Share` refused `not in its allow list`. `mode = "read-only"` →
+    tap, drag, key and type refused; read, screenshot and launch work. `app = "*"` → applies in every app.
+38. Rules loaded, screen unreadable → refused, no blind exception. Front app has no bundle id and no installed app of
+    that name → `it cannot tell which app is in front`. `ifa button home` and `ifa launch` are never refused.
+39. A batch whose second step taps a denied control → fails at that step, later steps not sent. A JS `tap` on it
+    throws `app_rule_refused`.
+40. `[[rules]]` with an unknown key, an empty `app` or `mode = "rw"` → config load fails with the path; a selector
+    that does not parse → the daemon does not start, doctor shows `app_rules` failing.
+41. REAL-PHONE: in Notes, with `deny = ["Delete"]`, tapping Delete on a note the test made → refused, the note stays.
