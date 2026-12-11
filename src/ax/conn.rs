@@ -68,14 +68,36 @@ pub struct ConnTuning {
     pub blocking_parse: bool,
     /// `IFA_DUMP_DIR`.
     pub dump_dir: Option<PathBuf>,
+    /// The phone, put in front of dump file names so phones sharing one
+    /// `IFA_DUMP_DIR` keep their files apart. `None`: no phone known.
+    pub udid: Option<String>,
     /// `IFA_TRACE=1`.
     pub trace: bool,
 }
 
 impl ConnTuning {
-    /// The settings from the environment.
-    pub fn from_env() -> ConnTuning {
-        ConnTuning { blocking_parse: true, dump_dir: crate::env::dump_dir(), trace: crate::env::trace() }
+    /// The settings from the environment, for the phone `udid`.
+    pub fn from_env(udid: &str) -> ConnTuning {
+        ConnTuning {
+            blocking_parse: true,
+            dump_dir: crate::env::dump_dir(),
+            udid: Some(udid.to_string()),
+            trace: crate::env::trace(),
+        }
+    }
+
+    /// The folder and file-name prefix for raw payloads, or `None` for no
+    /// dumps. A phone id that is not a plain file-name part writes none.
+    fn dump_target(&self) -> Option<(PathBuf, String)> {
+        let dir = self.dump_dir.clone()?;
+        match self.udid.as_deref() {
+            None => Some((dir, String::new())),
+            Some(u) if crate::paths::valid_udid(u) => Some((dir, format!("{u}-"))),
+            Some(_) => {
+                crate::log::line("no raw payloads kept: the phone id is not a plain file name");
+                None
+            }
+        }
     }
 }
 
@@ -155,9 +177,9 @@ enum Waited<T> {
 }
 
 impl AxConn {
-    /// Take over the wire; the first request is sent at once.
-    pub fn new(wire: Box<dyn AxWire>) -> AxConn {
-        AxConn::with_tuning(wire, ConnTuning::from_env())
+    /// Take over the wire to the phone `udid`; the first request is sent at once.
+    pub fn new(wire: Box<dyn AxWire>, udid: &str) -> AxConn {
+        AxConn::with_tuning(wire, ConnTuning::from_env(udid))
     }
 
     pub fn with_tuning(wire: Box<dyn AxWire>, tuning: ConnTuning) -> AxConn {
@@ -461,9 +483,10 @@ async fn parse_task(
     tuning: ConnTuning,
 ) {
     let mut n: u64 = 0;
+    let dump = tuning.dump_target();
     while let Some((bytes, at)) = payloads.recv().await {
-        if let Some(dir) = &tuning.dump_dir {
-            let _ = std::fs::write(dir.join(format!("payload-{}.raw.bin", n % DUMP_RING)), &bytes);
+        if let Some((dir, prefix)) = &dump {
+            let _ = std::fs::write(dir.join(format!("{prefix}payload-{}.raw.bin", n % DUMP_RING)), &bytes);
         }
         let (bytes, parsed) = if tuning.blocking_parse {
             match tokio::task::spawn_blocking(move || {
@@ -480,9 +503,9 @@ async fn parse_task(
             (bytes, p)
         };
         if parsed.is_err()
-            && let Some(dir) = &tuning.dump_dir
+            && let Some((dir, prefix)) = &dump
         {
-            let _ = std::fs::write(dir.join(format!("failed-{n}.raw.bin")), &bytes);
+            let _ = std::fs::write(dir.join(format!("{prefix}failed-{n}.raw.bin")), &bytes);
         }
         file(&shared, parsed, bytes.len(), at);
         shared.notify.notify_waiters();
