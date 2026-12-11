@@ -197,6 +197,27 @@ pub fn normalize_path(p: &str) -> String {
     }
 }
 
+/// The battery as lockdown reports it; each part `None` when not readable.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Battery {
+    /// Percent, 0 to 100.
+    pub level: Option<u8>,
+    pub charging: Option<bool>,
+}
+
+/// One fresh accessibility read that never restarts anything.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AxProbe {
+    /// Something came back; the screen when a reading could be built.
+    Answered(Option<Screen>),
+    /// The read reached its own give-up on an open connection and nothing came.
+    Silent,
+    /// The connection closed during the read.
+    Closed,
+    /// The connection could not be opened.
+    NotStarted,
+}
+
 /// A phone, raw.
 #[async_trait]
 pub trait Link: Send {
@@ -214,6 +235,12 @@ pub trait Link: Send {
     async fn attribute(&mut self, key: (i64, u64), attribute: u32, limit: Duration) -> Res<Option<Value>>;
     /// lockdown `PasswordProtected`; `None` = not known.
     async fn password_protected(&mut self) -> Option<bool>;
+    /// Whether the phone's route opens and lockdown answers on it; why not.
+    async fn route_answers(&mut self) -> Result<(), String>;
+    /// lockdown's battery domain.
+    async fn battery(&mut self) -> Battery;
+    /// A fresh accessibility read that restarts nothing and drops no session.
+    async fn ax_probe(&mut self) -> AxProbe;
 
     // ---- input (raw; judge with the gate first) ----
     /// Open the input session if needed; how long that took.

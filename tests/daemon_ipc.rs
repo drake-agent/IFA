@@ -11,15 +11,31 @@ use std::time::{Duration, Instant};
 use common::*;
 use serde_json::{Value, json};
 
-/// Send one raw line to the daemon's socket and read one reply line.
-fn raw(sock: &Path, line: &str) -> Option<Value> {
+/// Send one raw line to the daemon's socket; the status lines before the
+/// reply, then the reply line.
+fn raw_lines(sock: &Path, line: &str) -> (Vec<Value>, Option<Value>) {
     let mut s = UnixStream::connect(sock).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     s.write_all(line.as_bytes()).unwrap();
     s.write_all(b"\n").unwrap();
-    let mut out = String::new();
-    BufReader::new(s).read_line(&mut out).ok()?;
-    serde_json::from_str(out.trim()).ok()
+    let mut reader = BufReader::new(s);
+    let mut statuses = Vec::new();
+    loop {
+        let mut out = String::new();
+        if reader.read_line(&mut out).is_err() {
+            return (statuses, None);
+        }
+        let Ok(v) = serde_json::from_str::<Value>(out.trim()) else { return (statuses, None) };
+        if v.get("ok").is_some() {
+            return (statuses, Some(v));
+        }
+        statuses.push(v);
+    }
+}
+
+/// Send one raw line to the daemon's socket and read the reply line.
+fn raw(sock: &Path, line: &str) -> Option<Value> {
+    raw_lines(sock, line).1
 }
 
 fn ping(sb: &Sandbox) -> Value {
@@ -88,8 +104,11 @@ fn d3_4_6_7_wire_contract() {
     // A blank line or EOF: closed with no reply.
     assert!(raw(&sock, "   ").is_none());
 
-    // status needs no phone.
-    let v = raw(&sock, &json!({"build": build, "cmd": "status", "args": null}).to_string()).unwrap();
+    // status needs no phone; it takes the session, so a `started` line comes first.
+    let (statuses, v) = raw_lines(&sock, &json!({"build": build, "cmd": "status", "args": null}).to_string());
+    let v = v.unwrap();
+    assert_eq!(statuses.last(), Some(&json!({"started": true, "budget_ms": 90_000, "pid": p["pid"]})));
+    assert!(statuses[..statuses.len() - 1].iter().all(|s| s["queued"] == true), "{statuses:?}");
     assert_eq!(v["ok"], true, "{v}");
     assert_eq!(v["udid"], UDID);
     assert_eq!(v["tunnel"], false);
@@ -153,6 +172,23 @@ fn d12_ping_answers_while_a_script_runs() {
     let out = read_all(script.stdout.take().unwrap());
     script.wait().unwrap();
     assert!(out.contains("\"ok\":true"), "{out}");
+
+    // Queued behind a script, the daemon names the script's budget and how
+    // long it has run, then says when the queued request starts.
+    let build = ping(&sb)["build"].as_str().unwrap().to_string();
+    let mut script =
+        sb.cmd().args(["script", js.to_str().unwrap()]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let (statuses, v) = raw_lines(&sb.sock(UDID), &json!({"build": build, "cmd": "status"}).to_string());
+    assert_eq!(v.unwrap()["ok"], true);
+    let (first, last) = (&statuses[0], statuses.last().unwrap());
+    assert_eq!(first["queued"], true, "{statuses:?}");
+    assert_eq!(first["running"]["budget_ms"], 900_000, "{statuses:?}");
+    assert!(first["running"]["running_ms"].as_u64().unwrap() >= 300, "{statuses:?}");
+    assert_eq!(*last, json!({"started": true, "budget_ms": 90_000, "pid": first["pid"]}));
+    let out = read_all(script.stdout.take().unwrap());
+    script.wait().unwrap();
+    assert!(out.contains("\"ok\":true"), "{out}");
     sb.stop();
 }
 
@@ -210,5 +246,83 @@ fn state_and_config_dirs_are_honoured() {
     ping(&sb);
     assert!(sb.sock(UDID).exists());
     assert!(sb.state().join("events").is_dir());
+    sb.stop();
+}
+
+fn signal(pid: &Value, sig: &str) {
+    let pid = pid.as_u64().unwrap().to_string();
+    assert!(std::process::Command::new("kill").args([sig, &pid]).status().unwrap().success());
+}
+
+/// A frozen daemon (SIGSTOP) is waited for, never killed or cleaned up by a
+/// client; once it resumes (SIGCONT) the client gets its reply from it.
+#[test]
+fn d16_a_frozen_daemon_is_waited_for_and_never_killed() {
+    let sb = Sandbox::new();
+    let p = ping(&sb);
+    signal(&p["pid"], "-STOP");
+    let mut status = sb.cmd().args(["debug", "status"]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(status.try_wait().unwrap().is_none(), "the client gave up on a frozen daemon");
+    assert!(sb.sock(UDID).exists() && sb.state().join(format!("{UDID}.pid")).exists());
+    signal(&p["pid"], "-CONT");
+    let out = read_all(status.stdout.take().unwrap());
+    assert!(status.wait().unwrap().success(), "{out}");
+    let v: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["pid"], p["pid"], "the daemon was replaced");
+    sb.stop();
+}
+
+/// Real case: two clients each found a daemon that took `shutdown` and never
+/// answered; one cleaned up, then the next command started a new daemon, and
+/// the late cleanup of the other must not touch it. The new daemon holds the
+/// real lock, so neither late cleanup removes its socket or pid file, and it
+/// keeps answering from the same pid.
+#[tokio::test(flavor = "multi_thread")]
+async fn d17_a_late_cleanup_never_touches_the_replacement_daemon() {
+    let sb = Sandbox::new();
+    std::fs::create_dir_all(sb.state()).unwrap();
+    let ep = ifa::client::Endpoint::in_dir(&sb.state(), UDID);
+    let pid_file = sb.state().join(format!("{UDID}.pid"));
+
+    // The old daemon: takes connections and never answers; its pid file names
+    // a process that is not a daemon.
+    let old = std::os::unix::net::UnixListener::bind(sb.sock(UDID)).unwrap();
+    let held = std::thread::spawn(move || old.incoming().take(2).filter_map(Result::ok).collect::<Vec<_>>());
+    let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    std::fs::write(&pid_file, other.id().to_string()).unwrap();
+
+    // Both clients ask it to stop at once; nobody owns the phone, so its files go.
+    let wait = Duration::from_millis(300);
+    let (a, b) = tokio::join!(ifa::client::stop_with(&ep, wait), ifa::client::stop_with(&ep, wait));
+    assert!(a == ifa::client::Stop::Stopped || b == ifa::client::Stop::Stopped, "{a:?} {b:?}");
+    assert!(!sb.sock(UDID).exists() && !pid_file.exists());
+    assert!(other.try_wait().unwrap().is_none(), "a process was killed");
+
+    // The next command starts the replacement.
+    let new = ping(&sb);
+    let named = std::fs::read_to_string(&pid_file).unwrap();
+    assert_eq!(named.trim(), new["pid"].to_string());
+
+    // The late cleanups, from two clients at once.
+    let (ep1, ep2) = (ep.clone(), ep.clone());
+    let late = [
+        std::thread::spawn(move || ifa::client::clear_stale(&ep1)),
+        std::thread::spawn(move || ifa::client::clear_stale(&ep2)),
+    ];
+    for t in late {
+        assert!(!t.join().unwrap(), "a cleanup ran while the new daemon owns the phone");
+    }
+    assert!(sb.sock(UDID).exists(), "the new daemon's socket was removed");
+    assert_eq!(std::fs::read_to_string(&pid_file).unwrap(), named, "the new daemon's pid file changed");
+    assert_eq!(ping(&sb)["pid"], new["pid"], "the new daemon was stopped");
+
+    // While it owns the phone, a second daemon refuses to start.
+    let o = sb.run(&["daemon", "--udid", UDID]);
+    assert_eq!(code(&o), 1);
+
+    let _ = other.kill();
+    drop(held);
     sb.stop();
 }

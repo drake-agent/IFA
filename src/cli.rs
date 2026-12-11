@@ -100,8 +100,13 @@ async fn run(cli: Cli) -> i32 {
         Command::View { port, display } => return view(flag, *port, *display, human).await,
         Command::Stop => match select_phone(flag).await {
             Ok(udid) => {
-                let stopped = crate::client::stop(&udid).await;
-                json!({"ok": true, "outcome": "done", "elapsed_ms": elapsed_ms(), "stopped": stopped})
+                let stop = crate::client::stop(&udid).await;
+                let mut v = json!({"ok": true, "outcome": "done", "elapsed_ms": elapsed_ms(),
+                    "stopped": stop == crate::client::Stop::Stopped});
+                if stop == crate::client::Stop::StillRunning {
+                    v["still_running"] = json!(true);
+                }
+                v
             }
             Err(f) => fail_json(&f),
         },

@@ -40,6 +40,7 @@ Commands appear in canonical `ifa --help` order.
 | `diagnose` | `[-- <IFA_COMMAND>...]` | `-o/--output <PATH>`, `--wifi`, `--duration <1..300>` (default `30`), `--command-timeout <1..900>` (default `120`) | CLI (no phone) |
 | `setup` | — | `--fix-wifi` | CLI → daemon |
 | `doctor` | — | `--no-touch-test`, `--fix-wifi` | daemon |
+| `ready` | — | — | daemon (looks only; `ready: false` is exit 0) |
 | `read` | — | `--app`, `--all`, `--full`, `--raw`, `--max-age <MS>` | daemon |
 | `find` | `<SELECTOR>` | `--all` | daemon |
 | `tap` | `<TARGET>` (selector or `x,y`) | `--long <MS>`, `--double`, `--no-wait` | daemon |
@@ -53,9 +54,9 @@ Commands appear in canonical `ifa --help` order.
 | `apps` | — | — | daemon |
 | `screenshot` | — | `-o/--output <PATH>` | daemon |
 | `record` | `<start\|stop\|status>` | `-o/--output <PATH>`, `--display <0..15>` | daemon |
-| `batch` | `<FILE>` (path or `-`) | — | daemon |
-| `script` | `<FILE>` (path or `-`) | `--arg <K=V>` (repeatable) | daemon |
-| `run` | `<NAME>` | `--arg <K=V>` (repeatable) | daemon |
+| `batch` | `<FILE>` (path or `-`) | `--check-ready` | daemon |
+| `script` | `<FILE>` (path or `-`) | `--arg <K=V>` (repeatable), `--check-ready` | daemon |
+| `run` | `<NAME>` | `--arg <K=V>` (repeatable), `--check-ready` | daemon |
 | `scripts` | — | — | CLI (no phone) |
 | `mcp` | — | `--tools <LIST>` | CLI (stdio server) |
 | `dnd` | `<on\|off\|status>` | — | daemon |
@@ -89,11 +90,12 @@ Full CLI specification: [`spec/cli.md`](../../spec/cli.md).
 | `ifa_syslog` | `action` | `app`, `process`, `pid`, `level`, `buffer_entries`, `buffer_mb`, `output`, `max_mb`, `after`, `grep`, `max` | Start, read, stop, or inspect background syslog capture. |
 | `ifa_screenshot` | `path` | — | Save a PNG screenshot (relative paths resolved from server CWD). |
 | `ifa_record` | `action` | `path`, `display` | Start, stop, or inspect MP4 screen recording. |
-| `ifa_batch` | `steps` | — | Run an ordered JSON array of batch steps. |
-| `ifa_script` | `code` | `args` | Run QuickJS code (`script` alias accepted if `code` is absent). |
-| `ifa_run` | `name` | `args` | Run a personal or built-in saved script by name. |
+| `ifa_batch` | `steps` | `check_ready` | Run an ordered JSON array of batch steps. |
+| `ifa_script` | `code` | `args`, `check_ready` | Run QuickJS code (`script` alias accepted if `code` is absent). |
+| `ifa_run` | `name` | `args`, `check_ready` | Run a personal or built-in saved script by name. |
 | `ifa_scripts` | — | *(no `udid`)* | List personal and built-in saved scripts. |
 | `ifa_doctor` | — | `no_touch_test`, `fix_wifi` | Run phone readiness checks. |
+| `ifa_ready` | — | — | Look, without touching the phone, whether it can run a scenario now (connected, unlocked, uncovered, battery, accessibility). |
 
 Authoritative schemas: [`spec/mcp.md`](../../spec/mcp.md) and [`spec/acceptance-data/mcp_tools_schema.json`](../../spec/acceptance-data/mcp_tools_schema.json).
 
@@ -159,7 +161,7 @@ Location: `~/.config/ifa/config.toml` (macOS), `%APPDATA%\ifa\config.toml` (Wind
 
 ## Daemon Time Budgets
 
-Authoritative list: [`spec/acceptance-data/daemon_budget.txt`](../../spec/acceptance-data/daemon_budget.txt). Client patience is `budget + 100 s`.
+Authoritative list: [`spec/acceptance-data/daemon_budget.txt`](../../spec/acceptance-data/daemon_budget.txt). A client waits for its reply with no time limit of its own and never stops a daemon. The daemon's own watchdog stops it when whatever holds its session passes that budget + 100 s; the running request's client then gets `daemon_timeout`. Time spent queued never counts.
 
 | Budget | Commands |
 |---|---|

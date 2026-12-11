@@ -31,6 +31,8 @@ pub trait Calls: Send {
     async fn end_recording(&mut self, reason: &str) -> Value;
     /// A call was abandoned at the time limit: reset the phone connection.
     async fn reset(&mut self, reason: &str);
+    /// The readiness check (`ready`'s answer), probing until `deadline`.
+    async fn ready(&mut self, deadline: tokio::time::Instant) -> crate::reply::Fields;
 }
 
 /// Limits of one run (`[script]` config, clamped here).

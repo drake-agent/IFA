@@ -14,7 +14,8 @@ localized.
 
 Structure facts that must hold:
 
-- `ifa --help` lists the commands in this order: `devices`, `connect`, `diagnose`, `setup`, `doctor`, `read`, `find`,
+- `ifa --help` lists the commands in this order: `devices`, `connect`, `diagnose`, `setup`, `doctor`, `ready`, `read`,
+  `find`,
   `tap`, `swipe`, `pinch`, `scroll`, `type`, `key`, `button`, `launch`, `apps`, `screenshot`, `record`, `view`, `batch`,
   `script`, `run`, `scripts`, `mcp`, `dnd`, `syslog`, `stop`, then the parser's own `help`.
 - Hidden commands (not listed, still accepted): `daemon`, `debug <COMMAND>`.
@@ -45,6 +46,7 @@ Phone column: **no** = runs without selecting a phone; **CLI** = selects a phone
 | `diagnose` | `[-- <IFA_COMMAND>...]` (trailing, optional) | `-o, --output <OUTPUT>` (path, none); `--wifi` (bool); `--duration <DURATION>` (integer seconds 1..=300, default 30, shown as `[default: 30]`); `--command-timeout <COMMAND_TIMEOUT>` (integer seconds 1..=900, default 120, shown as `[default: 120]`) | no |
 | `setup` | — | `--fix-wifi` (bool) | CLI (drives `doctor` through the daemon) |
 | `doctor` | — | `--no-touch-test` (bool); `--fix-wifi` (bool) | daemon |
+| `ready` | — | — | daemon (section 3.9) |
 | `read` | — | `--app` (bool); `--all` (bool); `--full` (bool); `--raw` (bool); `--max-age <MAX_AGE>` (u64 ms, none) | daemon |
 | `find` | `<SELECTOR>` | `--all` (bool) | daemon |
 | `tap` | `<TARGET>` (selector or `x,y`) | `--long <LONG>` (u64 ms, none); `--double` (bool); `--no-wait` (bool) | daemon |
@@ -59,9 +61,9 @@ Phone column: **no** = runs without selecting a phone; **CLI** = selects a phone
 | `screenshot` | — | `-o, --output <OUTPUT>` (path, none) | daemon |
 | `record` | `<ACTION>` (`start`/`stop`/`status`) | `-o, --output <OUTPUT>` (path, none); `--display <DISPLAY>` (i64, none) | daemon |
 | `view` | — | `--port <PORT>` (u16, default 0 = any free port, shown as `[default: 0]`); `--display <DISPLAY>` (i64, none) | CLI (serves a page on 127.0.0.1 until Ctrl-C; opens `view` streams on the daemon, `view.md`) |
-| `batch` | `<FILE>` (path or `-` for stdin) | — | daemon |
-| `script` | `<FILE>` (path or `-` for stdin) | `--arg <K=V>` (repeatable string) | daemon |
-| `run` | `<NAME>` | `--arg <K=V>` (repeatable string) | daemon (request kind `script`) |
+| `batch` | `<FILE>` (path or `-` for stdin) | `--check-ready` (bool; check the phone first, `scripting.md` §1.7) | daemon |
+| `script` | `<FILE>` (path or `-` for stdin) | `--arg <K=V>` (repeatable string); `--check-ready` (bool; check the phone first, `scripting.md` §1.7) | daemon |
+| `run` | `<NAME>` | `--arg <K=V>` (repeatable string); `--check-ready` (bool; check the phone first, `scripting.md` §1.7) | daemon (request kind `script`) |
 | `scripts` | — | — | no |
 | `mcp` | — | `--tools <TOOLS>` (comma separated list, none = all) | CLI (stdio server, `mcp.md`) |
 | `dnd` | `<ACTION>` (`on`/`off`/`status`) | — | daemon |
@@ -134,7 +136,9 @@ localized (section 8).
 ### 3.4 `stop`
 
 Selects the phone and asks its daemon to exit (`daemon.md` §7). Prints `{"ok":true,"outcome":"done","elapsed_ms":N,
-"stopped":B}` where `stopped` is true when a daemon was running. Exits 0 once a phone is selected (running daemon or not); if no
+"stopped":B}` where `stopped` is true when a daemon was running and has stopped. When the daemon gave no answer to
+`shutdown`, or did not let go of the phone within 5 s of its answer, and still owns it (`daemon.md` §7), nothing is killed or removed: `stopped` is false and the result
+adds `"still_running":true`. Exits 0 once a phone is selected (running daemon or not); if no
 phone can be selected it fails like any command (`no_device` / `multiple_devices`, exit 1).
 
 ### 3.5 `connect`
@@ -176,6 +180,26 @@ A port it cannot listen on fails with `listen_failed` (exit 1). Everything else 
   failure it writes `ifa daemon: <error>` to stderr and exits 1.
 - `debug <COMMAND>` — sends `<COMMAND>` with `args: null` to the daemon as a raw request and prints the reply (for
   example `ifa debug status`, `ifa debug ping`). Exit code by the usual rule.
+
+### 3.9 `ready`
+
+Asks the daemon whether the phone can run a scenario now, by looking only: it sends no launch, close, tap, swipe,
+button, key, unlock, dismissal or display wake, restarts nothing on the phone and changes no Wi-Fi or developer
+setting. One result: `ready` (bool), `failing` (the ids of the `fail` rows) and `rows`, always these five in this
+order, each `{id, status, reason, hint?}` with `status` `ok`, `fail` or `unknown`:
+
+| `id` | `ok` | `fail` | `unknown` |
+|---|---|---|---|
+| `connected` | the phone answers over its connection | it does not (the other four rows are then `unknown`, `phone not connected`) | no answer in time |
+| `unlocked` | the phone reports it is not locked | it reports it is locked | the lock state could not be read |
+| `uncovered` | an app is in front and nothing covers it | a system alert, banner, Control Center or Notification Center is in front of an app, or Control Center is open with its Focus control showing | the phone is locked, the screen could not be read, or the Home Screen is in front (a panel pulled over it without the Focus control reads the same) |
+| `battery` | above 10 %, or known to be charging | 10 % or less and known not to be charging | anything else |
+| `accessibility` | a fresh reading answered (an empty one included) | a fresh reading ran to its own give-up on an open connection and nothing came | the connection closed, could not be opened, or the check's time ran out; not checked while locked |
+
+`unknown` never makes `ready` false. A `fail` row has a `hint` in the user's language (section 8). Reasons and hints
+never quote screen text or phone ids. The check is a snapshot that takes at most 30 s; a row that has not answered
+by then is `unknown` with reason `no answer in time`. With no phone selected it fails like any command
+(`no_device` / `multiple_devices`). Like `doctor`, `ready: false` is still exit 0.
 
 ## 4. Output and exit codes
 
@@ -279,6 +303,8 @@ failure, `→` a hint or action, `·` a candidate, `⚠` a warning, `!` a doctor
 - **doctor**: per check `<mark> <check padded to 22> required|recommended  (<detail>)`, with `    → <user_action>` under
   any check whose status is not `ok`; marks: ok `✓`, fail `✗`, warn `!`, skipped `-`, other `·`. Last line `ready` or
   `not ready`.
+- **ready**: per row `<mark> <id padded to 14> <reason>`, with `    → <hint>` under a failing row; marks: ok `✓`,
+  fail `✗`, unknown `?`. Last line `ready` or `not ready`.
 - **diagnose**: the report path, then each finding indented two spaces, then the hint.
 - **script / batch**: each `logs` line indented two spaces; one line per step `✓ <index right-aligned 2> <kind padded
   13> <elapsed right-aligned 5> ms` (type steps add their observation lines); each `outputs` entry as `<key> = <value>`

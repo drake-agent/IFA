@@ -17,6 +17,7 @@ pub fn render(cmd: &str, v: &Value) -> String {
         "apps" => apps(v, &mut out),
         "scripts" => scripts(v, &mut out),
         "doctor" | "setup" => doctor(v, &mut out),
+        "ready" => ready(v, &mut out),
         "diagnose" => diagnose(v, &mut out),
         "script" | "run" | "batch" => run_result(v, &mut out),
         "syslog" => syslog(v, &mut out),
@@ -263,6 +264,21 @@ fn doctor(v: &Value, out: &mut Vec<String>) {
         out.push(line);
         if let Some(a) = s(c, "user_action").filter(|_| status != "ok") {
             out.push(format!("    → {a}"));
+        }
+    }
+    out.push(if v.get("ready") == Some(&Value::Bool(true)) { "ready".into() } else { "not ready".into() });
+}
+
+fn ready(v: &Value, out: &mut Vec<String>) {
+    for r in v.get("rows").and_then(Value::as_array).into_iter().flatten() {
+        let mark = match s(r, "status") {
+            Some("ok") => "✓",
+            Some("fail") => "✗",
+            _ => "?",
+        };
+        out.push(format!("{mark} {:<14} {}", s(r, "id").unwrap_or("?"), s(r, "reason").unwrap_or("")));
+        if let Some(h) = s(r, "hint") {
+            out.push(format!("    → {h}"));
         }
     }
     out.push(if v.get("ready") == Some(&Value::Bool(true)) { "ready".into() } else { "not ready".into() });

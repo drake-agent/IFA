@@ -317,3 +317,50 @@ fn mcp_selection_failure_prints_the_envelope() {
     assert_eq!(json_out(&o)["error"]["code"], "config_invalid");
     assert_eq!(code(&o), 1);
 }
+
+/// A7: `check_ready` true and false reach the daemon for `ifa_script`,
+/// `ifa_run` and `ifa_batch`; left out, the request has no such key (the
+/// config decides).
+#[test]
+fn check_ready_reaches_the_daemon() {
+    let sb = Sandbox::new();
+    let fake = sb.fake_daemon(ok_reply);
+    let steps = json!([{"tap": "OK"}]);
+    let mut lines = Vec::new();
+    let mut id = 0;
+    for v in [json!(true), json!(false), Value::Null] {
+        for (tool, mut args) in [
+            ("ifa_script", json!({"code": "return 1"})),
+            ("ifa_run", json!({"name": "settings-version"})),
+            ("ifa_batch", json!({"steps": steps})),
+        ] {
+            if !v.is_null() {
+                args["check_ready"] = v.clone();
+            }
+            id += 1;
+            lines.push(call(id, tool, args));
+        }
+    }
+    let (r, code) = session(&sb, &[], &lines);
+    assert_eq!(code, 0);
+    assert!(r.iter().all(|reply| reply["result"]["isError"] == false), "{r:?}");
+    let req = fake.requests();
+    assert_eq!(req.len(), 9);
+    for (i, want) in [json!(true), json!(false), Value::Null].iter().enumerate() {
+        for (j, cmd) in ["script", "script", "batch"].iter().enumerate() {
+            let r = &req[i * 3 + j];
+            assert_eq!(r["cmd"], *cmd);
+            assert_eq!(r["args"].get("check_ready").cloned().unwrap_or(Value::Null), *want, "{r}");
+        }
+    }
+}
+
+/// `ifa_ready` takes no arguments but `udid` and sends `ready`.
+#[test]
+fn ifa_ready_sends_ready() {
+    let sb = Sandbox::new();
+    let fake = sb.fake_daemon(ok_reply);
+    let (r, _) = session(&sb, &[], &[call(1, "ifa_ready", json!({}))]);
+    assert_eq!(r[0]["result"]["isError"], false);
+    assert_eq!(fake.requests()[0]["cmd"], "ready");
+}

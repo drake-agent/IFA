@@ -18,7 +18,9 @@ use tokio::sync::mpsc;
 use crate::codes;
 use crate::model::display::ActiveDisplay;
 use crate::model::gesture::{Gesture, KeyCombo};
-use crate::model::link::{AppEntry, Clip, Fresh, LaunchRequest, Link, Reading, Reset, SyslogFeed, VideoFeed};
+use crate::model::link::{
+    AppEntry, AxProbe, Battery, Clip, Fresh, LaunchRequest, Link, Reading, Reset, SyslogFeed, VideoFeed,
+};
 use crate::model::tree::{AppInfo, BuildOptions, Element, Rect, Screen};
 use crate::reply::{Fail, Res};
 
@@ -42,6 +44,9 @@ pub struct FakeState {
     pub gesture_log: Vec<tokio::time::Instant>,
     /// How long a phone read takes (tokio time).
     pub read_cost: Duration,
+    /// How long a phone read blocks its task's thread first (no timer can end
+    /// it; multi-thread runtime only).
+    pub read_blocks: Duration,
     /// How old a new reading says it is.
     pub reading_age: Duration,
     /// Reads that asked the phone.
@@ -54,6 +59,17 @@ pub struct FakeState {
     pub attributes: HashMap<((i64, u64), u32), Answers>,
     pub attribute_asks: Vec<((i64, u64), u32)>,
     pub locked: Option<bool>,
+    /// What `route_answers` says.
+    pub route: Result<(), String>,
+    /// How long the connection check takes (tokio time).
+    pub route_delay: Duration,
+    pub battery: Battery,
+    /// What `ax_probe` says; `None`: `Answered(current)`, or `Silent` when it cannot be read.
+    pub ax: Option<AxProbe>,
+    /// How long `ax_probe` takes (tokio time).
+    pub ax_cost: Duration,
+    /// Every readiness probe asked, in order: `route`, `lock`, `battery`, `ax`.
+    pub probes: Vec<&'static str>,
     pub input_open: bool,
     /// How long opening the input session takes (reported, and slept in tokio time).
     pub input_cost: Duration,
@@ -107,6 +123,8 @@ pub struct FakeState {
     pub reset: Option<String>,
     /// The current tunnel's number.
     pub tunnel: u64,
+    /// Every `reset` asked for, by reason.
+    pub resets: Vec<String>,
     /// The dead tunnel dropped since the last `take_reset`.
     pub dropped: Option<u64>,
 }
@@ -120,6 +138,7 @@ impl Default for FakeState {
             read_log: Vec::new(),
             gesture_log: Vec::new(),
             read_cost: Duration::from_millis(100),
+            read_blocks: Duration::ZERO,
             reading_age: Duration::ZERO,
             phone_reads: 0,
             seq: 0,
@@ -129,6 +148,12 @@ impl Default for FakeState {
             attributes: HashMap::new(),
             attribute_asks: Vec::new(),
             locked: Some(false),
+            route: Ok(()),
+            route_delay: Duration::ZERO,
+            battery: Battery { level: Some(80), charging: Some(false) },
+            ax: None,
+            ax_cost: Duration::from_millis(100),
+            probes: Vec::new(),
             input_open: false,
             input_cost: Duration::from_millis(10),
             input_opens: 0,
@@ -166,6 +191,7 @@ impl Default for FakeState {
             dead_tunnel: None,
             reset: None,
             tunnel: 1,
+            resets: Vec::new(),
             dropped: None,
         }
     }
@@ -251,7 +277,14 @@ impl Link for Fake {
         if let Some(r) = cached {
             return Ok(r);
         }
-        self.with(|s| s.read_log.push(tokio::time::Instant::now()));
+        let blocks = self.with(|s| {
+            s.read_log.push(tokio::time::Instant::now());
+            s.read_blocks
+        });
+        if !blocks.is_zero() {
+            // The worker hands its other tasks on first (multi-thread runtime only).
+            tokio::task::block_in_place(|| std::thread::sleep(blocks));
+        }
         tokio::time::sleep(cost).await;
         self.with(|s| {
             s.phone_reads += 1;
@@ -294,7 +327,38 @@ impl Link for Fake {
     }
 
     async fn password_protected(&mut self) -> Option<bool> {
-        self.with(|s| s.locked)
+        self.with(|s| {
+            s.probes.push("lock");
+            s.locked
+        })
+    }
+
+    async fn route_answers(&mut self) -> Result<(), String> {
+        let (delay, answer) = self.with(|s| {
+            s.probes.push("route");
+            (s.route_delay, s.route.clone())
+        });
+        tokio::time::sleep(delay).await;
+        answer
+    }
+
+    async fn battery(&mut self) -> Battery {
+        self.with(|s| {
+            s.probes.push("battery");
+            s.battery
+        })
+    }
+
+    async fn ax_probe(&mut self) -> AxProbe {
+        let cost = self.with(|s| {
+            s.probes.push("ax");
+            s.ax_cost
+        });
+        tokio::time::sleep(cost).await;
+        self.with(|s| match &s.ax {
+            Some(p) => p.clone(),
+            None => s.current.clone().map_or(AxProbe::Silent, |c| AxProbe::Answered(Some(c))),
+        })
     }
 
     async fn ensure_input(&mut self) -> Res<Duration> {
@@ -479,7 +543,9 @@ impl Link for Fake {
         Some("usb".into())
     }
 
-    async fn reset(&mut self, _reason: &str) {}
+    async fn reset(&mut self, reason: &str) {
+        self.with(|s| s.resets.push(reason.to_string()));
+    }
 
     fn take_reset(&mut self) -> Option<Reset> {
         self.with(|s| {

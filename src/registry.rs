@@ -241,13 +241,14 @@ pub const COMMANDS: &[Command] = &[
         .tool(),
     cmd("apps", Run::Phone(phone!(actions::apps))).global("apps", Shape::NoArgs).tool(),
     cmd("screenshot", Run::Phone(phone!(Ctx::screenshot))).args(&["path"]).tool(),
-    cmd("batch", Run::Batch).budget(600).args(&["steps"]).tool(),
+    cmd("batch", Run::Batch).budget(600).args(&["steps", "check_ready"]).tool(),
     cmd("script", Run::Script)
         .budget(900)
-        .args(&["code", "args", "script", "source"])
+        .args(&["code", "args", "script", "source", "check_ready"])
         .not_in_mcp(&["script", "source"])
         .tool(),
     cmd("doctor", Run::Phone(phone!(crate::doctor::run))).budget(120).args(&["no_touch_test", "fix_wifi"]).tool(),
+    cmd("ready", Run::Phone(phone!(crate::ready::run))).tool(),
     cmd("dnd", Run::Phone(phone!(crate::dnd::run))).args(crate::dnd::ARGS).tool(),
     cmd("syslog", Run::Phone(phone!(Ctx::syslog)))
         .args(&[
@@ -394,6 +395,7 @@ pub const TOOLS: &[&str] = &[
     "ifa_run",
     "ifa_scripts",
     "ifa_doctor",
+    "ifa_ready",
 ];
 
 /// A batch step kind: the call it sends and whether the front-app check
@@ -452,7 +454,7 @@ mod tests {
     fn budgets_match_the_acceptance_list() {
         let text = include_str!("../spec/acceptance-data/daemon_budget.txt");
         let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-        assert_eq!(lines.len(), 25);
+        assert_eq!(lines.len(), 26);
         for line in &lines {
             let (name, secs) = line.split_once(' ').unwrap();
             assert_eq!(format!("{}s", budget_secs(name)), secs, "{name}");

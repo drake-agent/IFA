@@ -20,7 +20,8 @@ does not depend on the state folder, so a test daemon could not stay apart from 
 
 Some checks need more than an unlocked phone: the Wi-Fi ones (`IFA_PREFER=wifi` is set for them) need the phone on the
 same Wi-Fi; `guard_t35_banking_app` a banking app open on its transfer screen; `media_landscape_screenshot` an iPhone
-Duo's inner display in landscape; `device_protocol_t28_sleep_rebuilds_without_replay` leaves the phone locked.
+Duo's inner display in landscape; `device_protocol_t28_sleep_rebuilds_without_replay` leaves the phone locked; `ready_gate_refuses_a_locked_phone` starts by locking
+the phone, which needs a passcode, and leaves it locked.
 
 | What to confirm | Test | Spec |
 |---|---|---|
@@ -37,6 +38,7 @@ Duo's inner display in landscape; `device_protocol_t28_sleep_rebuilds_without_re
 | Phone asleep over Wi-Fi: the next command rebuilds the tunnel, nothing replayed | `device_protocol_t28_sleep_rebuilds_without_replay` | device-protocol.md 28 |
 | Two-finger contacts 0/1 and per-axis normalization pinch on the device | `device_protocol_s10_3_two_finger_on_phone` | device-protocol.md §10.3 |
 | `read_list` stride constants: no Settings row skipped or repeated | `scripting_s6_3_stride_on_phone` | scripting.md §6.3 |
+| Phone locked first (it needs a passcode): `ifa script --check-ready` answers `phone_not_ready` naming `unlocked`, nothing launched | `ready_gate_refuses_a_locked_phone` | scripting.md, check_ready |
 | Video-only session, one keyframe, 24 kHz clock; a short recording plays | `media_real_phone_recording`, `media_short_recording` | media.md §2 |
 | Inner display of an iPhone Duo in landscape gives a landscape PNG | `media_landscape_screenshot` | media.md §1.2 |
 | Syslog capture round trip; `<private>` masked; a reset relay restarts without 20–30 s of silence | `syslog_capture_round_trip` | syslog.md |

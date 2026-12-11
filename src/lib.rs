@@ -7,7 +7,7 @@
 //! viewer) →
 //! commands (registry: the command table and dispatch) →
 //! handlers (actions, typing, dnd, listread, doctor, diagnose, devices,
-//! connect, scripts) → context (ctx: what a daemon holds for its phone) →
+//! connect, scripts, ready) → context (ctx: what a daemon holds for its phone) →
 //! streams (syslog, record, view) → device (device: the session, the input gate
 //! and the phones; video, ddi) → reading (ax, selector, geometry, guard,
 //! keys) → model (display, gesture, link, tree) → transport (usbmux, route,
@@ -67,6 +67,7 @@ pub mod diagnose;
 pub mod dnd;
 pub mod doctor;
 pub mod listread;
+pub mod ready;
 pub mod scripts;
 pub mod typing;
 

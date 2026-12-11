@@ -15,6 +15,7 @@ const ORDER: &[&str] = &[
     "diagnose",
     "setup",
     "doctor",
+    "ready",
     "read",
     "find",
     "tap",
@@ -79,6 +80,7 @@ fn cli2_every_command_shows_its_flags() {
         ),
         ("setup", "ifa setup [OPTIONS]", &["--fix-wifi"]),
         ("doctor", "ifa doctor [OPTIONS]", &["--no-touch-test", "--fix-wifi"]),
+        ("ready", "ifa ready [OPTIONS]", &[]),
         ("read", "ifa read [OPTIONS]", &["--app", "--all", "--full", "--raw", "--max-age <MAX_AGE>"]),
         ("find", "ifa find [OPTIONS] <SELECTOR>", &["--all"]),
         ("tap", "ifa tap [OPTIONS] <TARGET>", &["--long <LONG>", "--double", "--no-wait"]),
@@ -97,9 +99,9 @@ fn cli2_every_command_shows_its_flags() {
         ("screenshot", "ifa screenshot [OPTIONS]", &["-o, --output <OUTPUT>"]),
         ("record", "ifa record [OPTIONS] <ACTION>", &["-o, --output <OUTPUT>", "--display <DISPLAY>"]),
         ("view", "ifa view [OPTIONS]", &["--port <PORT>", "--display <DISPLAY>"]),
-        ("batch", "ifa batch [OPTIONS] <FILE>", &[]),
-        ("script", "ifa script [OPTIONS] <FILE>", &["--arg <K=V>"]),
-        ("run", "ifa run [OPTIONS] <NAME>", &["--arg <K=V>"]),
+        ("batch", "ifa batch [OPTIONS] <FILE>", &["--check-ready"]),
+        ("script", "ifa script [OPTIONS] <FILE>", &["--arg <K=V>", "--check-ready"]),
+        ("run", "ifa run [OPTIONS] <NAME>", &["--arg <K=V>", "--check-ready"]),
         ("scripts", "ifa scripts [OPTIONS]", &[]),
         ("mcp", "ifa mcp [OPTIONS]", &["--tools <TOOLS>"]),
         ("dnd", "ifa dnd [OPTIONS] <ACTION>", &[]),
@@ -537,4 +539,87 @@ fn events_record_requests() {
     assert!(lines.iter().any(|l| l["stage"] == "request" && l["status"] == "ok" && l["details"]["command"] == "apps"));
     assert_eq!(mode(&ev), 0o700);
     assert_eq!(mode(&files[0].path()), 0o600);
+}
+
+const NOT_READY: &str = r#"{"ok":false,"outcome":"not_sent","elapsed_ms":3,"failing":["unlocked","battery"],"error":{"code":"phone_not_ready","message":"the phone is not ready: unlocked, battery","hint":"Run ifa ready."}}"#;
+
+/// A7: `--check-ready` reaches the daemon as `check_ready: true` for script,
+/// run and batch; without it the request leaves the key out (the config
+/// decides).
+#[test]
+fn check_ready_flag_reaches_the_daemon() {
+    let sb = Sandbox::new();
+    let js = sb.dir.path().join("s.js");
+    let steps = sb.dir.path().join("b.json");
+    std::fs::write(&js, "return 1").unwrap();
+    std::fs::write(&steps, r#"[{"tap": "OK"}]"#).unwrap();
+    let (js, steps) = (js.to_str().unwrap(), steps.to_str().unwrap());
+    let fake = sb.fake_daemon(ok_reply);
+    for (args, cmd) in [
+        (vec!["script", js, "--check-ready"], "script"),
+        (vec!["run", "settings-version", "--check-ready"], "script"),
+        (vec!["batch", steps, "--check-ready"], "batch"),
+        (vec!["script", js], "script"),
+        (vec!["run", "settings-version"], "script"),
+        (vec!["batch", steps], "batch"),
+    ] {
+        let o = sb.run(&args);
+        assert_eq!(code(&o), 0, "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        let r = fake.requests().pop().unwrap();
+        assert_eq!(r["cmd"], cmd, "{args:?}");
+        let want = if args.contains(&"--check-ready") { json!(true) } else { Value::Null };
+        assert_eq!(r["args"].get("check_ready").cloned().unwrap_or(Value::Null), want, "{args:?}");
+    }
+}
+
+/// A1: a `phone_not_ready` reply exits 1 with the failing rows at the top.
+#[test]
+fn phone_not_ready_exits_1() {
+    let sb = Sandbox::new();
+    let js = sb.dir.path().join("s.js");
+    std::fs::write(&js, "return 1").unwrap();
+    let _fake = sb.fake_daemon(|_| Some(NOT_READY.into()));
+    let o = sb.run(&["script", js.to_str().unwrap(), "--check-ready"]);
+    assert_eq!(code(&o), 1);
+    let v = json_out(&o);
+    assert_eq!(v["error"]["code"], "phone_not_ready");
+    assert_eq!(v["failing"], json!(["unlocked", "battery"]));
+    assert_eq!(v["outcome"], "not_sent");
+}
+
+/// `ifa ready` exits like doctor: a phone that is not ready is still exit 0.
+#[test]
+fn ready_reports_and_exits_0() {
+    let sb = Sandbox::new();
+    let reply = r#"{"ok":true,"outcome":"done","elapsed_ms":4,"ready":false,"failing":["unlocked"],"rows":[{"id":"connected","status":"ok","reason":"the phone answered"},{"id":"unlocked","status":"fail","reason":"the phone is locked","hint":"Unlock the phone."},{"id":"uncovered","status":"unknown","reason":"the phone is locked"},{"id":"battery","status":"ok","reason":"80%"},{"id":"accessibility","status":"unknown","reason":"the phone is locked"}]}"#;
+    let fake = sb.fake_daemon(move |_| Some(reply.into()));
+    let o = sb.run(&["ready"]);
+    assert_eq!(code(&o), 0);
+    let v = json_out(&o);
+    assert_eq!((&v["ready"], &v["failing"]), (&json!(false), &json!(["unlocked"])));
+    let r = &fake.requests()[0];
+    assert_eq!(r["cmd"], "ready");
+    let o = sb.cmd().arg("--human").arg("ready").output().unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(out.contains("✗ unlocked") && out.contains("Unlock the phone.") && out.contains("not ready"), "{out}");
+}
+
+/// The gate end to end through the real daemon: with no phone attached the
+/// check fails `connected`, and the config key turns it on.
+#[test]
+fn the_gate_refuses_without_a_phone() {
+    let sb = Sandbox::new();
+    let js = sb.dir.path().join("s.js");
+    std::fs::write(&js, r#"launch("com.example.notes"); return 1"#).unwrap();
+    let o = sb.run(&["script", js.to_str().unwrap(), "--check-ready"]);
+    let v = json_out(&o);
+    assert_eq!(v["error"]["code"], "phone_not_ready", "{v}");
+    assert_eq!(v["failing"], json!(["connected"]));
+    assert_eq!(code(&o), 1);
+
+    std::fs::write(sb.config().join("config.toml"), "[script]\ncheck_ready = true\n").unwrap();
+    sb.stop();
+    let v = json_out(&sb.run(&["script", js.to_str().unwrap()]));
+    assert_eq!(v["error"]["code"], "phone_not_ready", "{v}");
+    sb.stop();
 }

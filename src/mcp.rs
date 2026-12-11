@@ -389,6 +389,14 @@ fn script_args(m: &Map<String, Value>) -> Res<Map<String, Value>> {
     }
 }
 
+/// A rebuilt script request keeps the caller's `check_ready`, `false` too.
+fn keep_check_ready(m: &Map<String, Value>, (cmd, mut args): (String, Value)) -> (String, Value) {
+    if let (Some(v), Some(out)) = (m.get("check_ready"), args.as_object_mut()) {
+        out.insert("check_ready".into(), v.clone());
+    }
+    (cmd, args)
+}
+
 /// The daemon request a forwarded tool sends, after the server's own checks.
 pub fn forward_request(name: &str, args: Value) -> Res<(String, Value)> {
     let cmd = name.strip_prefix("ifa_").unwrap_or(name).to_string();
@@ -416,11 +424,11 @@ pub fn forward_request(name: &str, args: Value) -> Res<(String, Value)> {
                 (None, Some(Value::String(c))) => c.clone(),
                 _ => return Err(Fail::invalid("ifa_script needs `code`")),
             };
-            Ok((cmd, json!({"code": code, "args": script_args(m)?})))
+            Ok(keep_check_ready(m, (cmd, json!({"code": code, "args": script_args(m)?}))))
         }
         "ifa_run" => {
             let name = m.get("name").and_then(Value::as_str).ok_or_else(|| Fail::invalid("ifa_run needs `name`"))?;
-            crate::scripts::run_request(name, script_args(m)?)
+            crate::scripts::run_request(name, script_args(m)?).map(|r| keep_check_ready(m, r))
         }
         _ => Ok((cmd, args)),
     }
