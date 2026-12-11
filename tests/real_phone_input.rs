@@ -1,6 +1,6 @@
 //! Input and the tunnel on a real iPhone: two-finger gestures, a 60 s stall,
-//! no lost input over Wi-Fi, and sleep. All are ignored; run them with a
-//! phone attached (see REAL-PHONE.md):
+//! no lost input over Wi-Fi, sleep, and a flow recorded by hand. All are
+//! ignored; run them with a phone attached (see REAL-PHONE.md):
 //!
 //!     IFA_REAL_UDID=<udid> cargo test --test real_phone_input -- --ignored --test-threads=1
 
@@ -175,4 +175,48 @@ fn device_protocol_t28_sleep_rebuilds_without_replay() {
     }
     assert_eq!(p.connects(), again + 1, "the input after sleep did not rebuild the tunnel: {b}");
     println!("unlock the phone before the next check");
+}
+
+/// Whether the screen's title (a header element) reads `title`.
+fn shows_title(elements: &[Value], title: &str) -> bool {
+    elements.iter().any(|e| e["role"] == "header" && label(e) == title)
+}
+
+#[test]
+#[ignore = "REAL-PHONE: scripting.md §1.7 — record Settings › 일반 › 정보 tapped by hand, replay it with `ifa run`, it ends on 정보"]
+fn scripting_s1_7_record_by_hand_and_replay() {
+    // Real case: a person shows a flow once on a Korean-language phone; an agent replays the saved script.
+    // The saved script goes to a config folder of this test's own, never the personal library.
+    let config = tempfile::tempdir().expect("a config folder");
+    let p = phone_with(&[("IFA_CONFIG_DIR", &config.path().to_string_lossy())]);
+    p.launch(SETTINGS, true);
+    let r = p.ok(&["record-script", "start", "--name", "real-settings-about"]);
+    assert_eq!(r["state"], "recording", "{r}");
+    eprintln!("On the phone, by hand: tap 일반, then 정보. Waiting up to 120 s for 정보 to show.");
+    let mut shown = false;
+    for _ in 0..120 {
+        if shows_title(&p.elements(false), "정보") {
+            shown = true;
+            break;
+        }
+        sleep_ms(1000);
+    }
+    assert!(shown, "정보 did not show within 120 s");
+    sleep_ms(2000);
+    let r = p.ok(&["record-script", "stop"]);
+    assert_eq!(r["unknown_steps"], 0, "{r}");
+    let path = r["path"].as_str().expect("the saved path");
+    assert!(path.starts_with(&*config.path().to_string_lossy()), "saved outside the test's folder: {path}");
+    let text = std::fs::read_to_string(path).expect("the saved script");
+    for want in ["launch(\"com.apple.Preferences\", { restart: true });", "\"label\":\"일반\"", "\"label\":\"정보\""]
+    {
+        assert!(text.contains(want), "the script lacks {want}: {text}");
+    }
+
+    // Away from Settings, then the replay brings it back to 정보.
+    p.launch(CALCULATOR, false);
+    let r = p.ok(&["run", "real-settings-about"]);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(shows_title(&p.elements(false), "정보"), "the replay did not end on 정보");
+    p.stop();
 }

@@ -10,7 +10,7 @@ IFA_REAL_UDID=<udid> cargo test -- --ignored --test-threads=1
 `IFA_REAL_UDID` names the phone (`ifa devices` lists it). Each check drives the `ifa` binary against it and fails at
 once, saying why, when the variable is unset or `ifa devices` does not list that phone as ready. One file at a time:
 `cargo test --test real_phone` (daemon, environment, guard, media, syslog, DND), `--test real_phone_reading` (reading,
-axauditd restart, list stride), `--test real_phone_input` (gestures, stall, Wi-Fi input, sleep).
+axauditd restart, list stride), `--test real_phone_input` (gestures, stall, Wi-Fi input, sleep, a flow recorded by hand).
 
 Every check refuses to start while the phone's usual daemon is running (stop it yourself with
 `ifa --udid <udid> stop` when nothing of yours runs on it), then runs its own daemon in a temporary state folder
@@ -20,7 +20,9 @@ does not depend on the state folder, so a test daemon could not stay apart from 
 
 Some checks need more than an unlocked phone: the Wi-Fi ones (`IFA_PREFER=wifi` is set for them) need the phone on the
 same Wi-Fi; `guard_t35_banking_app` a banking app open on its transfer screen; `media_landscape_screenshot` an iPhone
-Duo's inner display in landscape; `device_protocol_t28_sleep_rebuilds_without_replay` leaves the phone locked.
+Duo's inner display in landscape; `device_protocol_t28_sleep_rebuilds_without_replay` leaves the phone locked;
+`scripting_s1_7_record_by_hand_and_replay` a person at the phone to tap two rows (its script goes to a temporary
+`IFA_CONFIG_DIR`, never your own scripts folder).
 
 | What to confirm | Test | Spec |
 |---|---|---|
@@ -42,3 +44,4 @@ Duo's inner display in landscape; `device_protocol_t28_sleep_rebuilds_without_re
 | Syslog capture round trip; `<private>` masked; a reset relay restarts without 20–30 s of silence | `syslog_capture_round_trip` | syslog.md |
 | `ifa dnd on/status/off` through Control Center | `dnd_on_status_off` | mcp.md ifa_dnd |
 | On a banking app: read and vertical scroll work; `송금`, a keypad digit, `확인` are refused | `guard_t35_banking_app` | guard.md 35 |
+| `ifa record-script` while a person taps Settings › 일반 › 정보 by hand (Korean phone; the test waits up to 120 s), then `ifa run` of the saved script ends on 정보 | `scripting_s1_7_record_by_hand_and_replay` | scripting.md §1.7 |

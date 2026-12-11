@@ -17,6 +17,8 @@ Structure facts that must hold:
 - `ifa --help` lists the commands in this order: `devices`, `connect`, `diagnose`, `setup`, `doctor`, `read`, `find`,
   `tap`, `swipe`, `pinch`, `scroll`, `type`, `key`, `button`, `launch`, `apps`, `screenshot`, `record`, `view`, `batch`,
   `script`, `run`, `scripts`, `mcp`, `dnd`, `syslog`, `stop`, then the parser's own `help`.
+  `tap`, `swipe`, `pinch`, `scroll`, `type`, `key`, `button`, `launch`, `apps`, `screenshot`, `record`,
+  `record-script`, `batch`, `script`, `run`, `scripts`, `mcp`, `dnd`, `syslog`, `stop`, then the parser's own `help`.
 - Hidden commands (not listed, still accepted): `daemon`, `debug <COMMAND>`.
 - Top level has `-h, --help` and `-V, --version`. Subcommands have `-h, --help` only.
 - `ifa --version` prints `ifa <crate version>` and exits 0. `--help` exits 0.
@@ -59,6 +61,7 @@ Phone column: **no** = runs without selecting a phone; **CLI** = selects a phone
 | `screenshot` | — | `-o, --output <OUTPUT>` (path, none) | daemon |
 | `record` | `<ACTION>` (`start`/`stop`/`status`) | `-o, --output <OUTPUT>` (path, none); `--display <DISPLAY>` (i64, none) | daemon |
 | `view` | — | `--port <PORT>` (u16, default 0 = any free port, shown as `[default: 0]`); `--display <DISPLAY>` (i64, none) | CLI (serves a page on 127.0.0.1 until Ctrl-C; opens `view` streams on the daemon, `view.md`) |
+| `record-script` | `<ACTION>` (`start`/`stop`/`status`) | `--name <NAME>` (string, none) | daemon (request kind `record_script`, `scripting.md` §1.7) |
 | `batch` | `<FILE>` (path or `-` for stdin) | — | daemon |
 | `script` | `<FILE>` (path or `-` for stdin) | `--arg <K=V>` (repeatable string) | daemon |
 | `run` | `<NAME>` | `--arg <K=V>` (repeatable string) | daemon (request kind `script`) |
@@ -74,7 +77,8 @@ Usage lines shown in help that must match in shape: `ifa connect [OPTIONS] --ip 
 `ifa diagnose [OPTIONS] [-- <IFA_COMMAND>...]`, `ifa launch [OPTIONS] <APP> [-- <ARGUMENTS>...]`,
 `ifa pinch [OPTIONS] [DIRECTION]`, `ifa find [OPTIONS] <SELECTOR>`, `ifa tap [OPTIONS] <TARGET>`.
 
-Words the CLI does not check itself (direction words, key names, button names, record/dnd/syslog actions, syslog level)
+Words the CLI does not check itself (direction words, key names, button names, record/record-script/dnd/syslog actions,
+syslog level, saved-script names)
 are passed to the daemon, which refuses a bad one with `invalid_argument` (details in the feature files).
 
 ### 3.1 What the CLI does before sending
@@ -287,7 +291,8 @@ failure, `→` a hint or action, `·` a candidate, `⚠` a warning, `!` a doctor
   `✓ syslog running  seen 5000  kept 1234  unparsed 0`,
   `  buffer 1234/100000 entries, 683 KiB of 64.0 MiB, seq 1 to 1234, 0 evicted`,
   `✓ syslog: no capture` (state `none`).
-- **everything else** (tap, swipe, pinch, scroll, type, key, button, launch, screenshot, record, dnd, stop, debug): one
+- **everything else** (tap, swipe, pinch, scroll, type, key, button, launch, screenshot, record, record-script, dnd,
+  stop, debug): one
   line `✓` then `  key=value` for each of these keys that is present and non-null, in this order: `screen_changed`,
   `foreground`, `found`, `scrolls`, `value`, `clipboard_restored`, `path`, `state`, `duration_s`, `frames`,
   `lost_packets`, `stopped`, `on`, `focus`, `set_by_ifa` (for a `type` result, `value` and `screen_changed` are left
@@ -392,3 +397,5 @@ its own language the same way in its own process (its environment is inherited f
 19. stdout piped: the JSON is a single line; stdout a terminal: pretty-printed.
 20. Two phones A and B, each daemon taking 1.5 s per request: `ifa --udid A read` and `ifa --udid B read` started
     together each answer from their own phone, and their requests overlap in time.
+21. `ifa record-script start --name 정보-보기` sends `record_script {"action":"start","name":"정보-보기"}`;
+    `ifa record-script stop` sends `{"action":"stop","name":null}`.

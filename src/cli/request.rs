@@ -151,6 +151,9 @@ pub fn build(command: &Command, now: std::time::Duration) -> Option<Res<Request>
             };
             Ok(("record".to_string(), json!({"action": action, "path": path, "display": opt(*display)})))
         }
+        Command::RecordScript { action, name } => {
+            Ok(("record_script".to_string(), json!({"action": action, "name": opt(name.clone())})))
+        }
         Command::Dnd { action } => Ok(("dnd".to_string(), json!({"action": action}))),
         Command::Syslog {
             action,
@@ -219,6 +222,8 @@ mod tests {
             &["apps"],
             &["screenshot"],
             &["record", "start"],
+            &["record-script", "start", "--name", "x"],
+            &["record-script", "stop"],
             &["dnd", "status"],
             &["syslog", "start"],
         ];
@@ -232,6 +237,25 @@ mod tests {
                 assert!(c.args.contains(&key.as_str()), "{cmd} sends `{key}`, which the registry does not list");
             }
         }
+    }
+
+    /// cli.md acceptance 18.
+    #[test]
+    fn record_script_requests() {
+        use clap::Parser;
+        let build_of = |line: &[&str]| {
+            let cli =
+                super::super::args::Cli::try_parse_from(std::iter::once("ifa").chain(line.iter().copied())).unwrap();
+            build(&cli.command, std::time::Duration::ZERO).unwrap().unwrap()
+        };
+        assert_eq!(
+            build_of(&["record-script", "start", "--name", "정보-보기"]),
+            ("record_script".to_string(), json!({"action": "start", "name": "정보-보기"}))
+        );
+        assert_eq!(
+            build_of(&["record-script", "stop"]),
+            ("record_script".to_string(), json!({"action": "stop", "name": null}))
+        );
     }
 
     #[test]

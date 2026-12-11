@@ -461,6 +461,13 @@ mod tests {
         assert_eq!(forward_request("ifa_run", json!({})).unwrap_err().message, "ifa_run needs `name`");
     }
 
+    /// mcp.md acceptance 21.
+    #[test]
+    fn record_script_is_forwarded_unchanged() {
+        let args = json!({"action": "stop", "name": "정보-보기"});
+        assert_eq!(forward_request("ifa_record_script", args.clone()).unwrap(), ("record_script".to_string(), args));
+    }
+
     #[test]
     fn paths_and_apps() {
         let e = forward_request("ifa_syslog", json!({"action": "start", "output": "log.jsonl"})).unwrap_err();
