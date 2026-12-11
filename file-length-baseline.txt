@@ -1,0 +1,7 @@
+# File-length backstop baseline (tests/file_length.rs).
+# Hand-written source (.rs .mjs .js .sh .py .swift) under src/ and app-api/ may not pass 1500 lines; test/, tests/,
+# fixtures/, target/, node_modules/, vendor/ and dot folders are not scanned. A file listed below was already past it
+# and may not grow past its number.
+# Never raise a number without asking; a PR that raises one says why in its body. A file that shrinks keeps its
+# number until someone lowers it by hand; a file at or under 1500 lines can drop its line.
+app-api/lib/fleet.mjs 1573
