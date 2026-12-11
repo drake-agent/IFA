@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Runs the full check loop before a push. Turn on per clone: git config core.hooksPath .githooks
+exec "$(git rev-parse --show-toplevel)/scripts/check.sh"

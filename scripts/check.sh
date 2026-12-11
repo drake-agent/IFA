@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# The one check loop: CI (linux, macos, app-api jobs), agents and the pre-push hook all run this.
+#   scripts/check.sh rust      cargo fmt, clippy, nextest (profile ci) and doctests
+#   scripts/check.sh app-api   node --check on every app-api .mjs file, then the app-api Node tests
+#   scripts/check.sh           both, rust first
+# The first failing step stops the script with its exit status.
+set -euo pipefail
+
+usage() {
+  echo "usage: scripts/check.sh [rust|app-api]" >&2
+  exit 2
+}
+
+check_rust() {
+  cargo fmt --check
+  cargo clippy --all-targets --locked -- -D warnings
+  cargo nextest run --locked --profile ci
+  cargo test --doc --locked
+}
+
+check_app_api() {
+  local file
+  while IFS= read -r -d '' file; do
+    node --check "$file"
+  done < <(find app-api -name node_modules -prune -o -name '*.mjs' -type f -print0)
+
+  # The tests start fleet managers; give them a fresh state folder so they never load or run an operator's jobs.
+  fleet_state=$(mktemp -d)
+  trap 'rm -rf "$fleet_state"' EXIT
+  IFA_FLEET_STATE_DIR="$fleet_state" node --test app-api/test/*.test.mjs
+}
+
+[ $# -le 1 ] || usage
+cd "$(dirname "$0")/.."
+case "${1:-all}" in
+  rust) check_rust ;;
+  app-api) check_app_api ;;
+  all)
+    check_rust
+    check_app_api
+    ;;
+  *) usage ;;
+esac
