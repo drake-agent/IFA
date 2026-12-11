@@ -58,3 +58,14 @@ jobs:
       - uses: taiki-e/install-action@nextest
       - run: cargo nextest run --locked --profile ci
       - run: cargo test --doc --locked
+
+  app-api:
+    # macOS: on Linux, Tesseract finds no text in the rendered SoM wireframe (som.test.mjs, --psm 11).
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: brew install tesseract tesseract-lang && python3 -m pip install --break-system-packages Pillow
+      - run: node --test app-api/test/*.test.mjs
