@@ -32,6 +32,12 @@ pub fn config_dir() -> PathBuf {
     }
 }
 
+/// The one name a phone's daemon files go by: the UDID in ASCII lowercase,
+/// so every spelling of a UDID reaches the same daemon.
+pub fn daemon_key(udid: &str) -> String {
+    udid.to_ascii_lowercase()
+}
+
 /// `<state dir>/<udid><suffix>`, e.g. `.sock`, `.pid`, `.log`.
 pub fn state_file(udid: &str, suffix: &str) -> PathBuf {
     state_dir().join(format!("{udid}{suffix}"))

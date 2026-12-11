@@ -2,7 +2,6 @@
 //! watchdog (budget, start, holding client) and dropping the guard clears it,
 //! so whatever holds the session is watched.
 
-use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -45,11 +44,9 @@ impl Watched {
 
     /// Wait for the session in arrival order, then hold it for at most
     /// `budget`; `back`: the holding request's client, if any.
-    pub fn take(&self, budget: Duration, back: Option<Arc<Back>>) -> impl Future<Output = Held<'_>> {
-        async move {
-            let state = self.state.lock().await;
-            self.held(state, budget, back)
-        }
+    pub async fn take(&self, budget: Duration, back: Option<Arc<Back>>) -> Held<'_> {
+        let state = self.state.lock().await;
+        self.held(state, budget, back)
     }
 
     /// Hold the session only if nobody holds it now.

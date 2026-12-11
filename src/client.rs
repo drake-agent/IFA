@@ -53,7 +53,7 @@ impl Endpoint {
     }
 
     pub fn in_dir(dir: &Path, udid: &str) -> Endpoint {
-        let key = udid.to_ascii_lowercase();
+        let key = crate::paths::daemon_key(udid);
         let sock =
             if cfg!(windows) { PathBuf::from(format!(r"\\.\pipe\ifa-{key}")) } else { dir.join(format!("{key}.sock")) };
         Endpoint {

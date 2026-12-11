@@ -83,7 +83,9 @@ async fn a_request_queued_behind_a_long_one_waits_through_silence_and_the_record
     let secs = Duration::from_secs;
     let silence = secs(2);
     assert!(silence >= EXTRA * 3 / 2);
-    let d = daemon_at(dir.path(), &fake, &[("script", secs(8)), ("status", secs(1))], Some(("status", silence)));
+    let script = ("script", secs(8));
+    let status = ("status", secs(1));
+    let d = daemon_at(dir.path(), &fake, &[script, status], Some(("status", silence)));
     let ep = d.ep.clone();
 
     let mp4 = dir.path().join("rec.mp4");
@@ -134,7 +136,7 @@ async fn a_daemon_hung_on_its_running_request_stops_itself() {
     let v = request_at(&d.ep, "read", json!({}), &opts()).await.unwrap();
     let waited = sent.elapsed();
     let e = Fail::from_json(&v).expect("a failure");
-    assert_eq!(e.code, "daemon_timeout", "{v}");
+    assert_eq!(e.code, crate::codes::DAEMON_TIMEOUT, "{v}");
     assert_eq!(e.outcome, Outcome::Unknown);
     assert_eq!(e.message, "the daemon did not answer within 2 s and was stopped");
     assert!(e.hint.is_some());
@@ -250,7 +252,7 @@ async fn a_view_hung_at_start_is_watched_and_named_to_the_queue() {
     assert_eq!(stop_within(&d, Duration::from_secs(4)).await, vec![2], "the hung view did not stop the daemon");
     assert!(!d.ep.pid.exists() && !d.ep.sock.exists(), "the stopped daemon's files stayed");
     let v = view.await.unwrap().unwrap();
-    assert_eq!(v.pointer("/error/code"), Some(&json!("daemon_timeout")), "{v}");
+    assert_eq!(v.pointer("/error/code"), Some(&json!(crate::codes::DAEMON_TIMEOUT)), "{v}");
 
     let lines = queued.await.unwrap();
     let first = lines.first().expect("a queued line");

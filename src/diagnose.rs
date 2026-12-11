@@ -192,7 +192,7 @@ fn recent_events() -> Value {
 
 fn daemon_logs(udid: Option<&str>) -> Value {
     let Some(u) = udid.filter(|u| paths::valid_udid(u)) else { return json!([]) };
-    let p = crate::client::Endpoint::for_udid(u).log;
+    let p = paths::state_file(&paths::daemon_key(u), ".log");
     if !p.exists() {
         return json!([]);
     }
