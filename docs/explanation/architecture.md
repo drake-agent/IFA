@@ -27,11 +27,11 @@ flowchart TD
 
 [`tests/layers.rs`](../../tests/layers.rs) also enforces a strict 10-layer dependency DAG across `src/` (top modules may only depend on lower layers, with zero cycles):
 
-1. **surfaces** — `main`, `cli`, `client`, `daemon`, `mcp`, `script`, `batch`, `human`
+1. **surfaces** — `main`, `cli`, `client`, `daemon`, `mcp`, `script`, `batch`, `human`, `viewer`
 2. **commands** — `registry`
 3. **handlers** — `actions`, `typing`, `dnd`, `listread`, `doctor`, `diagnose`, `devices`, `connect`, `scripts`
 4. **context** — `ctx`
-5. **streams** — `syslog`, `record`
+5. **streams** — `syslog`, `record`, `view`
 6. **device** — `device`, `video`, `ddi`
 7. **reading** — `ax`, `selector`, `geometry`, `guard`, `keys`
 8. **model** — `model`

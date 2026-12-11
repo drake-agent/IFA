@@ -22,7 +22,7 @@
 
 ## Reference
 
-- [IFA Reference Index](docs/reference/index.md): Quick lookup for global flags, exit codes, all 26 visible CLI commands, all 22 MCP tools, selector syntax, keys/buttons, `config.toml`, `IFA_*` environment variables, and daemon time budgets.
+- [IFA Reference Index](docs/reference/index.md): Quick lookup for global flags, exit codes, all 27 visible CLI commands, all 22 MCP tools, selector syntax, keys/buttons, `config.toml`, `IFA_*` environment variables, and daemon time budgets.
 - [Documentation Hub](docs/README.md): Four-quadrant Diátaxis overview and links into the behavior specs.
 - [Behavior Spec Overview](spec/README.md): Contract boundaries, dependencies, vendored `jktcp` rationale, and acceptance fixtures.
 - [CLI Surface Spec](spec/cli.md): Exact CLI flags, JSON result envelope, phone selection precedence, and `--human` output rules.

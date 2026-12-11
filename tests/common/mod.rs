@@ -25,6 +25,38 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const UDID: &str = "FAKE-0001";
 
+/// The commands of `ifa --help` in order, then clap's `help`.
+pub const COMMAND_ORDER: &[&str] = &[
+    "devices",
+    "connect",
+    "diagnose",
+    "setup",
+    "doctor",
+    "read",
+    "find",
+    "tap",
+    "swipe",
+    "pinch",
+    "scroll",
+    "type",
+    "key",
+    "button",
+    "launch",
+    "apps",
+    "screenshot",
+    "record",
+    "view",
+    "batch",
+    "script",
+    "run",
+    "scripts",
+    "mcp",
+    "dnd",
+    "syslog",
+    "stop",
+    "help",
+];
+
 /// Held by every sandbox that changes this process's environment.
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
