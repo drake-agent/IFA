@@ -123,8 +123,22 @@ fn step_kind_sentence_matches_the_list() {
         .and_then(|r| r.split_once(')'))
         .expect("step_kinds.txt link is broken")
         .1;
+    let mut in_code = false;
+    let mut end = after.len();
+    let mut chars = after.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '`' => in_code = !in_code,
+            '.' if !in_code && chars.peek().is_none_or(|(_, n)| n.is_whitespace()) => {
+                end = i;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let sentence = &after[..end];
     assert_eq!(
-        ticks(after),
+        ticks(sentence),
         lines("spec/acceptance-data/step_kinds.txt"),
         "Batch step kinds sentence drifted from step_kinds.txt"
     );
