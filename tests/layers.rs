@@ -271,7 +271,7 @@ fn architecture_doc_lists_the_layers() {
     let page = read("docs/explanation/architecture.md");
     let item = regex::Regex::new(r"^(\d+)\. \*\*([a-z]+)\*\* — (.*)$").unwrap();
     let tick = regex::Regex::new(r"`([^`]+)`").unwrap();
-    let documented: Vec<(String, Vec<String>)> = page
+    let documented: Vec<(String, BTreeSet<String>)> = page
         .lines()
         .skip_while(|l| !l.starts_with("### Strict one-way module layers"))
         .skip(1)
@@ -279,7 +279,7 @@ fn architecture_doc_lists_the_layers() {
         .filter_map(|l| item.captures(l))
         .map(|c| (c[2].to_string(), tick.captures_iter(&c[3]).map(|m| m[1].to_string()).collect()))
         .collect();
-    let real: Vec<(String, Vec<String>)> =
+    let real: Vec<(String, BTreeSet<String>)> =
         LAYERS.iter().map(|(n, mods)| (n.to_string(), mods.iter().map(|m| m.to_string()).collect())).collect();
     assert_eq!(documented, real, "architecture.md §1 layer list drifted from LAYERS");
 

@@ -113,11 +113,11 @@ fn environment_table_matches_the_variables() {
 #[test]
 fn step_kind_sentence_matches_the_list() {
     let page = reference();
-    let line = page
-        .lines()
-        .find(|l| l.contains("step_kinds.txt`]("))
+    let paragraph = page
+        .split("\n\n")
+        .find(|p| p.contains("step_kinds.txt`]("))
         .expect("the Batch step kinds sentence naming step_kinds.txt is gone");
-    let after = line
+    let after = paragraph
         .split("step_kinds.txt`](")
         .nth(1)
         .and_then(|r| r.split_once(')'))
@@ -195,7 +195,7 @@ fn count_figures_match_the_real_counts() {
 
 #[test]
 fn cited_paths_exist() {
-    let link = Regex::new(r"\]\(([^)\s]+)\)").unwrap();
+    let link = Regex::new(r#"\]\(([^)\s]+)(?:\s+"[^"]*")?\)"#).unwrap();
     let ext = Regex::new(r"\.[A-Za-z0-9]+$").unwrap();
     let mut missing = Vec::new();
     for page in ["AGENTS.md", "llms.txt"] {
