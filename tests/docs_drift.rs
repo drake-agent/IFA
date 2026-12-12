@@ -123,8 +123,11 @@ fn step_kind_sentence_matches_the_list() {
         .and_then(|r| r.split_once(')'))
         .expect("step_kinds.txt link is broken")
         .1;
+    let sentence = after.split("\n#").next().unwrap_or(after);
+    let sentence = sentence.split(". ").next().unwrap_or(sentence);
+    let sentence = sentence.trim_end().trim_end_matches('.');
     assert_eq!(
-        ticks(after),
+        ticks(sentence),
         lines("spec/acceptance-data/step_kinds.txt"),
         "Batch step kinds sentence drifted from step_kinds.txt"
     );
