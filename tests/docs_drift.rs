@@ -123,9 +123,20 @@ fn step_kind_sentence_matches_the_list() {
         .and_then(|r| r.split_once(')'))
         .expect("step_kinds.txt link is broken")
         .1;
-    let sentence = after.split("\n#").next().unwrap_or(after);
-    let sentence = sentence.split(". ").next().unwrap_or(sentence);
-    let sentence = sentence.trim_end().trim_end_matches('.');
+    let mut in_code = false;
+    let mut end = after.len();
+    let mut chars = after.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '`' => in_code = !in_code,
+            '.' if !in_code && chars.peek().is_none_or(|(_, n)| n.is_whitespace()) => {
+                end = i;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let sentence = &after[..end];
     assert_eq!(
         ticks(sentence),
         lines("spec/acceptance-data/step_kinds.txt"),
