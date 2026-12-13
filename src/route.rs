@@ -75,8 +75,15 @@ impl Source {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Candidate {
-    Usb { device_id: u32 },
-    Wifi { addr: WifiAddr, source: Source },
+    /// `udid` is usbmuxd's own spelling, which names the pairing record.
+    Usb {
+        device_id: u32,
+        udid: String,
+    },
+    Wifi {
+        addr: WifiAddr,
+        source: Source,
+    },
 }
 
 impl Candidate {
@@ -110,7 +117,7 @@ pub fn candidates(udid: &str, listing: Option<&Listing>, saved: Option<WifiAddr>
     for r in rows {
         match (r.connection, &r.address) {
             (Conn::Usb, _) => {
-                let c = Candidate::Usb { device_id: r.device_id };
+                let c = Candidate::Usb { device_id: r.device_id, udid: r.udid.clone() };
                 if !usb.contains(&c) {
                     usb.push(c);
                 }
@@ -403,7 +410,7 @@ pub async fn open_with_identity(udid: &str) -> Result<(Route, Option<Identity>),
         let mux = mux.clone();
         async move {
             match c {
-                Candidate::Usb { device_id } => open_usb(udid, device_id, &mux).await.map(|r| (r, None)),
+                Candidate::Usb { device_id, udid } => open_usb(&udid, device_id, &mux).await.map(|r| (r, None)),
                 Candidate::Wifi { addr, source } => open_wifi(udid, &addr, source).await.map(|(r, i)| (r, Some(i))),
             }
         }
@@ -459,7 +466,7 @@ mod tests {
 
     #[tokio::test]
     async fn device_protocol_t6_candidate_fallthrough() {
-        let usb = Candidate::Usb { device_id: 1 };
+        let usb = Candidate::Usb { device_id: 1, udid: "PHONE".into() };
         let saved = Candidate::Wifi { addr: WifiAddr::parse("192.0.2.1").unwrap(), source: Source::Cached };
         let mut tried = Vec::new();
         let r = try_candidates(&[usb.clone(), saved.clone()], |c| {

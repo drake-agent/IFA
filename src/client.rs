@@ -365,7 +365,8 @@ pub async fn stop_at(ep: &Endpoint) -> Stop {
 
 /// Send `shutdown` and wait up to `wait` for its reply. With a reply, wait up
 /// to 5 s for the daemon to let go of the phone (its endpoint stops answering
-/// and its lock is free), so a replacement can start. Anything else (no
+/// and its lock is free), so a replacement can start, then clear what older
+/// daemons of the phone left (through [`clear_stale`]). Anything else (no
 /// connection, a failed write, no reply in time, a line that is not a reply)
 /// never kills: it goes to [`clear_stale`].
 pub async fn stop_with(ep: &Endpoint, wait: Duration) -> Stop {
@@ -375,7 +376,10 @@ pub async fn stop_with(ep: &Endpoint, wait: Duration) -> Stop {
     let until = Instant::now() + Duration::from_secs(5);
     loop {
         if connect_any(ep).await.is_err() && owner_gone(ep) {
-            return Stop::Stopped;
+            return match clear_stale(ep) {
+                Stop::StillRunning => Stop::StillRunning,
+                Stop::Stopped | Stop::NotRunning => Stop::Stopped,
+            };
         }
         if Instant::now() >= until {
             return Stop::StillRunning;
@@ -483,12 +487,16 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// holding each of their locks and only when none of their pid files names a
 /// live daemon of this phone.
 /// [`Stop::Stopped`]: nobody owned the phone and its files are gone;
-/// [`Stop::NotRunning`]: nobody owned it and there were none;
+/// [`Stop::NotRunning`]: nobody owned it and there were none (or no state
+/// folder);
 /// [`Stop::StillRunning`]: a lock is held or cannot be checked, a live daemon
-/// of this phone is named, or a file could not be removed.
+/// of this phone is named, a file could not be removed, or the state folder
+/// cannot be read.
 pub fn clear_stale(ep: &Endpoint) -> Stop {
-    if !ep.dir.exists() {
-        return Stop::NotRunning;
+    match std::fs::read_dir(&ep.dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Stop::NotRunning,
+        Err(_) => return Stop::StillRunning,
+        Ok(_) => {}
     }
     let all: Vec<Endpoint> = std::iter::once(ep.clone()).chain(other_spellings(ep)).collect();
     let mut locks = Vec::new();
@@ -678,6 +686,12 @@ mod tests {
         }
     }
 
+    /// These tests spawn processes and make sockets and locks. On macOS a
+    /// socket is marked close-on-exec only after it is made, so a process
+    /// another test spawns in between keeps it listening; they run one at a
+    /// time.
+    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn short_dir() -> tempfile::TempDir {
         tempfile::Builder::new().prefix("iphc").tempdir_in("/tmp").unwrap()
     }
@@ -688,6 +702,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_silent_daemon_is_waited_for_and_never_stopped() {
+        let _one = ONE_AT_A_TIME.lock().await;
         let dir = short_dir();
         let ep = Endpoint::in_dir(dir.path(), "FAKE");
         let listener = tokio::net::UnixListener::bind(&ep.sock).unwrap();
@@ -718,6 +733,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_without_answer_removes_files_only_when_nobody_owns_the_phone() {
+        let _one = ONE_AT_A_TIME.lock().await;
         let dir = short_dir();
         let ep = Endpoint::in_dir(dir.path(), "FAKE");
         let listener = tokio::net::UnixListener::bind(&ep.sock).unwrap();
@@ -774,6 +790,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_clears_a_killed_daemon_only_when_nobody_owns_the_phone() {
+        let _one = ONE_AT_A_TIME.lock().await;
         let dir = short_dir();
         let ep = Endpoint::in_dir(dir.path(), "FAKE");
         let wait = Duration::from_millis(200);
@@ -815,6 +832,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_older_daemon_under_another_spelling_owns_the_phone() {
+        let _one = ONE_AT_A_TIME.blocking_lock();
         let dir = short_dir();
         let ep = Endpoint::in_dir(dir.path(), "0000810a-00ab");
         std::fs::write(dir.path().join("0000810A-00AB.pid"), dead_pid().to_string()).unwrap();
@@ -829,12 +847,37 @@ mod tests {
         drop(mine);
     }
 
+    // Real case: the state folder cannot be read (another account's), so
+    // ownership cannot be checked: stop must not say nothing was running.
+    #[cfg(unix)]
+    #[test]
+    fn stop_is_still_running_when_the_state_folder_is_unreadable() {
+        let _one = ONE_AT_A_TIME.blocking_lock();
+        use std::os::unix::fs::PermissionsExt;
+        let dir = short_dir();
+        let state = dir.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let ep = Endpoint::in_dir(&state, "0000810a-00ab");
+        let readable = std::fs::read_dir(&state).is_ok();
+        let got = clear_stale(&ep);
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if readable {
+            // Running as root: permissions do not apply.
+            return;
+        }
+        assert!(matches!(got, Stop::StillRunning), "{got:?}");
+        let gone = Endpoint::in_dir(&dir.path().join("missing"), "0000810a-00ab");
+        assert!(matches!(clear_stale(&gone), Stop::NotRunning));
+    }
+
     // Real case: on a case-sensitive volume an older build's daemon still
     // answers on the socket named by the UDID as typed; a request under the
     // lower-case key reaches it (so it can be told to stop and be replaced).
     #[cfg(unix)]
     #[tokio::test]
     async fn a_request_reaches_an_older_daemon_under_another_spelling() {
+        let _one = ONE_AT_A_TIME.lock().await;
         let dir = short_dir();
         let ep = Endpoint::in_dir(dir.path(), "0000810a-00ab");
         let listener = tokio::net::UnixListener::bind(dir.path().join("0000810A-00AB.sock")).unwrap();
@@ -861,6 +904,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stop_clears_a_killed_older_daemon_under_another_spelling() {
+        let _one = ONE_AT_A_TIME.blocking_lock();
         let dir = short_dir();
         let ep = Endpoint::in_dir(dir.path(), "0000810a-00ab");
         let (sock, pid) = (dir.path().join("0000810A-00AB.sock"), dir.path().join("0000810A-00AB.pid"));
@@ -877,6 +921,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stop_is_not_stopped_while_the_stale_files_stay() {
+        let _one = ONE_AT_A_TIME.blocking_lock();
         use std::os::unix::fs::PermissionsExt;
         let dir = short_dir();
         let ep = Endpoint::in_dir(dir.path(), "FAKE");
@@ -896,6 +941,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_process_is_found_or_gone() {
+        let _one = ONE_AT_A_TIME.blocking_lock();
         assert!(matches!(process_command(std::process::id()), Probe::Found(..)));
         assert!(matches!(process_command(dead_pid()), Probe::Gone));
     }
@@ -903,6 +949,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn closed_without_reply_is_connection_lost_and_not_resent() {
+        let _one = ONE_AT_A_TIME.lock().await;
         let dir = short_dir();
         let ep = Endpoint::in_dir(dir.path(), "FAKE");
         let listener = tokio::net::UnixListener::bind(&ep.sock).unwrap();
@@ -955,6 +1002,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn closed_while_queued_is_not_sent_and_after_start_is_unknown() {
+        let _one = ONE_AT_A_TIME.lock().await;
         let queued = r#"{"queued":true,"running":{"budget_ms":900000,"running_ms":5},"pid":7}"#;
         let started = r#"{"started":true,"budget_ms":90000,"pid":7}"#;
         let (e, writes) = closes_after(vec![queued]).await;
@@ -969,6 +1017,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn outdated_three_times_gives_up() {
+        let _one = ONE_AT_A_TIME.lock().await;
         let dir = short_dir();
         let ep = Endpoint::in_dir(dir.path(), "FAKE");
         let listener = tokio::net::UnixListener::bind(&ep.sock).unwrap();

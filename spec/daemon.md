@@ -220,7 +220,10 @@ Five rules hold by construction, each in one place:
    is held or cannot be checked, or whose pid file names a live daemon of this phone. A starting daemon and the
    stale-file check use this one rule; a new daemon also refuses while any spelling's endpoint answers. A client
    (a request, `ifa stop`) that finds no daemon at the key's endpoint connects to another spelling's endpoint that
-   answers, so an older build's daemon there is reached, told to stop when outdated, and replaced.
+   answers, so an older build's daemon there is reached, told to stop when outdated, and replaced. After a
+   shutdown reply and release, `ifa stop` still clears what older daemons of the phone left through `clear_stale`;
+   a state folder that cannot be read counts as still running. A USB route names the pairing record by usbmuxd's
+   own spelling of the UDID.
 4. **One stop path.** In `ifa stop`, every outcome other than a `shutdown` reply goes to the lock-guarded stale-file
    check. It takes the key's lock and the lock of every other spelling that has one, and reads every spelling's pid
    file: all locks free and no live daemon of this phone named → the socket and pid files of every spelling removed
