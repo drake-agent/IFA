@@ -28,11 +28,13 @@ pub fn render(cmd: &str, v: &Value) -> String {
 }
 
 /// Script recordings a daemon left behind (`record_script`'s `recovered`):
-/// one line each, the saved file or the draft kept with its error.
+/// one line each: the saved file, the draft removed unpublished, or the
+/// draft kept with its error.
 fn recovered(v: &Value, out: &mut Vec<String>) {
     for r in v.get("recovered").and_then(Value::as_array).into_iter().flatten() {
         let path = s(r, "path").unwrap_or("");
         match s(r, "error") {
+            None if r["removed"] == true => out.push(format!("removed unpublished  {path}")),
             None => out.push(format!("recovered  {path}")),
             Some(e) => out.push(format!("not recovered  {path}: {e}")),
         }
@@ -443,10 +445,11 @@ mod tests {
     #[test]
     fn recovered_recordings_are_shown() {
         let v = json!({"ok": true, "state": "idle", "elapsed_ms": 3,
-            "recovered": [{"path": "/c/scripts/r.js"}, {"path": "/s/x.claim", "error": "denied"}]});
+            "recovered": [{"path": "/c/scripts/r.js"}, {"path": "/s/x.claim", "error": "denied"},
+                {"path": "/s/y.draft", "removed": true}]});
         assert_eq!(
             render("record_script", &v),
-            "✓  state=idle  3 ms\nrecovered  /c/scripts/r.js\nnot recovered  /s/x.claim: denied"
+            "✓  state=idle  3 ms\nrecovered  /c/scripts/r.js\nnot recovered  /s/x.claim: denied\nremoved unpublished  /s/y.draft"
         );
         let v = json!({"ok": false, "error": {"code": "no_recording", "message": "no script recording to stop"},
             "recovered": [{"path": "/c/scripts/r.js"}]});

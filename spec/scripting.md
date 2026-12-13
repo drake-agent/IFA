@@ -188,48 +188,61 @@ A person shows a flow once on the phone; ifa saves it as a saved script (§1.6) 
   `ifa record-script status` / `{action: "status"}` answers `{state: "recording", name?, steps}` (`steps` = settled
   steps so far) or `{state: "idle"}`; it reads nothing from the phone. Any client that reaches that phone's daemon may
   call `status` or `stop`; there is no per-caller ownership.
-- **Private draft.** While it runs, the recording is only a private draft in the daemon's state folder:
-  `<state dir>/record-script/<udid>.draft` (the UDID as given, like the daemon's socket; folder 0700, file 0600; one per phone, a fixed short name that never ends
-  in `.js`), holding the name given at `start` (or none) on its first line and the script below it. Nothing of a
-  running recording is in the scripts folder, so `ifa scripts` never lists it. Whenever the script it would hold
-  changes (a settled step, or a new watch-list value that hides a written string), the daemon rebuilds the whole text
-  from the steps with the watch list so far and replaces the draft atomically (a private temp file in the same folder,
-  synced, renamed over), then syncs the folder. A step is durable once its write finished: a daemon that ends in any
-  way (SIGKILL and power loss included) leaves a complete draft with every durable step; at most the step being
-  settled is lost. Until `stop` a launch names the app as the phone shows it; replay resolves that name (§1.6). The
-  watch list is never written anywhere. `start` keeps the name checks below and creates nothing in the scripts folder; a
-  taken name → `not_sent` `write_failed` (`path` = that file), a draft folder it cannot write → `not_sent`
-  `write_failed`, and nothing is recorded.
+- **Private draft.** While it runs, the recording is only a private draft in the daemon's state folder, its own file
+  for each recording: `<state dir>/record-script/<key>.<order>-<hex>.draft` (`<key>` = the lower-case UDID, as for the
+  daemon's socket, `daemon.md` §2; `<order>` = 20 digits that sort in start order; `<hex>` = 32 random hex digits;
+  folder 0700, file 0600; never ending in `.js`). Each successful `start` creates a new one (create-new, another name
+  on a clash) and later writes replace only that file. It holds the name given at `start` (or none) on its first line
+  and the script below it. Nothing of a running recording is in the scripts folder, so `ifa scripts` never lists it.
+  Whenever the script it would hold changes (a settled step, or a new watch-list value that hides a written string),
+  the daemon rebuilds the whole text from the steps with the watch list so far and replaces the draft atomically (a
+  private temp file in the same folder, synced, renamed over), then syncs the folder; a write it skips because the
+  text is unchanged is not a failure. A step is durable once its write finished: a daemon that ends in any way (SIGKILL
+  and power loss included) leaves a complete draft with every durable step; at most the step being settled is lost.
+  Until `stop` a launch names the app as the phone shows it; replay resolves that name (§1.6). The watch list is never
+  written anywhere. `start` keeps the name checks below and creates nothing in the scripts folder; before the first
+  draft write it syncs the drafts folder, the state dir and the state dir's parent. A taken name → `not_sent`
+  `write_failed` (`path` = that file), a draft folder it cannot write or sync → `not_sent` `write_failed`, and nothing
+  is recorded. Drafts left by earlier recordings never block a `start`. Files of the old fixed names
+  (`<udid>.draft`, `<udid>.hidden`) are left untouched.
 - **One publish at `stop`.** `ifa record-script stop [--name <name>]` / `{action: "stop", name?}`: one last reading,
-  launches by bundle id, the final draft written, then the script is published once as `<config dir>/scripts/<name>.js`
-  (the daemon's config dir; the name `--name`, else `start`'s, else `recorded-<YYYYMMDDTHHMMSSmmmZ>` with `-2`, `-3`… if
-  taken): a 0600 temp file of a short fixed-length name in the scripts folder, linked or renamed to the target without
-  replacing anything, the folder synced, then the draft removed (kept when that sync fails: the file is published all
-  the same, and recovery removes the draft next to the same text). New folders are synced into their parents. The answer is `{path, name, known_steps,
-  unknown_steps, skipped_steps}`; exactly one file is left, under that name, and no draft. A name already used by a
+  launches by bundle id, the final draft written (its first line now marked with the name it publishes under), then
+  the script is published once as `<config dir>/scripts/<name>.js` (the daemon's config dir; the name `--name`, else
+  `start`'s, else `recorded-<YYYYMMDDTHHMMSSmmmZ>` with `-2`, `-3`… if taken): a 0600 temp file of a short
+  fixed-length name in the scripts folder, linked or renamed to the target without replacing anything, the folder
+  synced, then the draft removed (kept when that sync fails: the file is published all the same, and recovery removes
+  the draft next to the same text). A scripts folder the publish creates is synced into its parent first, and a
+  failure there refuses the publish. The answer is `{path, name, known_steps, unknown_steps, skipped_steps}`; exactly
+  one file is left, under that name, and no draft. A name already used by a
   file (also one written there by someone else during the recording) → `not_sent` `write_failed` (`path` = that file):
   that file, the draft and the recording stay as they are, and `stop --name <free>` can still publish. A publish that
   fails for another reason (a scripts folder it cannot write) is answered the same way, `write_failed` with the target
   path: the draft and the recording stay and `stop` can be retried. With no recording → `not_sent` `no_recording` `no
   script recording to stop`. A name `ifa run` would refuse (§1.6), with surrounding spaces or control characters, or a
   built-in example's name → `invalid_argument`. Other keys or actions → `invalid_argument`.
-- **Recovery.** A draft left behind (the daemon was stopped, killed or crashed, or the power went) is published at the
-  next start of that phone's daemon, before it takes any command (and again before a new `start`): under its start
-  name when free, else a `recorded-…` name, then removed. Recovery publishes only a non-empty, unmarked draft it could
-  first take out of its place (renamed to a claim beside it); a `recorded-…` name is written into the claim before it
-  is used, and a target already holding the draft's exact text means the publish was done, so only the draft is
-  removed (never a second copy). The daemon holds `<state dir>/<udid>.lock` for its life, so one daemon per phone
-  recovers and records. A draft that cannot be published stays in the state folder. The
-  next `record_script` call on that phone (whatever it answers) carries `recovered: [{path}]` once: the published file,
-  or the draft left behind with `error`.
+- **Recovery.** Drafts left behind (the daemon was stopped, killed or crashed, or the power went) are handled at the
+  next start of that phone's daemon, before it takes any command: every draft of that phone, only regular files named
+  exactly as its drafts, one recording at a time in start order. A recording with a `.hidden` file, or an empty draft,
+  is removed and never published. Any other is first taken out of its place (renamed to a `.claim` beside it), then
+  published under its start name when free, else a `recorded-…` name, then removed; a `recorded-…` name is written into
+  the claim (marked as chosen) before it is used. A target already holding the draft's exact text counts as published
+  (so only the draft is removed, never a second copy) only when the draft's first line marks that name as the one it
+  chose to publish under; the claim goes only once the scripts folder is synced. Another recording's files are never
+  touched. The daemon holds `<state dir>/<key>.lock` for its life, so one daemon per phone recovers and records. A
+  draft that cannot be handled stays in the state folder. The next `record_script` call on that phone (whatever it
+  answers) carries `recovered: [...]` once, one entry per recording: `{path}` (the published file),
+  `{path, removed: true}` (removed unpublished) or `{path, error}` (left behind).
 - **A write that fails** ends the recording there, and the next `record_script` call (`stop`, `start` or `status`) answers once
   `not_sent` `write_failed` with `<draft path>: <I/O error>` and `path` (no field value, no step text); the call after
-  that works as usual. The last good draft stays and is recovered as above. When that write had to hide a value newly
-  added to the watch list, the draft is made unpublishable instead and its steps are lost (a typed value is worse than
-  a recording the person can redo): it is deleted, else emptied in place, else marked by `<udid>.hidden` in the draft
-  folder; until one works the daemon retries every 5 s and at exit. Left case, accepted: every one of those failed,
-  the daemon died, and the folder is writable again; recovery then publishes that draft (owner-only), which holds only
-  text the phone showed before any field held it.
+  that works as usual, and a new `start` makes a new draft. The last good draft stays and is recovered as above. When
+  a watch-list value new since the last good write is part of a phone string (a step's title, label or app name) that
+  draft holds, the draft is made unpublishable instead and its steps are lost (a typed value is worse than a recording
+  the person can redo); text ifa generated itself is never compared. Unpublishable means: deleted, else emptied in
+  place, else renamed to its `.hidden` name (same stem), done only once the draft folder is synced. Until then the
+  daemon retries every housekeeping tick (5 s) and at exit, and logs a draft still not done when it exits; only that
+  recording's file is touched. Left case, accepted: every one of those failed, the daemon died, and the folder is
+  writable again; recovery then publishes that draft (owner-only), which holds only text the phone showed before any
+  field held it.
 - While recording, the daemon reads the phone every 500 ms between commands (a command in flight is never waited for;
   a failed reading is skipped), for at most `record_max_secs` (config, default 1800 s); until then the recording keeps
   the daemon from exiting for idleness. A recording left running longer is no longer read. No exit has a rule of its

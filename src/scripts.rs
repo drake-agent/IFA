@@ -202,6 +202,7 @@ pub(crate) async fn record_in(ctx: &mut Ctx, args: Value, dir: &Path) -> Res<Fie
     let list: Vec<Value> = recovered
         .iter()
         .map(|r| match &r.error {
+            None if r.removed => json!({"path": r.path.to_string_lossy(), "removed": true}),
             None => json!({"path": r.path.to_string_lossy()}),
             Some(e) => json!({"path": r.path.to_string_lossy(), "error": e}),
         })

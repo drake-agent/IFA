@@ -43,7 +43,14 @@ pub fn record_script_dir() -> PathBuf {
     state_dir().join("record-script")
 }
 
-/// `<state dir>/<udid><suffix>`, e.g. `.sock`, `.pid`, `.log`.
+/// The name a phone's daemon files go by (socket or pipe, pid, log, lock,
+/// script-recording drafts): its UDID in ASCII lowercase, so every spelling
+/// of one UDID reaches the same daemon (daemon.md).
+pub fn udid_key(udid: &str) -> String {
+    udid.to_ascii_lowercase()
+}
+
+/// `<state dir>/<udid><suffix>`, e.g. `.addr`, `.media`.
 pub fn state_file(udid: &str, suffix: &str) -> PathBuf {
     state_dir().join(format!("{udid}{suffix}"))
 }
@@ -106,6 +113,8 @@ pub fn hex32() -> String {
 /// `.<name>.<32 hex>.tmp` next to it, synced, renamed over. On failure the
 /// temp file is removed and the target is untouched. Parents are created.
 pub fn write_atomic_private(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(test)]
+    fake::write(target)?;
     let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent)?;
     let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -127,6 +136,8 @@ pub fn write_atomic_private(target: &Path, bytes: &[u8]) -> std::io::Result<()> 
 /// Make the names in `dir` durable (a rename or removal inside it survives
 /// a power loss). Windows has no folder handle to sync: nothing to do.
 pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    fake::sync(dir)?;
     #[cfg(unix)]
     {
         std::fs::File::open(dir)?.sync_all()
@@ -160,6 +171,15 @@ pub fn create_dir_synced(dir: &Path) -> std::io::Result<()> {
         Some(parent) => sync_dir(parent),
         None => Ok(()),
     }
+}
+
+/// Sync `dir`, then its parent and that parent's parent, whoever made
+/// them: the folder chain a new file in `dir` needs to survive a power loss.
+pub fn sync_chain(dir: &Path) -> std::io::Result<()> {
+    for d in dir.ancestors().filter(|p| !p.as_os_str().is_empty()).take(3) {
+        sync_dir(d)?;
+    }
+    Ok(())
 }
 
 /// Same, through a temp name `<file>.<uuid>.tmp` (the saved Wi-Fi address).
@@ -206,6 +226,77 @@ pub fn assert_private(p: &Path) {
     }
     #[cfg(not(unix))]
     let _ = p;
+}
+
+/// Test fakes for this thread: a log of folder syncs and atomic writes,
+/// folders whose sync fails, and a full disk for atomic writes.
+#[cfg(test)]
+pub mod fake {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    #[derive(Default)]
+    struct State {
+        log: Option<Vec<String>>,
+        failing_syncs: Vec<PathBuf>,
+        disk_full: bool,
+    }
+
+    thread_local! {
+        static STATE: RefCell<State> = RefCell::new(State::default());
+    }
+
+    /// Start logging `sync <dir>` and `write <file>` lines.
+    pub fn record() {
+        STATE.with(|s| s.borrow_mut().log = Some(Vec::new()));
+    }
+
+    /// The lines logged since [`record`].
+    pub fn log() -> Vec<String> {
+        STATE.with(|s| s.borrow().log.clone().unwrap_or_default())
+    }
+
+    /// Every sync of `dir` fails (`false`: works again).
+    pub fn fail_sync(dir: &Path, fail: bool) {
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.failing_syncs.retain(|d| d != dir);
+            if fail {
+                s.failing_syncs.push(dir.to_path_buf());
+            }
+        });
+    }
+
+    /// Every atomic write fails as on a full disk (`false`: works again).
+    pub fn disk_full(full: bool) {
+        STATE.with(|s| s.borrow_mut().disk_full = full);
+    }
+
+    pub(super) fn sync(dir: &Path) -> std::io::Result<()> {
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            if let Some(log) = s.log.as_mut() {
+                log.push(format!("sync {}", dir.display()));
+            }
+            if s.failing_syncs.iter().any(|d| d == dir) {
+                return Err(std::io::Error::other("fake: the folder sync failed"));
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn write(target: &Path) -> std::io::Result<()> {
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            if let Some(log) = s.log.as_mut() {
+                log.push(format!("write {}", target.display()));
+            }
+            if s.disk_full {
+                return Err(std::io::Error::other("fake: no space left on device"));
+            }
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]

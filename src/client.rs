@@ -40,18 +40,18 @@ impl Endpoint {
         Endpoint::in_dir(&crate::paths::state_dir(), udid)
     }
 
+    /// The files are named by the UDID's path key (any spelling of one UDID
+    /// gives the same ones); `udid` keeps the spelling given.
     pub fn in_dir(dir: &Path, udid: &str) -> Endpoint {
-        let sock = if cfg!(windows) {
-            PathBuf::from(format!(r"\\.\pipe\ifa-{udid}"))
-        } else {
-            dir.join(format!("{udid}.sock"))
-        };
+        let key = crate::paths::udid_key(udid);
+        let sock =
+            if cfg!(windows) { PathBuf::from(format!(r"\\.\pipe\ifa-{key}")) } else { dir.join(format!("{key}.sock")) };
         Endpoint {
             udid: udid.to_string(),
             dir: dir.to_path_buf(),
             sock,
-            pid: dir.join(format!("{udid}.pid")),
-            log: dir.join(format!("{udid}.log")),
+            pid: dir.join(format!("{key}.pid")),
+            log: dir.join(format!("{key}.log")),
         }
     }
 }
@@ -405,7 +405,8 @@ fn kill_pid(pid: u32) {
 
 /// Whether the words after the program are exactly `daemon` once and
 /// `--udid <udid>` (or `--udid=<udid>`) once, optionally with `--human` /
-/// `--json`, in any order, and nothing else.
+/// `--json`, in any order, and nothing else. The UDID matches in any ASCII
+/// case (one daemon per phone, whatever spelling started it).
 pub fn daemon_args_match(rest: &str, udid: &str) -> bool {
     let words: Vec<&str> = rest.split_whitespace().collect();
     let (mut daemon, mut udids) = (0, 0);
@@ -415,14 +416,14 @@ pub fn daemon_args_match(rest: &str, udid: &str) -> bool {
             "daemon" => daemon += 1,
             "--human" | "--json" => {}
             "--udid" => {
-                if words.get(i + 1) != Some(&udid) {
+                if !words.get(i + 1).is_some_and(|u| u.eq_ignore_ascii_case(udid)) {
                     return false;
                 }
                 udids += 1;
                 i += 1;
             }
             w => match w.strip_prefix("--udid=") {
-                Some(u) if u == udid => udids += 1,
+                Some(u) if u.eq_ignore_ascii_case(udid) => udids += 1,
                 _ => return false,
             },
         }
@@ -437,7 +438,13 @@ mod tests {
 
     #[test]
     fn kill_rule_argument_shapes() {
-        let ok = [" daemon --udid 0000-AB", " --udid 0000-AB daemon", " --human daemon --udid=0000-AB"];
+        let ok = [
+            " daemon --udid 0000-AB",
+            " --udid 0000-AB daemon",
+            " --human daemon --udid=0000-AB",
+            " daemon --udid 0000-ab",
+            " daemon --udid=0000-aB",
+        ];
         for a in ok {
             assert!(daemon_args_match(a, "0000-AB"), "{a}");
         }

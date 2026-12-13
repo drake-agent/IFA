@@ -82,7 +82,7 @@ impl Step {
     }
 
     /// Every phone string this step would write.
-    fn phone_strings(&self) -> Vec<&str> {
+    pub fn phone_strings(&self) -> Vec<&str> {
         fn sel(s: &Sel) -> Vec<&str> {
             [s.label.as_deref(), s.identifier.as_deref(), Some(s.role.as_str())].into_iter().flatten().collect()
         }

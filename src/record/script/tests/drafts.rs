@@ -171,10 +171,10 @@ fn an_unpublish_is_retried_until_its_folder_syncs() {
     disk::fail_sync(st, true);
     slot.tick();
     assert!(!dropped.exists(), "the draft is deleted");
-    assert_eq!(slot.unpublish, [dropped.clone()], "not done before the folder synced");
+    assert_eq!(slot.unpublish, std::slice::from_ref(&dropped), "not done before the folder synced");
     // The daemon stops while the folder still cannot sync: it logs and ends.
     slot.end();
-    assert_eq!(slot.unpublish, [dropped.clone()]);
+    assert_eq!(slot.unpublish, std::slice::from_ref(&dropped));
     disk::fail_sync(st, false);
     slot.tick();
     assert!(slot.unpublish.is_empty());
@@ -268,7 +268,7 @@ async fn a_dropped_draft_never_touches_the_next_recording() {
     mode(st, 0o700);
     assert!(!c.script_recorder.live());
     assert!(!old.exists(), "deleted");
-    assert_eq!(c.script_recorder.unpublish, [old.clone()], "not durable yet");
+    assert_eq!(c.script_recorder.unpublish, std::slice::from_ref(&old), "not durable yet");
     let e = command(&mut c, dir.path(), json!({"action": "status"})).await.unwrap_err();
     assert_eq!(e.code, "write_failed");
     disk::fail_sync(st, false);
@@ -289,7 +289,7 @@ async fn a_dropped_draft_never_touches_the_next_recording() {
     }
     assert!(c.script_recorder.unpublish.is_empty());
     c.shutdown("stopped").await;
-    assert_eq!(drafts_in(st), [new.clone()]);
+    assert_eq!(drafts_in(st), std::slice::from_ref(&new));
     assert_eq!(std::fs::read_to_string(&new).unwrap(), text, "the new draft is intact");
     let rec = rs::recover("FAKE", st, dir.path());
     assert_eq!(rec, [rs::Recovered::published(dir.path().join("new.js"))]);

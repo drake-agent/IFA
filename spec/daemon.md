@@ -23,20 +23,25 @@ first one does not pay for connecting. The CLI (`cli.md`) and the MCP server (`m
 
 | OS | Endpoint | Notes |
 |---|---|---|
-| macOS (Unix) | Unix stream socket at `<state dir>/<udid>.sock` | Any stale file at the path is removed before binding. Mode 0600. The state dir is 0700. |
-| Windows | Named pipe `\\.\pipe\ifa-<udid>` | Created as first instance only; remote clients rejected. A client that gets "pipe busy" retries every 20 ms, up to 100 times, then fails with `the daemon's pipe stayed busy`. |
+| macOS (Unix) | Unix stream socket at `<state dir>/<key>.sock` | Any stale file at the path is removed before binding. Mode 0600. The state dir is 0700. |
+| Windows | Named pipe `\\.\pipe\ifa-<key>` | Created as first instance only; remote clients rejected. A client that gets "pipe busy" retries every 20 ms, up to 100 times, then fails with `the daemon's pipe stayed busy`. |
 
 Unix socket paths are limited to about 104 bytes on macOS; a long `IFA_STATE_DIR` makes binding fail (tests use short
 dirs under `/tmp`).
 
-Also at start the daemon writes its pid as decimal text to `<state dir>/<udid>.pid` (used to kill a stuck daemon).
+**UDID key.** `<key>` is the ASCII-lowercased UDID. It names the socket or pipe, the pid file, the log, the lock file,
+the script-recording drafts (`scripting.md` §1.7) and the daemon log `ifa diagnose` reads, so every spelling of one
+UDID reaches one daemon. Other state files (`.addr`, media, DND, touchscreens) keep the UDID as given, and the UDID
+sent to the phone keeps its spelling.
+
+Also at start the daemon writes its pid as decimal text to `<state dir>/<key>.pid` (used to kill a stuck daemon).
 
 ## 3. How the CLI finds or starts the daemon
 
 For each request:
 
 1. Connect to the endpoint. On success go to step 4.
-2. Otherwise start one: ensure the state dir exists (0700); open `<state dir>/<udid>.log` for append (created 0600);
+2. Otherwise start one: ensure the state dir exists (0700); open `<state dir>/<key>.log` for append (created 0600);
    spawn the same executable (`current exe`) with arguments `daemon --udid <udid>`, stdin from null, stdout and stderr
    both appended to that log, detached from the terminal (macOS: a new session; Windows: detached, new process group,
    no console window, and the CLI's own std handles must not be inherited so a caller reading the CLI through a pipe
@@ -161,11 +166,11 @@ gone out, do not resend, check the screen with `ifa read`. Exit 2.
 Read the pid file; only if the pid is > 1 **and** that process is this same program run as this phone's daemon, kill
 it (SIGKILL on macOS, `taskkill /F` on Windows). "Same program": the process's executable file name equals this
 executable's file name (case-insensitive). "This phone's daemon": its arguments after the program are exactly the
-`daemon` word once plus `--udid <udid>` or `--udid=<udid>`, optionally with `--human`/`--json`, in any order, and
+`daemon` word once plus `--udid <udid>` or `--udid=<udid>` (the UDID compared ignoring ASCII case), optionally with `--human`/`--json`, in any order, and
 nothing else. (macOS reads `ps -o comm=` and `ps -o args=`; Windows reads the command line through CIM.) A reused pid
 or another program is never killed. Then remove the socket file and the pid file either way.
 
-Examples: ` daemon --udid 0000-AB` ✓; ` --udid 0000-AB daemon` ✓; ` --human daemon --udid=0000-AB` ✓;
+Examples: ` daemon --udid 0000-AB` ✓; ` --udid 0000-AB daemon` ✓; ` --human daemon --udid=0000-AB` ✓; ` daemon --udid 0000-ab` ✓;
 ` daemon --udid 0000-CD` ✗; ` read --udid 0000-AB` ✗; ` --udid 0000-AB type daemon` ✗;
 ` daemon daemon --udid 0000-AB` ✗; ` daemon` ✗.
 
@@ -220,9 +225,10 @@ re-sent by the daemon.
 
 | Path (under the state dir, `config-env.md` §3) | Written by | Content |
 |---|---|---|
-| `<udid>.sock` | daemon | the endpoint (macOS) |
-| `<udid>.pid` | daemon | its pid, decimal |
-| `<udid>.log` | daemon stdout/stderr (append) | lines `[<YYYY-MM-DDTHH:MM:SSZ>] <message>`: `daemon for <udid> listening, build <stamp>` at start; `<cmd> -> <outcome> <code>` for each failed command; `shutdown requested`; `idle, exiting`; `connection error: …`. Also library warnings (filter `IFA_LOG`, default `warn`, no colors) and, with `IFA_TRACE=1`, timing lines `[trace <ms since first trace, right-aligned 8>] <text>`. |
+| `<key>.sock` | daemon | the endpoint (macOS) |
+| `<key>.pid` | daemon | its pid, decimal |
+| `<key>.lock` | daemon | held locked for the daemon's life: one daemon per phone |
+| `<key>.log` | daemon stdout/stderr (append) | lines `[<YYYY-MM-DDTHH:MM:SSZ>] <message>`: `daemon for <udid> listening, build <stamp>` at start; `<cmd> -> <outcome> <code>` for each failed command; `shutdown requested`; `idle, exiting`; `connection error: …`. Also library warnings (filter `IFA_LOG`, default `warn`, no colors) and, with `IFA_TRACE=1`, timing lines `[trace <ms since first trace, right-aligned 8>] <text>`. |
 | `events/<pid>.jsonl` | CLI and daemon | event records (`config-env.md` §4) |
 
 Request payloads, screen contents and pairing records are never written to the log or events.
@@ -230,7 +236,7 @@ Request payloads, screen contents and pairing records are never written to the l
 ## Acceptance tests
 
 1. With no daemon running, `ifa read` starts `ifa daemon --udid <udid>` detached; a second `ifa read` reuses it (one
-   pid in `<udid>.pid`, same `pid` from `ifa debug ping`).
+   pid in `<key>.pid`, same `pid` from `ifa debug ping`).
 2. `ifa daemon --udid X` while a daemon for X runs → stderr `ifa daemon: a daemon for X is already running`, exit 1.
 3. A request line `{"cmd":"read"}` (no build) → `invalid_argument` starting `bad request: `.
 4. A request with a wrong `build` for `read` → `daemon_outdated`, `not_sent`; the same for `ping` → `ping` reply.

@@ -132,9 +132,9 @@ Windows the profile folders are private already.
 
 | Path | Written by | Content and life |
 |---|---|---|
-| `<udid>.sock` | daemon | IPC endpoint (macOS). Removed on clean exit. |
-| `<udid>.pid` | daemon | Pid, decimal text. Removed on clean exit. |
-| `<udid>.log` | daemon (stdout+stderr, append) | Daemon log (`daemon.md` §11). Never rotated; it grows without bound. |
+| `<key>.sock` | daemon | IPC endpoint (macOS). Removed on clean exit. |
+| `<key>.pid` | daemon | Pid, decimal text. Removed on clean exit. |
+| `<key>.log` | daemon (stdout+stderr, append) | Daemon log (`daemon.md` §11). Never rotated; it grows without bound. |
 | `<udid>.addr` | `connect`, and verified Wi-Fi discovery | The phone's last verified Wi-Fi address as text (`192.0.2.1`, `fe80::1%12`). Replaced atomically through `<udid>.addr.<uuid>.tmp` + rename; the temp file is removed on failure; a failure leaves the old content. Written only for a UDID of 1..128 ASCII letters, digits, `-`. |
 | `<udid>.media` | daemon | One media-session id per line: sessions whose streams may still run on the phone; kept across daemons so leftovers are stopped later; deleted when empty (`media.md`). |
 | `<udid>.touchscreens` | daemon | Number of touchscreens the phone reported (more than 1 on a two-display phone), decimal text; read at daemon start (`media.md`). |
@@ -184,9 +184,9 @@ never hold pairing records or request payloads (only command names, UDIDs, outco
 5. `[guard]\nenabled = false\n` → guard off; any file without that line → guard on.
 6. `udid = 5` with no `--udid`/`IFA_UDID` → `ifa read` fails `config_invalid`, message starts with the config path;
    with `--udid X` the CLI passes selection and the daemon fails to start → `daemon_unreachable`.
-7. `IFA_STATE_DIR=/tmp/s IFA_CONFIG_DIR=/tmp/c` → socket `/tmp/s/<udid>.sock`, events under `/tmp/s/events/`,
+7. `IFA_STATE_DIR=/tmp/s IFA_CONFIG_DIR=/tmp/c` → socket `/tmp/s/<key>.sock`, events under `/tmp/s/events/`,
    config read from `/tmp/c/config.toml`, scripts from `/tmp/c/scripts/`.
-8. On macOS a fresh state dir is created 0700; `<udid>.log`, `<udid>.addr`, `<udid>.dnd.json` and events files are 0600.
+8. On macOS a fresh state dir is created 0700; `<key>.log`, `<udid>.addr`, `<udid>.dnd.json` and events files are 0600.
 9. `ifa connect --ip 192.0.2.2` whose probe reports another UDID leaves `<udid>.addr` holding the old address and no
    `.tmp` file behind; a `<udid>.addr` that is a directory → `connection_save_failed`, directory content untouched.
 10. Writing 600 KiB of events in one process → `<pid>.jsonl` plus `<pid>.previous.jsonl`; with 40 old `.jsonl` files
