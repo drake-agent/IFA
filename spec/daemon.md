@@ -200,7 +200,7 @@ waits; when it cannot go out whole (the client stopped reading, or Windows), tha
 
 ### 7.1 Ownership lock and self-stop
 
-Four rules hold by construction, each in one place:
+Five rules hold by construction, each in one place:
 
 1. **Holding the session means being watched.** The only way to the session state is a guard that registers the hold
    (budget, start, and the holding request's client if any) with the watchdog when taken and clears it when dropped.
@@ -220,9 +220,14 @@ Four rules hold by construction, each in one place:
    is held or cannot be checked, or whose pid file names a live daemon of this phone. A starting daemon and the
    stale-file check use this one rule; a new daemon also refuses while any spelling's endpoint answers.
 4. **One stop path.** In `ifa stop`, every outcome other than a `shutdown` reply goes to the lock-guarded stale-file
-   check: lock free and the phone not owned elsewhere (rule 3) → socket and pid files removed, stopped; lock held,
-   lock not checkable, or owned elsewhere → nothing removed, still running; no socket, no pid file, lock free → not
-   running.
+   check. It takes the key's lock and the lock of every other spelling that has one, and reads every spelling's pid
+   file: all locks free and no live daemon of this phone named → the socket and pid files of every spelling removed
+   while those locks are held, stopped (still running when a file could not be removed); a lock held or not
+   checkable, or a live daemon named → nothing removed, still running; no socket and no pid file of any spelling,
+   locks free → not running.
+5. **The daemon's log never waits.** From its start the daemon hands its log lines (and its tracing output) to a
+   writer thread through a queue of 1024 lines; a line that does not fit is dropped, so a full stderr pipe holds up
+   neither a request, nor its start, nor its watchdog. Before it exits it waits at most 100 ms for the queue.
 
 - Each phone has one ownership lock: an exclusive OS lock (`flock` on macOS, `LockFileEx` on Windows) on
   `<state dir>/<key>.lock` (created 0600, never removed). A daemon takes it before it binds or writes its pid file and

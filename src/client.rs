@@ -462,29 +462,47 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Remove the phone's socket and pid files, only while holding its lock and
-/// only when the pid file names no live daemon of this phone.
+/// Remove the phone's stale socket and pid files (the key's, and those of
+/// every other spelling of the UDID that older builds left), only while
+/// holding each of their locks and only when none of their pid files names a
+/// live daemon of this phone.
 /// [`Stop::Stopped`]: nobody owned the phone and its files are gone;
 /// [`Stop::NotRunning`]: nobody owned it and there were none;
-/// [`Stop::StillRunning`]: the lock is held or cannot be checked, or another
-/// daemon may own the phone ([`owned_elsewhere`]), and nothing was removed.
+/// [`Stop::StillRunning`]: a lock is held or cannot be checked, a live daemon
+/// of this phone is named, or a file could not be removed.
 pub fn clear_stale(ep: &Endpoint) -> Stop {
     if !ep.dir.exists() {
         return Stop::NotRunning;
     }
-    let Ok(Some(_lock)) = own(ep) else { return Stop::StillRunning };
-    if owned_elsewhere(ep) {
+    let all: Vec<Endpoint> = std::iter::once(ep.clone()).chain(other_spellings(ep)).collect();
+    let mut locks = Vec::new();
+    for (i, e) in all.iter().enumerate() {
+        if i > 0 && !e.lock.exists() {
+            continue;
+        }
+        match own(e) {
+            Ok(Some(f)) => locks.push(f),
+            _ => return Stop::StillRunning,
+        }
+    }
+    if all.iter().any(older_daemon_alive) {
         return Stop::StillRunning;
     }
-    let sock = cfg!(unix) && std::fs::symlink_metadata(&ep.sock).is_ok();
-    let pid = std::fs::symlink_metadata(&ep.pid).is_ok();
-    if !sock && !pid {
+    let files: Vec<&PathBuf> = all
+        .iter()
+        .flat_map(|e| [cfg!(unix).then_some(&e.sock), Some(&e.pid)])
+        .flatten()
+        .filter(|p| std::fs::symlink_metadata(p).is_ok())
+        .collect();
+    if files.is_empty() {
         return Stop::NotRunning;
     }
-    #[cfg(unix)]
-    let _ = std::fs::remove_file(&ep.sock);
-    let _ = std::fs::remove_file(&ep.pid);
-    Stop::Stopped
+    for p in &files {
+        let _ = std::fs::remove_file(p);
+    }
+    let left = files.iter().any(|p| std::fs::symlink_metadata(p).is_ok());
+    drop(locks);
+    if left { Stop::StillRunning } else { Stop::Stopped }
 }
 
 /// Whether the pid file names a live process other than this one that is
@@ -790,6 +808,41 @@ mod tests {
         let mine = own(&ep).unwrap().expect("the lock is free");
         assert!(!owned_elsewhere(&ep), "this process's own lock counted as another daemon's");
         drop(mine);
+    }
+
+    // Real case: an older build's daemon, which named its files by the UDID
+    // as typed, was killed. Under the lower-case key, `ifa stop` removes its
+    // stale socket and pid files too and reports stopped.
+    #[cfg(unix)]
+    #[test]
+    fn stop_clears_a_killed_older_daemon_under_another_spelling() {
+        let dir = short_dir();
+        let ep = Endpoint::in_dir(dir.path(), "0000810a-00ab");
+        let (sock, pid) = (dir.path().join("0000810A-00AB.sock"), dir.path().join("0000810A-00AB.pid"));
+        drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+        std::fs::write(&pid, dead_pid().to_string()).unwrap();
+        std::fs::write(dir.path().join("0000810A-00AB.lock"), "").unwrap();
+        assert_eq!(clear_stale(&ep), Stop::Stopped);
+        assert!(!sock.exists() && !pid.exists(), "the older daemon's stale files stayed");
+        assert_eq!(clear_stale(&ep), Stop::NotRunning);
+    }
+
+    // Real case: the stale files cannot be removed (the state folder is not
+    // writable): `ifa stop` does not say stopped.
+    #[cfg(unix)]
+    #[test]
+    fn stop_is_not_stopped_while_the_stale_files_stay() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = short_dir();
+        let ep = Endpoint::in_dir(dir.path(), "FAKE");
+        refused_socket(&ep);
+        std::fs::write(&ep.pid, dead_pid().to_string()).unwrap();
+        std::fs::write(&ep.lock, "").unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let r = clear_stale(&ep);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(r, Stop::StillRunning);
+        assert!(ep.sock.exists() && ep.pid.exists());
     }
 
     // Real case: whether the pid file names a live daemon is read from the

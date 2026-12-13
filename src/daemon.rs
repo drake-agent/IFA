@@ -36,8 +36,8 @@ pub const IDLE_REASON: &str = "the daemon exited after its idle time";
 const EXTRA: Duration = Duration::from_secs(100);
 /// How often the watchdog looks at the hold.
 const WATCH_EVERY: Duration = Duration::from_millis(200);
-/// How long the watchdog waits for its log line before it ends the process
-/// anyway (a full log pipe must not hold the stop up).
+/// How long the daemon waits for its last log lines before it ends the
+/// process anyway (a full log pipe must not hold the stop up).
 const LOG_WAIT: Duration = Duration::from_millis(100);
 /// How long a starting daemon retries a lock that is taken (a client may hold
 /// it for an instant to see whether the phone is owned).
@@ -52,16 +52,18 @@ pub fn main(udid: &str) -> i32 {
             return 1;
         }
     };
-    match rt.block_on(run(udid)) {
+    let code = match rt.block_on(run(udid)) {
         Ok(()) => {
             rt.shutdown_timeout(Duration::from_millis(200));
             0
         }
         Err(e) => {
-            eprintln!("ifa daemon: {e}");
+            log::plain(&format!("ifa daemon: {e}"));
             1
         }
-    }
+    };
+    log::settle(LOG_WAIT);
+    code
 }
 
 /// Whether the daemon may exit for idleness now.
@@ -204,6 +206,7 @@ impl Daemon {
             let _ = done.send(());
         });
         let _ = wait.recv_timeout(LOG_WAIT);
+        log::settle(LOG_WAIT);
     }
 
     /// End the process now, from the watchdog, with no exit-time flushing
@@ -277,10 +280,12 @@ struct Request {
 }
 
 async fn run(udid: &str) -> Result<(), String> {
+    // A full stderr pipe must never hold the daemon up.
+    log::never_wait();
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::new(crate::env::log_filter()))
         .with_ansi(false)
-        .with_writer(std::io::stderr)
+        .with_writer(log::writer)
         .try_init();
 
     let dir = crate::paths::ensure_state_dir().map_err(|e| format!("{}: {e}", crate::paths::state_dir().display()))?;
