@@ -562,13 +562,13 @@ test('A14: following README section 3 in two fresh terminals gives the caller th
   const serverBlock = blocks.find((b) => b.includes('node app-api/server.mjs'));
   const callerBlock = blocks.find((b) => /^curl .*\/health/m.test(b));
   assert.ok(serverBlock && callerBlock && serverBlock !== callerBlock, 'separate server and caller blocks');
-  for (const name of ['APP_API_TOKEN', 'APP_API_CONFIRM_TOKEN']) {
-    assert.match(serverBlock, new RegExp(`^export ${name}=`, 'm'), `server block exports ${name}`);
-    assert.match(callerBlock, new RegExp(`^export ${name}=`, 'm'), `caller block exports ${name}`);
+  const values = {};
+  for (const [name, synthetic] of [['APP_API_TOKEN', 'readme-api-token'], ['APP_API_CONFIRM_TOKEN', 'readme-confirm-token']]) {
+    const exported = (block) => block.match(new RegExp(`^export ${name}='(<[^>\\n]+>)'$`, 'm'))?.[1];
+    assert.ok(exported(serverBlock), `server block exports ${name}`);
+    assert.equal(exported(callerBlock), exported(serverBlock), `caller block exports the same ${name}`);
+    values[exported(serverBlock)] = synthetic;
   }
-  const placeholders = [...new Set(serverBlock.match(/<[^>\n]+>/g) || [])];
-  assert.equal(placeholders.length, 2, `placeholders ${placeholders}`);
-  const values = { [placeholders[0]]: 'readme-api-token', [placeholders[1]]: 'readme-confirm-token' };
 
   const port = await freePort();
   const stateDir = mkdtempSync(join(tmpdir(), 'ifa-auth-readme-'));
