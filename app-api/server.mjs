@@ -3,15 +3,22 @@ import { createAppApiServer } from './lib/http.mjs';
 
 const host = process.env.APP_API_HOST || '127.0.0.1';
 const port = Number(process.env.APP_API_PORT || 8787);
-const isLoopback = host === '127.0.0.1' || host === '::1' || host === 'localhost';
+const apiToken = process.env.APP_API_TOKEN || '';
+const confirmToken = process.env.APP_API_CONFIRM_TOKEN || '';
+// The ifa runner and the AI fallback agent inherit process.env; neither may see either token.
+delete process.env.APP_API_TOKEN;
+delete process.env.APP_API_CONFIRM_TOKEN;
 
-if (!isLoopback && !process.env.APP_API_TOKEN) {
+const missing = [!apiToken && 'APP_API_TOKEN', !confirmToken && 'APP_API_CONFIRM_TOKEN'].filter(Boolean);
+if (missing.length || apiToken === confirmToken) {
   console.error(
     JSON.stringify({
       ok: false,
       error: {
-        code: 'insecure_bind_refused',
-        message: `Refusing to bind to non-loopback host "${host}" without APP_API_TOKEN set.`,
+        code: 'auth_not_configured',
+        message: missing.length
+          ? `Refusing to start: set ${missing.join(' and ')} (non-empty).`
+          : 'Refusing to start: APP_API_TOKEN and APP_API_CONFIRM_TOKEN must differ.',
       },
     }),
   );
@@ -19,6 +26,9 @@ if (!isLoopback && !process.env.APP_API_TOKEN) {
 }
 
 const { server } = createAppApiServer({
+  apiToken,
+  confirmToken,
+  host,
   fleetOptions: { enforceProcessLock: true },
 });
 
@@ -29,8 +39,6 @@ server.listen(port, host, () => {
       service: 'ifa-app-api',
       url: `http://${host}:${port}`,
       apps: ['coupang', 'toss', 'kakao'],
-      auth: Boolean(process.env.APP_API_TOKEN),
-      separateConfirmToken: Boolean(process.env.APP_API_CONFIRM_TOKEN),
       aiFallback: Boolean(process.env.APP_API_AI_FALLBACK_CMD),
     }),
   );

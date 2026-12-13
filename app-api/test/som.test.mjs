@@ -8,8 +8,11 @@ import { renderSomImage } from '../lib/som-render.mjs';
 import { detectVisionElements, resetVisionBackendCache, shutdownVisionSidecar } from '../lib/som-vision.mjs';
 import { createAppApiServer } from '../lib/http.mjs';
 
+const TEST_TOKEN = 'test-api-token';
+const TEST_CONFIRM_TOKEN = 'test-confirm-token';
+
 async function startTestServer(options = {}) {
-  const ctx = createAppApiServer({ apiToken: null, confirmToken: null, aiFallback: null, ...options });
+  const ctx = createAppApiServer({ apiToken: TEST_TOKEN, confirmToken: TEST_CONFIRM_TOKEN, aiFallback: null, ...options });
   await new Promise((resolve) => ctx.server.listen(0, '127.0.0.1', resolve));
   const { port } = ctx.server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
@@ -23,7 +26,7 @@ async function startTestServer(options = {}) {
 async function postJson(url, body) {
   const res = await fetch(url, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${TEST_TOKEN}` },
     body: JSON.stringify(body),
   });
   return { status: res.status, body: await res.json() };
