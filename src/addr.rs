@@ -123,19 +123,22 @@ pub fn load_saved(udid: &str) -> Option<WifiAddr> {
     if !paths::valid_udid(udid) {
         return None;
     }
-    let text = std::fs::read_to_string(saved_path(udid)).ok().or_else(|| saved_in_any_case(udid))?;
+    let text = std::fs::read_to_string(newest_in_any_case(udid)?).ok()?;
     WifiAddr::parse(text.trim()).ok()
 }
 
-/// The saved file of another spelling of the UDID (on a case-sensitive
-/// volume, one phone's daemon may serve every spelling).
-fn saved_in_any_case(udid: &str) -> Option<String> {
+/// The most recently saved file of any spelling of the UDID (on a
+/// case-sensitive volume, one phone's daemon serves every spelling, and
+/// `connect` may have saved under another).
+fn newest_in_any_case(udid: &str) -> Option<std::path::PathBuf> {
     let want = format!("{udid}.addr");
     std::fs::read_dir(paths::state_dir())
         .ok()?
         .flatten()
-        .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(&want))
-        .and_then(|e| std::fs::read_to_string(e.path()).ok())
+        .filter(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(&want))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .max_by_key(|(t, _)| *t)
+        .map(|(_, p)| p)
 }
 
 /// Save an address atomically (temp file `<udid>.addr.<uuid>.tmp`, rename).

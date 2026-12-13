@@ -64,6 +64,22 @@ impl Endpoint {
     }
 }
 
+/// Connect to this phone's daemon: at the key's endpoint, else at another
+/// spelling's (an older build's daemon, which named its socket by the UDID as
+/// typed), so a request or `ifa stop` still reaches it and can replace it.
+pub async fn connect_any(ep: &Endpoint) -> std::io::Result<Conn> {
+    let e = match connect(ep).await {
+        Ok(c) => return Ok(c),
+        Err(e) => e,
+    };
+    for o in other_spellings(ep) {
+        if let Ok(c) = connect(&o).await {
+            return Ok(c);
+        }
+    }
+    Err(e)
+}
+
 /// Connect to a running daemon, if one answers.
 pub async fn connect(ep: &Endpoint) -> std::io::Result<Conn> {
     #[cfg(unix)]
@@ -162,7 +178,7 @@ pub async fn request_at(ep: &Endpoint, cmd: &str, args: Value, opts: &Opts) -> R
         let mut conn = if opts.spawn {
             connect_or_start(ep).await?
         } else {
-            connect(ep).await.map_err(|e| unreachable(format!("cannot reach the daemon: {e}")))?
+            connect_any(ep).await.map_err(|e| unreachable(format!("cannot reach the daemon: {e}")))?
         };
         conn.write_all(line.as_bytes()).await.map_err(|e| unreachable(format!("write: {e}")))?;
         let _ = conn.flush().await;
@@ -270,7 +286,7 @@ async fn read_reply(conn: Conn) -> Option<Value> {
 }
 
 async fn connect_or_start(ep: &Endpoint) -> Res<Conn> {
-    if let Ok(c) = connect(ep).await {
+    if let Ok(c) = connect_any(ep).await {
         return Ok(c);
     }
     spawn_daemon(ep).map_err(|e| unreachable(format!("cannot start the daemon: {e}")))?;
@@ -358,7 +374,7 @@ pub async fn stop_with(ep: &Endpoint, wait: Duration) -> Stop {
     }
     let until = Instant::now() + Duration::from_secs(5);
     loop {
-        if connect(ep).await.is_err() && owner_gone(ep) {
+        if connect_any(ep).await.is_err() && owner_gone(ep) {
             return Stop::Stopped;
         }
         if Instant::now() >= until {
@@ -370,7 +386,7 @@ pub async fn stop_with(ep: &Endpoint, wait: Duration) -> Stop {
 
 /// Whether the daemon answered `shutdown` within `wait`.
 async fn shutdown_replied(ep: &Endpoint, wait: Duration) -> bool {
-    let Ok(mut conn) = connect(ep).await else { return false };
+    let Ok(mut conn) = connect_any(ep).await else { return false };
     let line = request_line(&crate::build::stamp(), "shutdown", &Value::Null);
     if conn.write_all(line.as_bytes()).await.is_err() {
         return false;
@@ -608,8 +624,10 @@ fn windows_command(pid: u32) -> Option<Option<(String, String)>> {
 }
 
 /// Whether the words after the program are exactly `daemon` once and
-/// `--udid <udid>` (or `--udid=<udid>`, the UDID in any ASCII case) once,
-/// optionally with `--human` / `--json`, in any order, and nothing else.
+/// `--udid <udid>` (or `--udid=<udid>`, the UDID in any ASCII case) at most
+/// once, optionally with `--human` / `--json`, in any order, and nothing else.
+/// With no `--udid` the daemon chose its phone by `IFA_UDID` or the config,
+/// which cannot be read here: it may be this phone's (fail closed).
 pub fn daemon_args_match(rest: &str, udid: &str) -> bool {
     let words: Vec<&str> = rest.split_whitespace().collect();
     let (mut daemon, mut udids) = (0, 0);
@@ -632,7 +650,7 @@ pub fn daemon_args_match(rest: &str, udid: &str) -> bool {
         }
         i += 1;
     }
-    daemon == 1 && udids == 1
+    daemon == 1 && udids <= 1
 }
 
 #[cfg(test)]
@@ -641,7 +659,7 @@ mod tests {
 
     #[test]
     fn kill_rule_argument_shapes() {
-        let ok = [" daemon --udid 0000-AB", " --udid 0000-AB daemon", " --human daemon --udid=0000-AB"];
+        let ok = [" daemon --udid 0000-AB", " --udid 0000-AB daemon", " --human daemon --udid=0000-AB", " daemon"];
         for a in ok {
             assert!(daemon_args_match(a, "0000-AB"), "{a}");
         }
@@ -652,7 +670,8 @@ mod tests {
             " read --udid 0000-AB",
             " --udid 0000-AB type daemon",
             " daemon daemon --udid 0000-AB",
-            " daemon",
+            " daemon --udid 0000-AB --udid 0000-AB",
+            " --json",
         ];
         for a in bad {
             assert!(!daemon_args_match(a, "0000-AB"), "{a}");
@@ -808,6 +827,32 @@ mod tests {
         let mine = own(&ep).unwrap().expect("the lock is free");
         assert!(!owned_elsewhere(&ep), "this process's own lock counted as another daemon's");
         drop(mine);
+    }
+
+    // Real case: on a case-sensitive volume an older build's daemon still
+    // answers on the socket named by the UDID as typed; a request under the
+    // lower-case key reaches it (so it can be told to stop and be replaced).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_request_reaches_an_older_daemon_under_another_spelling() {
+        let dir = short_dir();
+        let ep = Endpoint::in_dir(dir.path(), "0000810a-00ab");
+        let listener = tokio::net::UnixListener::bind(dir.path().join("0000810A-00AB.sock")).unwrap();
+        if ep.sock.exists() {
+            // A case-insensitive volume: the two names are one socket.
+            return;
+        }
+        let server = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let mut r = BufReader::new(s);
+            let mut line = String::new();
+            r.read_line(&mut line).await.unwrap();
+            r.get_mut().write_all(b"{\"ok\":true,\"outcome\":\"done\",\"elapsed_ms\":1}\n").await.unwrap();
+        });
+        let opts = Opts { stamp: "s".into(), spawn: false };
+        let v = request_at(&ep, "read", json!({}), &opts).await.unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        server.await.unwrap();
     }
 
     // Real case: an older build's daemon, which named its files by the UDID

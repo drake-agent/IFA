@@ -218,7 +218,9 @@ Five rules hold by construction, each in one place:
    be owned elsewhere** when the key's pid file names a live daemon of this phone, or when the state dir holds
    socket, pid or lock files of another spelling of the UDID (not the key's own files under another name) whose lock
    is held or cannot be checked, or whose pid file names a live daemon of this phone. A starting daemon and the
-   stale-file check use this one rule; a new daemon also refuses while any spelling's endpoint answers.
+   stale-file check use this one rule; a new daemon also refuses while any spelling's endpoint answers. A client
+   (a request, `ifa stop`) that finds no daemon at the key's endpoint connects to another spelling's endpoint that
+   answers, so an older build's daemon there is reached, told to stop when outdated, and replaced.
 4. **One stop path.** In `ifa stop`, every outcome other than a `shutdown` reply goes to the lock-guarded stale-file
    check. It takes the key's lock and the lock of every other spelling that has one, and reads every spelling's pid
    file: all locks free and no live daemon of this phone named → the socket and pid files of every spelling removed
@@ -239,15 +241,16 @@ Five rules hold by construction, each in one place:
   live daemon of this phone (an older build that takes no lock), nothing is removed either.
 - "A live daemon of this phone": the pid is > 1, and that process is this same program (its executable file name
   equals this executable's file name, case-insensitive) whose arguments after the program are exactly the `daemon`
-  word once plus `--udid <udid>` or `--udid=<udid>` (the UDID in any ASCII case), optionally with `--human`/`--json`, in any order, and nothing
-  else. (macOS reads `/bin/ps -o comm=` and `/bin/ps -o args=`; Windows reads the command line through CIM.) A
+  word once plus `--udid <udid>` or `--udid=<udid>` (the UDID in any ASCII case) at most once, optionally with
+  `--human`/`--json`, in any order, and nothing else. With no `--udid` that daemon chose its phone by `IFA_UDID` or
+  the config, which cannot be read from outside, so it counts as possibly this phone's. (macOS reads `/bin/ps -o comm=` and `/bin/ps -o args=`; Windows reads the command line through CIM.) A
   process that exists but whose command line cannot be read counts as a live daemon of this phone (nothing is
   removed); only a process that does not exist counts as gone.
 - No client ever sends a signal to a daemon. A daemon that hangs stops itself (section 6).
 
 Examples of the argument rule: ` daemon --udid 0000-AB` ✓; ` --udid 0000-AB daemon` ✓;
 ` --human daemon --udid=0000-AB` ✓; ` daemon --udid 0000-CD` ✗; ` read --udid 0000-AB` ✗;
-` --udid 0000-AB type daemon` ✗; ` daemon daemon --udid 0000-AB` ✗; ` daemon` ✗.
+` --udid 0000-AB type daemon` ✗; ` daemon daemon --udid 0000-AB` ✗; ` daemon` ✓ (no `--udid`); ` --json` ✗.
 
 ## 8. Idle behavior and housekeeping
 
