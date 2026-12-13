@@ -56,28 +56,36 @@ allow_chat_send_apps = ["com.iwilab.KakaoTalk", "카카오톡"]
 ## 3. HTTP App API 서버 실행
 
 ```bash
-node app-api/server.mjs
+APP_API_TOKEN=<에이전트용 비밀값> APP_API_CONFIRM_TOKEN=<사람 승인용 비밀값> node app-api/server.mjs
+# 필수 환경변수 (둘 다 비어 있지 않아야 하고 서로 달라야 함; 아니면 JSON 오류 한 줄을 남기고 exit 1):
+#   APP_API_TOKEN=...                 # 모든 요청(/health 포함)에 Authorization: Bearer <token> 필수
+#   APP_API_CONFIRM_TOKEN=...         # /confirm에는 Bearer에 더해 X-Confirm-Token 필수 (에이전트 자가승인 차단)
 # 옵션 환경변수:
-#   APP_API_HOST=127.0.0.1            # 127.0.0.1 외 바인딩 시 APP_API_TOKEN 필수
+#   APP_API_HOST=127.0.0.1
 #   APP_API_PORT=8787
-#   APP_API_TOKEN=my-secret-token     # 설정 시 Authorization: Bearer <token> 필수
-#   APP_API_CONFIRM_TOKEN=human-only  # 설정 시 /confirm 호출에 별도 X-Confirm-Token 필수 (에이전트 자가승인 차단)
 #   IFA_BIN=/path/to/ifa
 #   APP_API_AI_FALLBACK_CMD="..."     # 레시피 실패 또는 /ask용 AI fallback 커맨드
 ```
+
+- 토큰이 없거나 틀리면 401입니다.
+- `Host` 헤더는 `127.0.0.1`, `localhost`, `[::1]` 또는 설정한 `APP_API_HOST`에 서버가 실제로 듣는 포트를 붙인 값이어야 합니다. 그 밖의 값이나 빠진 `Host`는 403입니다.
+- `Origin` 헤더를 보내는 요청(브라우저)은 `http://` + 위 허용 Host와 정확히 같을 때만 통과하고, 아니면 403입니다. `Origin`이 없는 요청(curl, `fleet-cli.mjs`)은 이 검사를 통과합니다.
 
 ### 쿠팡 (읽기 전용)
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8787/v1/apps/coupang/search \
+  -H "Authorization: Bearer $APP_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"query":"무선 마우스","limit":5}'
 
 curl -sS -X POST http://127.0.0.1:8787/v1/apps/coupang/product-details \
+  -H "Authorization: Bearer $APP_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"query":"무선 마우스","position":1}'
 
 curl -sS -X POST http://127.0.0.1:8787/v1/apps/coupang/orders \
+  -H "Authorization: Bearer $APP_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"limit":10}'
 ```
@@ -86,10 +94,12 @@ curl -sS -X POST http://127.0.0.1:8787/v1/apps/coupang/orders \
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8787/v1/apps/toss/accounts \
+  -H "Authorization: Bearer $APP_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{}'
 
 curl -sS -X POST http://127.0.0.1:8787/v1/apps/toss/transactions \
+  -H "Authorization: Bearer $APP_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"account":"소비","limit":15}'
 ```
@@ -100,10 +110,12 @@ curl -sS -X POST http://127.0.0.1:8787/v1/apps/toss/transactions \
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8787/v1/apps/kakao/chats \
+  -H "Authorization: Bearer $APP_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"limit":10}'
 
 curl -sS -X POST http://127.0.0.1:8787/v1/apps/kakao/read \
+  -H "Authorization: Bearer $APP_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"room":"엄마","limit":10}'
 ```
@@ -114,6 +126,7 @@ curl -sS -X POST http://127.0.0.1:8787/v1/apps/kakao/read \
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8787/v1/apps/kakao/send \
+  -H "Authorization: Bearer $APP_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"room":"엄마","message":"지금 출발해요","stage":"verify"}'
 ```
@@ -123,12 +136,14 @@ curl -sS -X POST http://127.0.0.1:8787/v1/apps/kakao/send \
 ```bash
 # 승인 & 전송 (1회용 토큰, approve: true + 방 이름 + 메시지 정확히 일치해야 실행)
 curl -sS -X POST http://127.0.0.1:8787/v1/apps/kakao/confirmations/<confirmationId>/confirm \
+  -H "Authorization: Bearer $APP_API_TOKEN" \
   -H "Content-Type: application/json" \
   -H "X-Confirm-Token: $APP_API_CONFIRM_TOKEN" \
   -d '{"approve":true,"expectedRoom":"엄마","expectedMessage":"지금 출발해요"}'
 
 # 취소 (draft 단계였다면 입력창 초안도 비움)
 curl -sS -X POST http://127.0.0.1:8787/v1/apps/kakao/confirmations/<confirmationId>/cancel \
+  -H "Authorization: Bearer $APP_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{}'
 ```
@@ -183,17 +198,19 @@ claude mcp add ifa-apps -- node /절대경로/app-api/mcp-server.mjs
 ```bash
 # 1) SoM 관찰
 curl -sS -X POST http://127.0.0.1:8787/v1/som/observe \
+  -H "Authorization: Bearer $APP_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"som":true,"ocr":true}'
 
 # 2) @e4 탭 + 자동 재관찰
 curl -sS -X POST http://127.0.0.1:8787/v1/som/tap \
+  -H "Authorization: Bearer $APP_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"target":"@e4","observeAfter":true,"som":true}'
 
 # 3) 사람 제어 전환 (Face ID / OTP / 직접 조작 시 일시 정지 & 재개)
-curl -sS -X POST http://127.0.0.1:8787/v1/devices/default/pause -d '{"reason":"Face ID 인증 중"}'
-curl -sS -X POST http://127.0.0.1:8787/v1/devices/default/resume -d '{}'
+curl -sS -X POST http://127.0.0.1:8787/v1/devices/default/pause -H "Authorization: Bearer $APP_API_TOKEN" -d '{"reason":"Face ID 인증 중"}'
+curl -sS -X POST http://127.0.0.1:8787/v1/devices/default/resume -H "Authorization: Bearer $APP_API_TOKEN" -d '{}'
 ```
 
 ---
@@ -225,7 +242,7 @@ node app-api/fleet-cli.mjs rollout --canary-id <canaryId> --recipe coupang-searc
 node app-api/fleet-cli.mjs logs phone-02
 node app-api/fleet-cli.mjs resume phone-02 --action retry
 
-# (실행 중인 HTTP 서버를 대상으로 제어할 때)
+# (실행 중인 HTTP 서버를 대상으로 제어할 때; APP_API_TOKEN 환경변수 또는 --token 으로 Bearer 전달)
 node app-api/fleet-cli.mjs status --server http://127.0.0.1:8787
 ```
 

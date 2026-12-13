@@ -279,7 +279,7 @@ test('A9: malformed, truncated, multibyte, or repeated credentials are refused w
   const srv = await startServer({ apiToken: API, confirmToken: CONFIRM });
   try {
     const id = await prepare(srv);
-    for (const auth of ['', 'Bearer', 'Bearer ', `bearer ${API}`, `Bearer ${API.slice(0, -1)}`, `Bearer ${API}x`, `Bearer ${'é'.repeat(API.length)}`, `Bearer ${API.replace(/.$/, 'X')}`, `Basic ${API}`, ` Bearer ${API}`]) {
+    for (const auth of ['', 'Bearer', 'Bearer ', `bearer ${API}`, `Bearer ${API.slice(0, -1)}`, `Bearer ${API}x`, `Bearer ${'é'.repeat(API.length)}`, `Bearer ${API.replace(/.$/, 'X')}`, `Basic ${API}`, `Bearer  ${API}`, `Bearer ${API} `.repeat(2)]) {
       const r = await request(srv.port, { headers: { authorization: auth } });
       assert.equal(r.status, 401, `auth ${JSON.stringify(auth)}`);
     }

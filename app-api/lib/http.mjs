@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { CallQueue } from './queue.mjs';
 import { ConfirmationStore } from './confirmations.mjs';
 import { createIfaRunner, validateUdid } from './ifa-runner.mjs';
@@ -122,22 +123,49 @@ export function createAppApiServer(options = {}) {
   // Separate human-approval secret for /confirm so an agent holding only APP_API_TOKEN cannot self-approve sends.
   const confirmToken =
     options.confirmToken !== undefined ? options.confirmToken : process.env.APP_API_CONFIRM_TOKEN || null;
+  const bindHost = String(options.host !== undefined ? options.host : process.env.APP_API_HOST || '').toLowerCase();
 
+  // Constant-time; an unset expected token or a non-string credential never matches.
+  function tokenMatches(given, expected) {
+    if (typeof expected !== 'string' || !expected || typeof given !== 'string') return false;
+    const digest = (v) => createHash('sha256').update(v, 'utf8').digest();
+    return timingSafeEqual(digest(given), digest(expected));
+  }
+
+  function allowedHosts() {
+    const { port } = server.address();
+    const names = ['127.0.0.1', 'localhost', '[::1]'];
+    if (bindHost) names.push(bindHost.includes(':') && !bindHost.startsWith('[') ? `[${bindHost}]` : bindHost);
+    return new Set(names.flatMap((n) => (port === 80 ? [`${n}:${port}`, n] : [`${n}:${port}`])));
+  }
+
+  // Bearer on every request (401), then Host and Origin allowlist (403).
   function checkAuth(req, res) {
-    if (!apiToken) return true;
-    const header = req.headers.authorization || '';
-    if (header === `Bearer ${apiToken}`) return true;
-    sendJson(res, 401, {
-      error: { code: 'unauthorized', message: 'Missing or invalid Bearer token' },
-    });
-    return false;
+    const header = req.headers.authorization;
+    const given = typeof header === 'string' && header.startsWith('Bearer ') ? header.slice(7) : null;
+    if (!tokenMatches(given, apiToken)) {
+      sendJson(res, 401, {
+        error: { code: 'unauthorized', message: 'Missing or invalid Bearer token' },
+      });
+      return false;
+    }
+    const allowed = allowedHosts();
+    const host = typeof req.headers.host === 'string' ? req.headers.host.toLowerCase() : '';
+    const origin = req.headers.origin;
+    const originOk =
+      origin === undefined ||
+      (typeof origin === 'string' && origin.toLowerCase().startsWith('http://') && allowed.has(origin.slice(7).toLowerCase()));
+    if (!allowed.has(host) || !originOk) {
+      sendJson(res, 403, {
+        error: { code: 'forbidden_origin', message: 'Host or Origin is not an allowed local address of this server' },
+      });
+      return false;
+    }
+    return true;
   }
 
   function checkConfirmAuth(req, res) {
-    if (!confirmToken) return true;
-    const confirmHeader = req.headers['x-confirm-token'] || '';
-    const authHeader = req.headers.authorization || '';
-    if (confirmHeader === confirmToken || authHeader === `Bearer ${confirmToken}`) return true;
+    if (tokenMatches(req.headers['x-confirm-token'], confirmToken)) return true;
     sendJson(res, 403, {
       error: {
         code: 'confirm_token_required',
@@ -259,8 +287,10 @@ export function createAppApiServer(options = {}) {
     sendJson(res, status, call);
   }
 
-  const server = http.createServer(async (req, res) => {
+  // requireHostHeader: false lets checkAuth answer a missing Host with 403 instead of Node's bare 400.
+  const server = http.createServer({ requireHostHeader: false }, async (req, res) => {
     try {
+      if (!checkAuth(req, res)) return;
       const url = new URL(req.url || '/', 'http://localhost');
       const pathname = url.pathname.replace(/\/+$/, '') || '/';
       const method = (req.method || 'GET').toUpperCase();
@@ -269,8 +299,6 @@ export function createAppApiServer(options = {}) {
         sendJson(res, 200, { ok: true, service: 'ifa-app-api', apps: Array.from(SUPPORTED_APPS) });
         return;
       }
-
-      if (!checkAuth(req, res)) return;
 
       if (method === 'GET' && pathname === '/v1/apps') {
         sendJson(res, 200, {
