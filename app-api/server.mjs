@@ -5,6 +5,9 @@ const host = process.env.APP_API_HOST || '127.0.0.1';
 const port = Number(process.env.APP_API_PORT || 8787);
 const apiToken = process.env.APP_API_TOKEN || '';
 const confirmToken = process.env.APP_API_CONFIRM_TOKEN || '';
+// The ifa runner and the AI fallback agent inherit process.env; neither may see either token.
+delete process.env.APP_API_TOKEN;
+delete process.env.APP_API_CONFIRM_TOKEN;
 
 const missing = [!apiToken && 'APP_API_TOKEN', !confirmToken && 'APP_API_CONFIRM_TOKEN'].filter(Boolean);
 if (missing.length || apiToken === confirmToken) {

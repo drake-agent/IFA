@@ -132,11 +132,22 @@ export function createAppApiServer(options = {}) {
     return timingSafeEqual(digest(given), digest(expected));
   }
 
+  // Canonical `host[:port]` (lowercase, compressed IPv6, default port dropped), or null for anything
+  // that is not a bare authority.
+  function normalizeHost(value) {
+    if (typeof value !== 'string' || !value || /[\s/?#@\\]/.test(value)) return null;
+    try {
+      return new URL(`http://${value}`).host;
+    } catch {
+      return null;
+    }
+  }
+
   function allowedHosts() {
     const { port } = server.address();
     const names = ['127.0.0.1', 'localhost', '[::1]'];
     if (bindHost) names.push(bindHost.includes(':') && !bindHost.startsWith('[') ? `[${bindHost}]` : bindHost);
-    return new Set(names.flatMap((n) => (port === 80 ? [`${n}:${port}`, n] : [`${n}:${port}`])));
+    return new Set(names.map((n) => normalizeHost(`${n}:${port}`)).filter(Boolean));
   }
 
   // Bearer on every request (401), then Host and Origin allowlist (403).
@@ -150,12 +161,11 @@ export function createAppApiServer(options = {}) {
       return false;
     }
     const allowed = allowedHosts();
-    const host = typeof req.headers.host === 'string' ? req.headers.host.toLowerCase() : '';
     const origin = req.headers.origin;
     const originOk =
       origin === undefined ||
-      (typeof origin === 'string' && origin.toLowerCase().startsWith('http://') && allowed.has(origin.slice(7).toLowerCase()));
-    if (!allowed.has(host) || !originOk) {
+      (typeof origin === 'string' && origin.toLowerCase().startsWith('http://') && allowed.has(normalizeHost(origin.slice(7))));
+    if (!allowed.has(normalizeHost(req.headers.host)) || !originOk) {
       sendJson(res, 403, {
         error: { code: 'forbidden_origin', message: 'Host or Origin is not an allowed local address of this server' },
       });

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import net from 'node:net';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -255,6 +255,18 @@ test('A6/A10: Host must be an allowed name with the listening port; missing or f
   } finally {
     await wide.close();
   }
+
+  const v6 = await startServer({ apiToken: API, confirmToken: CONFIRM, host: 'FD00:0:0:0:0:0:0:42' });
+  try {
+    for (const host of [`[fd00::42]:${v6.port}`, `[fd00:0:0:0:0:0:0:42]:${v6.port}`]) {
+      const r = await request(v6.port, { headers: { ...bearer(), origin: `http://${host}` }, host });
+      assert.equal(r.status, 200, `host ${host}`);
+    }
+    const userinfo = await request(v6.port, { headers: bearer(), host: `evil@[fd00::42]:${v6.port}` });
+    assert.equal(userinfo.status, 403);
+  } finally {
+    await v6.close();
+  }
 });
 
 test('A7: a supplied Origin must be http:// plus an allowed Host; no Origin passes', async () => {
@@ -308,13 +320,13 @@ function freePort() {
 
 // Launch server.mjs with a clean token environment and a temp fleet state dir.
 // Resolves with the exit code, or with `listening: true` once it prints its ready line.
-async function launch(tokens) {
+async function launch(tokens, extraEnv = {}) {
   const stateDir = mkdtempSync(join(tmpdir(), 'ifa-auth-server-'));
   const port = await freePort();
   const env = { ...process.env, APP_API_PORT: String(port), APP_API_HOST: '127.0.0.1', IFA_FLEET_STATE_DIR: stateDir };
   delete env.APP_API_TOKEN;
   delete env.APP_API_CONFIRM_TOKEN;
-  Object.assign(env, tokens);
+  Object.assign(env, tokens, extraEnv);
   const child = spawn(process.execPath, [SERVER], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '';
   let stderr = '';
@@ -350,6 +362,7 @@ test('A1: server.mjs exits 1 with one JSON line, before listening, unless both t
     [{ APP_API_TOKEN: 'only-api' }, ['APP_API_CONFIRM_TOKEN']],
     [{ APP_API_CONFIRM_TOKEN: 'only-confirm' }, ['APP_API_TOKEN']],
     [{ APP_API_TOKEN: '', APP_API_CONFIRM_TOKEN: 'c-tok' }, ['APP_API_TOKEN']],
+    [{ APP_API_TOKEN: 'a-tok', APP_API_CONFIRM_TOKEN: '' }, ['APP_API_CONFIRM_TOKEN']],
     [{ APP_API_TOKEN: 'same-tok', APP_API_CONFIRM_TOKEN: 'same-tok' }, ['differ']],
   ];
   for (const [tokens, mentions] of cases) {
@@ -370,9 +383,18 @@ test('A1: server.mjs exits 1 with one JSON line, before listening, unless both t
   }
 });
 
-test('A8: server.mjs with two distinct tokens starts; /health needs the Bearer and an allowed Host/Origin; tokens are never logged', async () => {
+test('A8: server.mjs with two distinct tokens starts; /health needs the Bearer and an allowed Host/Origin; tokens never reach logs or child processes', async () => {
   const tokens = { APP_API_TOKEN: 'a1-health-token', APP_API_CONFIRM_TOKEN: 'c2-health-token' };
-  const run = await launch(tokens);
+  const probeDir = mkdtempSync(join(tmpdir(), 'ifa-auth-probe-'));
+  const probeOut = join(probeDir, 'env.json');
+  const probe = join(probeDir, 'probe.mjs');
+  writeFileSync(
+    probe,
+    "import { writeFileSync } from 'node:fs';\n" +
+      "writeFileSync(process.argv[2], JSON.stringify({ api: 'APP_API_TOKEN' in process.env, confirm: 'APP_API_CONFIRM_TOKEN' in process.env }));\n" +
+      'process.stdout.write(JSON.stringify({ ok: true, answer: { probed: true } }));\n',
+  );
+  const run = await launch(tokens, { APP_API_AI_FALLBACK_CMD: `"${process.execPath}" "${probe}" "${probeOut}"` });
   try {
     assert.equal(run.listening, true, run.output());
     const p = run.port;
@@ -385,9 +407,19 @@ test('A8: server.mjs with two distinct tokens starts; /health needs the Bearer a
     assert.equal(ok.body.ok, true);
     const okOrigin = await request(p, { headers: { ...bearer(tokens.APP_API_TOKEN), origin: `http://127.0.0.1:${p}` } });
     assert.equal(okOrigin.status, 200);
+
+    const ask = await request(p, {
+      method: 'POST',
+      path: '/v1/apps/coupang/ask',
+      headers: bearer(tokens.APP_API_TOKEN),
+      body: { instruction: '최근 주문 목록을 읽어줘' },
+    });
+    assert.equal(ask.status, 200, JSON.stringify(ask.body));
+    assert.deepEqual(JSON.parse(readFileSync(probeOut, 'utf8')), { api: false, confirm: false });
     for (const v of Object.values(tokens)) assert.equal(run.output().includes(v), false, 'token leaked');
   } finally {
     await run.stop();
+    rmSync(probeDir, { recursive: true, force: true });
   }
 });
 
