@@ -560,7 +560,7 @@ test('A14: following README section 3 in two fresh terminals gives the caller th
   const section = text.slice(text.indexOf('## 3. HTTP App API'), text.indexOf('### 쿠팡'));
   const blocks = section.match(/```bash\n[\s\S]*?```/g) || [];
   const serverBlock = blocks.find((b) => b.includes('node app-api/server.mjs'));
-  const callerBlock = blocks.find((b) => b.includes('/health'));
+  const callerBlock = blocks.find((b) => /^curl .*\/health/m.test(b));
   assert.ok(serverBlock && callerBlock && serverBlock !== callerBlock, 'separate server and caller blocks');
   for (const name of ['APP_API_TOKEN', 'APP_API_CONFIRM_TOKEN']) {
     assert.match(serverBlock, new RegExp(`^export ${name}=`, 'm'), `server block exports ${name}`);
