@@ -37,9 +37,9 @@ fn d1_started_once_then_reused() {
     assert!(a.get("outcome").is_none());
     let b = ping(&sb);
     assert_eq!(a["pid"], b["pid"]);
-    let pid_file = std::fs::read_to_string(sb.state().join(format!("{UDID}.pid"))).unwrap();
+    let pid_file = std::fs::read_to_string(sb.file(UDID, "pid")).unwrap();
     assert_eq!(pid_file.trim(), a["pid"].to_string());
-    let log = std::fs::read_to_string(sb.state().join(format!("{UDID}.log"))).unwrap();
+    let log = std::fs::read_to_string(sb.file(UDID, "log")).unwrap();
     assert!(log.contains(&format!("daemon for {UDID} listening, build ")), "{log}");
     assert!(log.starts_with("[20"), "{log}");
     sb.stop();
@@ -125,10 +125,8 @@ fn d11_stop_removes_files() {
     let o = sb.run(&["stop"]);
     let v = json_out(&o);
     assert_eq!(v["stopped"], true);
-    assert!(wait_until(Duration::from_secs(5), || {
-        !sb.sock(UDID).exists() && !sb.state().join(format!("{UDID}.pid")).exists()
-    }));
-    let log = std::fs::read_to_string(sb.state().join(format!("{UDID}.log"))).unwrap();
+    assert!(wait_until(Duration::from_secs(5), || { !sb.sock(UDID).exists() && !sb.file(UDID, "pid").exists() }));
+    let log = std::fs::read_to_string(sb.file(UDID, "log")).unwrap();
     assert!(log.contains("shutdown requested"));
     assert_eq!(json_out(&sb.run(&["stop"]))["stopped"], false);
 }
@@ -168,9 +166,9 @@ fn d13_idle_exit_has_a_30_s_floor() {
     assert!(wait_until(Duration::from_secs(25), || !sb.sock(UDID).exists()));
     let gone = t.elapsed();
     assert!(gone >= Duration::from_secs(29), "{gone:?}");
-    let log = std::fs::read_to_string(sb.state().join(format!("{UDID}.log"))).unwrap();
+    let log = std::fs::read_to_string(sb.file(UDID, "log")).unwrap();
     assert!(log.contains("idle, exiting"), "{log}");
-    assert!(!sb.state().join(format!("{UDID}.pid")).exists());
+    assert!(!sb.file(UDID, "pid").exists());
 }
 
 #[test]
@@ -179,7 +177,7 @@ fn d15_guard27_private_files() {
     ping(&sb);
     assert_eq!(mode(&sb.state()), 0o700);
     assert_eq!(mode(&sb.sock(UDID)), 0o600);
-    assert_eq!(mode(&sb.state().join(format!("{UDID}.log"))), 0o600);
+    assert_eq!(mode(&sb.file(UDID, "log")), 0o600);
     let ev = sb.state().join("events");
     assert_eq!(mode(&ev), 0o700);
     for f in std::fs::read_dir(&ev).unwrap().filter_map(Result::ok) {
@@ -196,7 +194,7 @@ fn config_invalid_daemon_never_comes_up() {
     let o = sb.run(&["--udid", "X", "apps"]);
     let v = json_out(&o);
     assert_eq!(v["error"]["code"], "daemon_unreachable");
-    let log = sb.state().join("X.log");
+    let log = sb.state().join("x.log");
     assert_eq!(v["error"]["message"], format!("the daemon did not come up; see {}", log.display()));
     assert_eq!(code(&o), 1);
     let text = std::fs::read_to_string(&log).unwrap();
@@ -211,4 +209,82 @@ fn state_and_config_dirs_are_honoured() {
     assert!(sb.sock(UDID).exists());
     assert!(sb.state().join("events").is_dir());
     sb.stop();
+}
+
+/// One `tools/call` line for `ifa mcp`.
+fn mcp_call(id: i64, name: &str, args: Value) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}}).to_string()
+}
+
+/// Run `ifa mcp` with `lines` on stdin; the command result of each reply.
+fn mcp(sb: &Sandbox, lines: &[String]) -> Vec<Value> {
+    let mut child =
+        sb.cmd().arg("mcp").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        for l in lines {
+            stdin.write_all(l.as_bytes()).unwrap();
+            stdin.write_all(b"\n").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .map(|r| serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap())
+        .collect()
+}
+
+/// R5: the daemon's files are named by the ASCII-lowercased UDID, so the
+/// CLI and MCP reach one daemon however the UDID is spelled.
+#[test]
+fn udid_spellings_reach_one_daemon() {
+    // Real case: a person runs `ifa --udid FAKE-0001 record-script start` and an agent then calls `ifa_record_script` with `udid: fake-0001`.
+    let sb = Sandbox::new();
+    let o = sb.run(&["--udid", "FAKE-0001", "debug", "ping"]);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stdout));
+    let pid = json_out(&o)["pid"].clone();
+    let r = mcp(&sb, &[mcp_call(1, "ifa_record_script", json!({"udid": "fake-0001", "action": "status"}))]);
+    assert_eq!((&r[0]["ok"], &r[0]["state"]), (&json!(true), &json!("idle")), "{r:?}");
+    assert_eq!(json_out(&sb.run(&["--udid", "fake-0001", "debug", "ping"]))["pid"], pid);
+    assert_eq!(std::fs::read_to_string(sb.file("fake-0001", "pid")).unwrap().trim(), pid.to_string());
+    let log = std::fs::read_to_string(sb.file(UDID, "log")).unwrap();
+    assert_eq!(log.matches(" listening, build ").count(), 1, "{log}");
+    let on_disk: Vec<String> = std::fs::read_dir(sb.state())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.to_ascii_lowercase().starts_with("fake-0001."))
+        .collect();
+    for ext in ["sock", "pid", "log", "lock"] {
+        assert!(on_disk.contains(&format!("fake-0001.{ext}")), "{on_disk:?}");
+    }
+    assert!(on_disk.iter().all(|n| n.starts_with("fake-0001.")), "{on_disk:?}");
+    sb.stop();
+
+    // A recording the CLI started is the one MCP's status shows.
+    let sb = Sandbox::new();
+    let recording = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = recording.clone();
+    let _daemon = sb.fake_daemon(move |req| {
+        use std::sync::atomic::Ordering::SeqCst;
+        if req["cmd"] != "record_script" {
+            return None;
+        }
+        if req["args"]["action"] == "start" {
+            seen.store(true, SeqCst);
+            return Some(r#"{"ok":true,"state":"recording","name":"r5","screen":"설정","elapsed_ms":1}"#.into());
+        }
+        Some(if seen.load(SeqCst) {
+            r#"{"ok":true,"state":"recording","name":"r5","steps":1,"elapsed_ms":1}"#.into()
+        } else {
+            r#"{"ok":true,"state":"idle","elapsed_ms":1}"#.into()
+        })
+    });
+    assert!(sb.sock(UDID).ends_with("fake-0001.sock"));
+    let o = sb.run(&["--udid", "FAKE-0001", "record-script", "start", "--name", "r5"]);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stdout));
+    assert!(recording.load(std::sync::atomic::Ordering::SeqCst));
+    let r = mcp(&sb, &[mcp_call(1, "ifa_record_script", json!({"udid": "fake-0001", "action": "status"}))]);
+    assert_eq!((&r[0]["state"], &r[0]["name"]), (&json!("recording"), &json!("r5")), "{r:?}");
 }
