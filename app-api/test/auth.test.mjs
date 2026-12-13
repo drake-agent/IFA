@@ -4,7 +4,7 @@ import http from 'node:http';
 import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { networkInterfaces, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createAppApiServer } from '../lib/http.mjs';
@@ -287,6 +287,107 @@ test('A7: a supplied Origin must be http:// plus an allowed Host; no Origin pass
   }
 });
 
+const FAKE_IFACES = () => ({
+  lo0: [
+    { address: '127.0.0.1', family: 'IPv4', internal: true },
+    { address: '::1', family: 'IPv6', internal: true },
+  ],
+  en0: [
+    { address: '192.168.7.23', family: 'IPv4', internal: false },
+    { address: 'fe80::1c%en0', family: 'IPv6', internal: false },
+    { address: 'fd00::7', family: 'IPv6', internal: false },
+  ],
+});
+
+function realLanIPv4() {
+  for (const list of Object.values(networkInterfaces())) {
+    for (const i of list || []) if (i.family === 'IPv4' && !i.internal) return i.address;
+  }
+  return null;
+}
+
+test('A12: a wildcard bind accepts only addresses this machine owns, with the listening port; the wildcard literal, foreign IPs and names stay 403; a wrong Bearer stays 401', async (t) => {
+  for (const host of ['0.0.0.0', '::']) {
+    const srv = await startServer({ apiToken: API, confirmToken: CONFIRM, host, networkInterfaces: FAKE_IFACES });
+    try {
+      const p = srv.port;
+      for (const h of [`192.168.7.23:${p}`, `[fd00::7]:${p}`, `[fe80::1c]:${p}`, `127.0.0.1:${p}`, `localhost:${p}`, `[::1]:${p}`]) {
+        const r = await request(p, { headers: bearer(), host: h });
+        assert.equal(r.status, 200, `${host} host ${h}`);
+      }
+      const okOrigin = await request(p, { headers: { ...bearer(), origin: `http://192.168.7.23:${p}` }, host: `192.168.7.23:${p}` });
+      assert.equal(okOrigin.status, 200);
+      for (const h of [`evil.example:${p}`, `192.168.7.99:${p}`, `0.0.0.0:${p}`, `[::]:${p}`, `192.168.7.23:${p + 1}`, '192.168.7.23', `phone-hub.local:${p}`]) {
+        const r = await request(p, { headers: bearer(), host: h });
+        assert.equal(r.status, 403, `${host} host ${h}`);
+        assert.equal(r.body.error.code, 'forbidden_origin');
+      }
+      for (const origin of ['http://evil.example', `http://0.0.0.0:${p}`, `http://192.168.7.99:${p}`]) {
+        const r = await request(p, { headers: { ...bearer(), origin }, host: `192.168.7.23:${p}` });
+        assert.equal(r.status, 403, `${host} origin ${origin}`);
+      }
+      const wrong = await request(p, { headers: bearer('wrong'), host: `192.168.7.23:${p}` });
+      assert.equal(wrong.status, 401);
+      assert.equal(wrong.body.error.code, 'unauthorized');
+    } finally {
+      await srv.close();
+    }
+  }
+
+  const failing = await startServer({
+    apiToken: API,
+    confirmToken: CONFIRM,
+    host: '0.0.0.0',
+    networkInterfaces: () => {
+      throw new Error('interfaces unavailable');
+    },
+  });
+  try {
+    const p = failing.port;
+    assert.equal((await request(p, { headers: bearer(), host: `127.0.0.1:${p}` })).status, 200);
+    for (const h of [`192.168.7.23:${p}`, `0.0.0.0:${p}`]) {
+      assert.equal((await request(p, { headers: bearer(), host: h })).status, 403, `fail-closed host ${h}`);
+    }
+  } finally {
+    await failing.close();
+  }
+
+  const lan = realLanIPv4();
+  const real = await startServer({ apiToken: API, confirmToken: CONFIRM, host: '0.0.0.0' });
+  try {
+    const p = real.port;
+    if (lan) assert.equal((await request(p, { headers: bearer(), host: `${lan}:${p}` })).status, 200, `real LAN ${lan}`);
+    else t.diagnostic('no non-loopback IPv4 on this machine; real-interface positive case skipped');
+    for (const h of [`evil.example:${p}`, `203.0.113.9:${p}`, `0.0.0.0:${p}`]) {
+      const r = await request(p, { headers: bearer(), host: h });
+      assert.equal(r.status, 403, `real host ${h}`);
+      assert.equal(r.body.error.code, 'forbidden_origin');
+    }
+    assert.equal((await request(p, { headers: bearer('wrong'), host: `${lan || '127.0.0.1'}:${p}` })).status, 401);
+  } finally {
+    await real.close();
+  }
+});
+
+test('A13: a specific bind host does not widen to interface addresses', async () => {
+  const lan = realLanIPv4() || '192.168.7.23';
+  for (const host of ['127.0.0.1', undefined]) {
+    const opts = { apiToken: API, confirmToken: CONFIRM, networkInterfaces: FAKE_IFACES };
+    if (host !== undefined) opts.host = host;
+    const srv = await startServer(opts);
+    try {
+      const p = srv.port;
+      for (const h of [`${lan}:${p}`, `192.168.7.23:${p}`]) {
+        const r = await request(p, { headers: bearer(), host: h });
+        assert.equal(r.status, 403, `bind ${host} host ${h}`);
+      }
+      assert.equal((await request(p, { headers: bearer() })).status, 200);
+    } finally {
+      await srv.close();
+    }
+  }
+});
+
 test('A9: malformed, truncated, multibyte, or repeated credentials are refused without throwing', async () => {
   const srv = await startServer({ apiToken: API, confirmToken: CONFIRM });
   try {
@@ -436,4 +537,72 @@ test('A11: every curl example in the README sends the Bearer; the confirm exampl
     if (cmd.includes('/confirm ')) assert.match(cmd, /-H "X-Confirm-Token: \$APP_API_CONFIRM_TOKEN"/, cmd);
   }
   assert.ok(commands.some((c) => c.includes('/confirm ')));
+});
+
+// Run a README bash block with placeholders filled in, in its own process group so it can be stopped.
+function runReadmeBlock(block, values, port, extraEnv = {}) {
+  let script = block.replace(/^```bash\n|```$/g, '').replaceAll('8787', String(port));
+  for (const [placeholder, value] of Object.entries(values)) script = script.replaceAll(placeholder, value);
+  const env = { ...process.env, ...extraEnv };
+  delete env.APP_API_TOKEN;
+  delete env.APP_API_CONFIRM_TOKEN;
+  delete env.APP_API_HOST;
+  return spawn('/bin/sh', ['-c', script], {
+    cwd: resolve(__dirname, '..', '..'),
+    env,
+    detached: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+}
+
+test('A14: following README section 3 in two fresh terminals gives the caller the server tokens; /health answers 200', async () => {
+  const text = readFileSync(README, 'utf8');
+  const section = text.slice(text.indexOf('## 3. HTTP App API'), text.indexOf('### 쿠팡'));
+  const blocks = section.match(/```bash\n[\s\S]*?```/g) || [];
+  const serverBlock = blocks.find((b) => b.includes('node app-api/server.mjs'));
+  const callerBlock = blocks.find((b) => b.includes('/health'));
+  assert.ok(serverBlock && callerBlock && serverBlock !== callerBlock, 'separate server and caller blocks');
+  for (const name of ['APP_API_TOKEN', 'APP_API_CONFIRM_TOKEN']) {
+    assert.match(serverBlock, new RegExp(`^export ${name}=`, 'm'), `server block exports ${name}`);
+    assert.match(callerBlock, new RegExp(`^export ${name}=`, 'm'), `caller block exports ${name}`);
+  }
+  const placeholders = [...new Set(serverBlock.match(/<[^>\n]+>/g) || [])];
+  assert.equal(placeholders.length, 2, `placeholders ${placeholders}`);
+  const values = { [placeholders[0]]: 'readme-api-token', [placeholders[1]]: 'readme-confirm-token' };
+
+  const port = await freePort();
+  const stateDir = mkdtempSync(join(tmpdir(), 'ifa-auth-readme-'));
+  const server = runReadmeBlock(serverBlock, values, port, { APP_API_PORT: String(port), IFA_FLEET_STATE_DIR: stateDir });
+  try {
+    let out = '';
+    const ready = await new Promise((r) => {
+      const timer = setTimeout(() => r(false), 10_000);
+      server.stdout.on('data', (c) => {
+        out += c;
+        if (out.includes('\n')) {
+          clearTimeout(timer);
+          r(true);
+        }
+      });
+      server.stderr.on('data', (c) => (out += c));
+      server.on('exit', () => {
+        clearTimeout(timer);
+        r(false);
+      });
+    });
+    assert.equal(ready, true, out);
+    const caller = runReadmeBlock(callerBlock, values, port);
+    let body = '';
+    caller.stdout.on('data', (c) => (body += c));
+    const code = await new Promise((r) => caller.on('exit', r));
+    assert.equal(code, 0);
+    assert.equal(JSON.parse(body).ok, true, body);
+  } finally {
+    if (server.exitCode === null && server.signalCode === null) {
+      const exited = new Promise((r) => server.once('exit', r));
+      process.kill(-server.pid, 'SIGKILL');
+      await exited;
+    }
+    rmSync(stateDir, { recursive: true, force: true });
+  }
 });
