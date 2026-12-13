@@ -339,14 +339,20 @@ pub fn multiple_devices_hint() -> String {
 /// only when the first two are empty; one that fails to load is
 /// `config_invalid`.
 pub fn chosen(flag: Option<&str>) -> Res<Option<String>> {
-    if let Some(u) = flag.filter(|u| !u.is_empty()) {
-        return Ok(Some(u.to_string()));
+    let u = if let Some(u) = flag.filter(|u| !u.is_empty()) {
+        Some(u.to_string())
+    } else if let Some(u) = crate::env::udid() {
+        Some(u)
+    } else {
+        let config = crate::config::Config::load().map_err(|e| Fail::not_sent(codes::CONFIG_INVALID, e))?;
+        config.udid().map(str::to_string)
+    };
+    match u {
+        Some(u) if !crate::paths::valid_udid(&u) => {
+            Err(Fail::invalid(format!("`{u}` is not a UDID (letters, digits and `-` only)")))
+        }
+        u => Ok(u),
     }
-    if let Some(u) = crate::env::udid() {
-        return Ok(Some(u));
-    }
-    let config = crate::config::Config::load().map_err(|e| Fail::not_sent(codes::CONFIG_INVALID, e))?;
-    Ok(config.udid().map(str::to_string))
 }
 
 /// `chosen` where a broken config counts as no choice: the chosen phone of
@@ -397,6 +403,14 @@ pub async fn only_phone() -> Res<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Real case: a UDID that is not one (a path typed in its place) is
+    // refused before any file is named after it.
+    #[test]
+    fn a_chosen_udid_must_be_one() {
+        assert_eq!(chosen(Some("/tmp/report")).unwrap_err().code, codes::INVALID_ARGUMENT);
+        assert_eq!(chosen(Some("0000810A-00AB")).unwrap().as_deref(), Some("0000810A-00AB"));
+    }
 
     fn v6_sockaddr(sa_len: bool, family: u8, addr: [u8; 16], scope: u32) -> Vec<u8> {
         let mut b = vec![0u8; 28];

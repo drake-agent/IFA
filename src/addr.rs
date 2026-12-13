@@ -123,8 +123,19 @@ pub fn load_saved(udid: &str) -> Option<WifiAddr> {
     if !paths::valid_udid(udid) {
         return None;
     }
-    let text = std::fs::read_to_string(saved_path(udid)).ok()?;
+    let text = std::fs::read_to_string(saved_path(udid)).ok().or_else(|| saved_in_any_case(udid))?;
     WifiAddr::parse(text.trim()).ok()
+}
+
+/// The saved file of another spelling of the UDID (on a case-sensitive
+/// volume, one phone's daemon may serve every spelling).
+fn saved_in_any_case(udid: &str) -> Option<String> {
+    let want = format!("{udid}.addr");
+    std::fs::read_dir(paths::state_dir())
+        .ok()?
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(&want))
+        .and_then(|e| std::fs::read_to_string(e.path()).ok())
 }
 
 /// Save an address atomically (temp file `<udid>.addr.<uuid>.tmp`, rename).

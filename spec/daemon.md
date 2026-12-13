@@ -12,8 +12,8 @@ first one does not pay for connecting. The CLI (`cli.md`) and the MCP server (`m
 - A daemon owns its phone through the **ownership lock** (section 7.1), an exclusive OS lock on
   `<state dir>/<key>.lock` that it takes before it binds the endpoint or writes the pid file and holds until the
   process ends. A second daemon for the same UDID (in any case) refuses to start: when the lock stays taken for 0.5 s,
-  or a daemon of an older build (one that takes no lock) answers on the endpoint or is named by the pid file (at the
-  key's paths, or at the paths of the UDID as given when that differs, as older builds named them), it exits 1 with
+  or a daemon of an older build answers on the endpoint or may own the phone by the stale-file check's rule (7.1,
+  rule 3: at the key's paths, or under any other spelling of the UDID whose files the state dir holds), it exits 1 with
   `ifa daemon: a daemon for <udid> is already running` on stderr. So two daemons started in the same instant never
   both bind; Windows also refuses the second by the pipe's first-instance rule.
 - Start order: set up logging (`IFA_LOG`), ensure the state dir (0700), take the ownership lock, refuse if an older
@@ -209,16 +209,20 @@ Four rules hold by construction, each in one place:
 2. **The watchdog's stop never waits.** It removes its own socket and pid files, makes at most one non-blocking write
    of the `daemon_timeout` reply to the holding client (dropped if it would block), and ends the process with no
    exit-time flushing. Its log line is best effort: written from another thread and waited for at most 100 ms.
-3. **One phone, one key.** The phone's key is its UDID in ASCII lowercase; the lock, socket, pid and log paths (and
-   the Windows pipe name) come only from it, so two spellings of one UDID can never start two daemons. The "live
-   daemon of this phone" check below compares the UDID ignoring case. A daemon of an older build that named its
-   files by the UDID as given (they differ from the key's only on a case-sensitive volume) is not migrated: while it
-   answers or its pid file names it, a new daemon refuses to start, and it ends at its idle time or `ifa stop` with
-   that spelling of an older `ifa`.
+3. **One phone, one key.** A UDID is 1-128 ASCII letters, digits or `-`; any other `--udid`, `IFA_UDID` or config
+   `udid` is refused (`invalid_argument`) before a file is named. The phone's key is its UDID in ASCII lowercase
+   (any other byte becomes `_`, so the key never leaves the state dir); the lock, socket, pid and log paths (and the
+   Windows pipe name) come only from it, so two spellings of one UDID can never start two daemons. The "live daemon
+   of this phone" check below compares the UDID ignoring case. A daemon of an older build may have named its files by
+   the UDID as given (they differ from the key's only on a case-sensitive volume); it is not migrated. **The phone may
+   be owned elsewhere** when the key's pid file names a live daemon of this phone, or when the state dir holds
+   socket, pid or lock files of another spelling of the UDID (not the key's own files under another name) whose lock
+   is held or cannot be checked, or whose pid file names a live daemon of this phone. A starting daemon and the
+   stale-file check use this one rule; a new daemon also refuses while any spelling's endpoint answers.
 4. **One stop path.** In `ifa stop`, every outcome other than a `shutdown` reply goes to the lock-guarded stale-file
-   check: lock free and no live older daemon named → socket and pid files removed, stopped; lock held, lock not
-   checkable, or a live daemon of this phone named → nothing removed, still running; no socket, no pid file, lock
-   free → not running.
+   check: lock free and the phone not owned elsewhere (rule 3) → socket and pid files removed, stopped; lock held,
+   lock not checkable, or owned elsewhere → nothing removed, still running; no socket, no pid file, lock free → not
+   running.
 
 - Each phone has one ownership lock: an exclusive OS lock (`flock` on macOS, `LockFileEx` on Windows) on
   `<state dir>/<key>.lock` (created 0600, never removed). A daemon takes it before it binds or writes its pid file and
@@ -231,7 +235,9 @@ Four rules hold by construction, each in one place:
 - "A live daemon of this phone": the pid is > 1, and that process is this same program (its executable file name
   equals this executable's file name, case-insensitive) whose arguments after the program are exactly the `daemon`
   word once plus `--udid <udid>` or `--udid=<udid>` (the UDID in any ASCII case), optionally with `--human`/`--json`, in any order, and nothing
-  else. (macOS reads `ps -o comm=` and `ps -o args=`; Windows reads the command line through CIM.)
+  else. (macOS reads `/bin/ps -o comm=` and `/bin/ps -o args=`; Windows reads the command line through CIM.) A
+  process that exists but whose command line cannot be read counts as a live daemon of this phone (nothing is
+  removed); only a process that does not exist counts as gone.
 - No client ever sends a signal to a daemon. A daemon that hangs stops itself (section 6).
 
 Examples of the argument rule: ` daemon --udid 0000-AB` ✓; ` --udid 0000-AB daemon` ✓;

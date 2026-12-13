@@ -33,9 +33,12 @@ pub fn config_dir() -> PathBuf {
 }
 
 /// The one name a phone's daemon files go by: the UDID in ASCII lowercase,
-/// so every spelling of a UDID reaches the same daemon.
+/// so every spelling of a UDID reaches the same daemon. Any byte a valid UDID
+/// cannot hold becomes `_`, so the name never leaves the state folder.
 pub fn daemon_key(udid: &str) -> String {
-    udid.to_ascii_lowercase()
+    udid.bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b == b'-' { b.to_ascii_lowercase() as char } else { '_' })
+        .collect()
 }
 
 /// `<state dir>/<udid><suffix>`, e.g. `.sock`, `.pid`, `.log`.
@@ -185,5 +188,7 @@ mod tests {
         assert!(!valid_udid("../escape"));
         assert!(!valid_udid(""));
         assert!(!valid_udid(&"a".repeat(129)));
+        assert_eq!(daemon_key("00008130-001A2B"), "00008130-001a2b");
+        assert_eq!(daemon_key("/tmp/../report"), "_tmp____report");
     }
 }

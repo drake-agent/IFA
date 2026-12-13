@@ -31,6 +31,9 @@ const TICK: Duration = Duration::from_secs(5);
 pub const STOPPED_REASON: &str = "the daemon was stopped (ifa stop, or replaced by a newer build)";
 /// Reason when it exits for idleness.
 pub const IDLE_REASON: &str = "the daemon exited after its idle time";
+/// Extra time beyond a hold's budget before the watchdog ends the daemon (it
+/// covers the reset, cleanup and reply write after the budget).
+const EXTRA: Duration = Duration::from_secs(100);
 /// How often the watchdog looks at the hold.
 const WATCH_EVERY: Duration = Duration::from_millis(200);
 /// How long the watchdog waits for its log line before it ends the process
@@ -115,6 +118,9 @@ struct Daemon {
     extra: Duration,
     /// Where the watchdog's last log line goes.
     log_sink: fn(&str),
+    /// The watchdog's hint, chosen before it can be needed (choosing the
+    /// language may run a system lookup, which must not hold a stop up).
+    timeout_hint: String,
     /// Shortened budgets by name.
     #[cfg(test)]
     budgets: std::collections::HashMap<&'static str, Duration>,
@@ -139,8 +145,12 @@ impl Daemon {
             session: Watched::new(state),
             last: std::sync::Mutex::new(Instant::now()),
             exit: Notify::new(),
-            extra: Duration::from_secs(crate::client::PATIENCE_EXTRA_SECS),
+            extra: EXTRA,
             log_sink: log::line,
+            timeout_hint: t(
+                "입력이 이미 폰에 닿았을 수 있습니다. 다시 보내지 말고 `ifa read`로 화면을 확인하세요.",
+                "The input may have gone out. Do not send it again; check the screen with `ifa read`.",
+            ),
             #[cfg(test)]
             budgets: Default::default(),
             #[cfg(test)]
@@ -231,10 +241,7 @@ fn watchdog(daemon: std::sync::Weak<Daemon>) {
                 crate::codes::DAEMON_TIMEOUT,
                 format!("the daemon did not answer within {secs} s and was stopped"),
             )
-            .hint(t(
-                "입력이 이미 폰에 닿았을 수 있습니다. 다시 보내지 말고 `ifa read`로 화면을 확인하세요.",
-                "The input may have gone out. Do not send it again; check the screen with `ifa read`.",
-            ));
+            .hint(d.timeout_hint.clone());
             back.say(&f.to_json(ms(r.started)));
         }
         d.log_unwaited(format!("hung for {secs} s, stopping"));
@@ -261,20 +268,6 @@ async fn take_lock(ep: &Endpoint) -> Result<Option<std::fs::File>, String> {
     }
 }
 
-/// Where an older build kept this phone's socket and pid file when the UDID
-/// as typed is not its key; `None` when they are the same. (Windows pipe
-/// names ignore case, so there the pipe stays the key's.)
-fn as_typed(ep: &Endpoint) -> Option<Endpoint> {
-    (ep.udid != ep.key).then(|| {
-        let mut old = ep.clone();
-        if cfg!(unix) {
-            old.sock = ep.dir.join(format!("{}.sock", ep.udid));
-        }
-        old.pid = ep.dir.join(format!("{}.pid", ep.udid));
-        old
-    })
-}
-
 #[derive(Deserialize)]
 struct Request {
     build: String,
@@ -296,13 +289,16 @@ async fn run(udid: &str) -> Result<(), String> {
     // Held until the process ends: the lock is the phone's ownership.
     let Some(lock) = take_lock(&ep).await? else { return Err(running()) };
     std::mem::forget(lock);
-    // An older build takes no lock: one that answers, or that the pid file
-    // names, still owns the phone; so does one that named its files by the
-    // UDID as typed (on a case-sensitive volume they differ from the key's).
-    for old in [Some(ep.clone()), as_typed(&ep)].into_iter().flatten() {
-        if crate::client::connect(&old).await.is_ok() || crate::client::older_daemon_alive(&old) {
+    // An older build may own the phone without this lock: one that answers,
+    // under the key or under another spelling of the UDID (older builds named
+    // their files by the UDID as typed), or that `owned_elsewhere` finds.
+    for old in std::iter::once(ep.clone()).chain(crate::client::other_spellings(&ep)) {
+        if crate::client::connect(&old).await.is_ok() {
             return Err(running());
         }
+    }
+    if crate::client::owned_elsewhere(&ep) {
+        return Err(running());
     }
     let config = Arc::new(Config::load()?);
     let listener = bind(&ep)?;

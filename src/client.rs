@@ -16,10 +16,6 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use crate::i18n::t;
 use crate::reply::{Fail, Res};
 
-/// Extra time beyond a hold's budget before the daemon's watchdog ends it (it
-/// covers the reset, cleanup and reply write after the budget); also what a
-/// `view` client adds to its budget while it waits for its reply line.
-pub const PATIENCE_EXTRA_SECS: u64 = 100;
 /// How often a starting daemon is polled, and for how long.
 const POLL_EVERY: Duration = Duration::from_millis(40);
 const POLL_FOR: Duration = Duration::from_secs(8);
@@ -90,11 +86,6 @@ pub async fn connect(ep: &Endpoint) -> std::io::Result<Conn> {
         }
         Err(std::io::Error::other("the daemon's pipe stayed busy"))
     }
-}
-
-/// How long a `view` client waits for its reply line.
-pub fn patience(cmd: &str) -> Duration {
-    Duration::from_secs(crate::registry::budget_secs(cmd) + PATIENCE_EXTRA_SECS)
 }
 
 /// The request line (with its newline).
@@ -175,7 +166,7 @@ pub async fn request_at(ep: &Endpoint, cmd: &str, args: Value, opts: &Opts) -> R
         };
         conn.write_all(line.as_bytes()).await.map_err(|e| unreachable(format!("write: {e}")))?;
         let _ = conn.flush().await;
-        let reply = match wait_reply(conn).await {
+        let reply = match wait_reply(&mut BufReader::new(conn)).await {
             Wait::Reply(v) => v,
             Wait::Closed { queued: true } => {
                 return Err(unreachable("the daemon closed the connection before running the request"));
@@ -195,8 +186,8 @@ pub async fn request_at(ep: &Endpoint, cmd: &str, args: Value, opts: &Opts) -> R
 }
 
 /// Open a long-lived request (`view`): send it like any other (starting the
-/// daemon, replacing an outdated one), read its reply line, and hand back the
-/// connection for what follows the reply.
+/// daemon, replacing an outdated one), wait for its reply line with no time
+/// limit of its own, and hand back the connection for what follows the reply.
 pub async fn open_stream(udid: &str, cmd: &str, args: Value) -> Res<(Value, BufReader<Conn>)> {
     let ep = Endpoint::for_udid(udid);
     let stamp = crate::build::stamp();
@@ -206,15 +197,12 @@ pub async fn open_stream(udid: &str, cmd: &str, args: Value) -> Res<(Value, BufR
         conn.write_all(line.as_bytes()).await.map_err(|e| unreachable(format!("write: {e}")))?;
         let _ = conn.flush().await;
         let mut reader = BufReader::new(conn);
-        let mut buf = Vec::new();
-        let read = tokio::time::timeout(patience(cmd), reader.read_until(b'\n', &mut buf)).await;
-        let reply = match read {
-            Err(_) => return Err(unreachable(format!("the daemon did not answer `{cmd}` in time"))),
-            Ok(Ok(n)) if n > 0 => match serde_json::from_slice::<Value>(&buf) {
-                Ok(v @ Value::Object(_)) => v,
-                _ => return Err(connection_lost()),
-            },
-            Ok(_) => return Err(connection_lost()),
+        let reply = match wait_reply(&mut reader).await {
+            Wait::Reply(v) => v,
+            Wait::Closed { queued: true } => {
+                return Err(unreachable("the daemon closed the connection before running the request"));
+            }
+            Wait::Closed { queued: false } => return Err(connection_lost()),
         };
         let outdated = reply.get("ok") != Some(&Value::Bool(true))
             && reply.pointer("/error/code").and_then(Value::as_str) == Some(crate::codes::DAEMON_OUTDATED);
@@ -243,8 +231,7 @@ enum Wait {
 /// with no `ok` key that says `queued` or `started` is a status line (only
 /// whether the request still waits matters here); any other line is the
 /// reply. The daemon's watchdog answers a hung request itself.
-async fn wait_reply(conn: Conn) -> Wait {
-    let mut reader = BufReader::new(conn);
+async fn wait_reply(reader: &mut BufReader<Conn>) -> Wait {
     let mut queued = false;
     loop {
         let mut buf = Vec::new();
@@ -402,24 +389,91 @@ pub fn own(ep: &Endpoint) -> std::io::Result<Option<std::fs::File>> {
     }
 }
 
-/// Whether nobody owns the phone now: the lock is free and the pid file names
-/// no live daemon of this phone (an older build that takes no lock).
+/// Whether nobody owns the phone now: the lock is free and no other daemon
+/// may own it ([`owned_elsewhere`]).
 fn owner_gone(ep: &Endpoint) -> bool {
-    matches!(own(ep), Ok(Some(_))) && !older_daemon_alive(ep)
+    matches!(own(ep), Ok(Some(_))) && !owned_elsewhere(ep)
+}
+
+/// Whether a daemon other than this process may own the phone without
+/// holding its lock: the pid file names a live daemon of this phone (or one
+/// that cannot be checked), or the files of another spelling of the UDID,
+/// which older builds named their files by, are owned (their lock is held or
+/// cannot be checked, or their pid file names such a daemon).
+pub fn owned_elsewhere(ep: &Endpoint) -> bool {
+    older_daemon_alive(ep)
+        || other_spellings(ep).iter().any(|o| {
+            let lock_free = !o.lock.exists() || matches!(own(o), Ok(Some(_)));
+            !lock_free || older_daemon_alive(o)
+        })
+}
+
+/// This phone's daemon files under another spelling of its UDID (older
+/// builds named them by the UDID as typed), as endpoints; only files that are
+/// not the key's own, so a case-insensitive volume has none. Windows names
+/// ignore case, so there are none there either.
+pub fn other_spellings(ep: &Endpoint) -> Vec<Endpoint> {
+    let mut stems = std::collections::BTreeSet::new();
+    if cfg!(windows) {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(&ep.dir) else { return Vec::new() };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        for ext in [".sock", ".pid", ".lock"] {
+            let Some(stem) = name.strip_suffix(ext) else { continue };
+            if stem == ep.key || !stem.eq_ignore_ascii_case(&ep.key) {
+                continue;
+            }
+            let ours = ep.dir.join(format!("{}{ext}", ep.key));
+            if !same_file(&entry.path(), &ours) {
+                stems.insert(stem.to_string());
+            }
+        }
+    }
+    stems
+        .into_iter()
+        .map(|stem| Endpoint {
+            udid: ep.udid.clone(),
+            dir: ep.dir.clone(),
+            sock: ep.dir.join(format!("{stem}.sock")),
+            pid: ep.dir.join(format!("{stem}.pid")),
+            log: ep.dir.join(format!("{stem}.log")),
+            lock: ep.dir.join(format!("{stem}.lock")),
+            key: stem,
+        })
+        .collect()
+}
+
+/// Whether two paths name one file (a case-insensitive volume).
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+            (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = (a, b);
+        true
+    }
 }
 
 /// Remove the phone's socket and pid files, only while holding its lock and
 /// only when the pid file names no live daemon of this phone.
 /// [`Stop::Stopped`]: nobody owned the phone and its files are gone;
 /// [`Stop::NotRunning`]: nobody owned it and there were none;
-/// [`Stop::StillRunning`]: the lock is held or cannot be checked, or a live
-/// daemon of this phone is named, and nothing was removed.
+/// [`Stop::StillRunning`]: the lock is held or cannot be checked, or another
+/// daemon may own the phone ([`owned_elsewhere`]), and nothing was removed.
 pub fn clear_stale(ep: &Endpoint) -> Stop {
     if !ep.dir.exists() {
         return Stop::NotRunning;
     }
     let Ok(Some(_lock)) = own(ep) else { return Stop::StillRunning };
-    if older_daemon_alive(ep) {
+    if owned_elsewhere(ep) {
         return Stop::StillRunning;
     }
     let sock = cfg!(unix) && std::fs::symlink_metadata(&ep.sock).is_ok();
@@ -434,14 +488,29 @@ pub fn clear_stale(ep: &Endpoint) -> Stop {
 }
 
 /// Whether the pid file names a live process other than this one that is
-/// this phone's daemon (one that does not take the lock: an older build).
+/// this phone's daemon (one that does not take the lock: an older build), or
+/// a live process that cannot be checked (fail closed).
 pub fn older_daemon_alive(ep: &Endpoint) -> bool {
     let named = std::fs::read_to_string(&ep.pid).ok().and_then(|s| s.trim().parse::<u32>().ok());
-    named.is_some_and(|p| p > 1 && p != std::process::id() && is_our_daemon(p, &ep.udid))
+    named.is_some_and(|p| p > 1 && p != std::process::id() && may_be_our_daemon(p, &ep.udid))
 }
 
-fn is_our_daemon(pid: u32, udid: &str) -> bool {
-    let Some((program, args)) = process_command(pid) else { return false };
+/// What a look at a process found.
+enum Probe {
+    /// No such process.
+    Gone,
+    /// It exists, but its command line could not be read.
+    Unknown,
+    /// Its executable path and whole command line.
+    Found(String, String),
+}
+
+fn may_be_our_daemon(pid: u32, udid: &str) -> bool {
+    let (program, args) = match process_command(pid) {
+        Probe::Gone => return false,
+        Probe::Unknown => return true,
+        Probe::Found(program, args) => (program, args),
+    };
     let ours = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
     let theirs = Path::new(&program).file_name().map(|n| n.to_string_lossy().to_lowercase());
     match (ours, theirs) {
@@ -455,22 +524,48 @@ fn is_our_daemon(pid: u32, udid: &str) -> bool {
     daemon_args_match(rest, udid)
 }
 
+/// Whether a process exists (a signal-0 probe; one of another user exists too).
+#[cfg(unix)]
+fn process_exists(pid: u32) -> bool {
+    let Ok(p) = i32::try_from(pid) else { return false };
+    // SAFETY: signal 0 only checks that the process exists; nothing is sent.
+    let r = unsafe { libc::kill(p, 0) };
+    r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
 /// The executable path and the whole command line of a process.
 #[cfg(unix)]
-fn process_command(pid: u32) -> Option<(String, String)> {
+fn process_command(pid: u32) -> Probe {
+    if !process_exists(pid) {
+        return Probe::Gone;
+    }
     let ps = |field: &str| -> Option<String> {
-        let out = std::process::Command::new("ps").args(["-o", field, "-p", &pid.to_string()]).output().ok()?;
+        let out = std::process::Command::new("/bin/ps").args(["-o", field, "-p", &pid.to_string()]).output().ok()?;
         if !out.status.success() {
             return None;
         }
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         (!s.is_empty()).then_some(s)
     };
-    Some((ps("comm=")?, ps("args=")?))
+    match (ps("comm="), ps("args=")) {
+        (Some(program), Some(args)) => Probe::Found(program, args),
+        _ if process_exists(pid) => Probe::Unknown,
+        _ => Probe::Gone,
+    }
 }
 
 #[cfg(windows)]
-fn process_command(pid: u32) -> Option<(String, String)> {
+fn process_command(pid: u32) -> Probe {
+    match windows_command(pid) {
+        Some(Some((exe, args))) => Probe::Found(exe, args),
+        Some(None) => Probe::Gone,
+        None => Probe::Unknown,
+    }
+}
+
+/// `None`: the lookup failed; `Some(None)`: no such process.
+#[cfg(windows)]
+fn windows_command(pid: u32) -> Option<Option<(String, String)>> {
     let script = format!(
         "$p = Get-CimInstance Win32_Process -Filter \"ProcessId = {pid}\"; if ($p) {{ $p.ExecutablePath; $p.CommandLine }}"
     );
@@ -478,9 +573,12 @@ fn process_command(pid: u32) -> Option<(String, String)> {
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()
         .ok()?;
+    if !out.status.success() {
+        return None;
+    }
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
-    let exe = lines.next()?.to_string();
+    let Some(exe) = lines.next().map(str::to_string) else { return Some(None) };
     let cmdline = lines.next()?.to_string();
     // The command line starts with the program, maybe quoted.
     let rest = if let Some(r) = cmdline.strip_prefix('"') {
@@ -488,7 +586,7 @@ fn process_command(pid: u32) -> Option<(String, String)> {
     } else {
         cmdline.split_once(char::is_whitespace).map_or(String::new(), |(_, r)| r.to_string())
     };
-    Some((exe.clone(), format!("{exe} {rest}")))
+    Some(Some((exe.clone(), format!("{exe} {rest}"))))
 }
 
 /// Whether the words after the program are exactly `daemon` once and
@@ -541,12 +639,6 @@ mod tests {
         for a in bad {
             assert!(!daemon_args_match(a, "0000-AB"), "{a}");
         }
-    }
-
-    // Real case: `view` still waits for its reply line from its send.
-    #[test]
-    fn view_patience_is_its_budget_plus_100() {
-        assert_eq!(patience("view").as_secs(), 190);
     }
 
     fn short_dir() -> tempfile::TempDir {
@@ -651,15 +743,7 @@ mod tests {
 
         refused_socket(&ep);
         std::fs::write(&ep.pid, dead_pid().to_string()).unwrap();
-        let mut holder = std::process::Command::new("perl")
-            .args(["-e", "use Fcntl ':flock'; open(F, '>>', $ARGV[0]) or die; flock(F, LOCK_EX) or die; $| = 1; print \"held\\n\"; sleep 30"])
-            .arg(&ep.lock)
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut said = String::new();
-        std::io::BufRead::read_line(&mut std::io::BufReader::new(holder.stdout.take().unwrap()), &mut said).unwrap();
-        assert_eq!(said.trim(), "held");
+        let mut holder = hold_lock(&ep.lock);
         assert_eq!(stop_with(&ep, wait).await, Stop::StillRunning);
         assert!(ep.sock.exists() && ep.pid.exists(), "an owned phone's files were removed");
         let _ = holder.kill();
@@ -668,6 +752,54 @@ mod tests {
         assert_eq!(stop_with(&ep, wait).await, Stop::Stopped);
         assert!(!ep.sock.exists() && !ep.pid.exists(), "the killed daemon's files stayed");
         assert_eq!(stop_with(&ep, wait).await, Stop::NotRunning);
+    }
+
+    /// Another process holding the lock file at `path` until killed.
+    #[cfg(unix)]
+    fn hold_lock(path: &Path) -> std::process::Child {
+        let mut holder = std::process::Command::new("perl")
+            .args(["-e", "use Fcntl ':flock'; open(F, '>>', $ARGV[0]) or die; flock(F, LOCK_EX) or die; $| = 1; print \"held\\n\"; sleep 30"])
+            .arg(path)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(holder.stdout.take().unwrap()), &mut said).unwrap();
+        assert_eq!(said.trim(), "held");
+        holder
+    }
+
+    // Real case: an older build named its files by the UDID as typed (upper
+    // case) and still holds that lock. Under the lower-case key, `ifa stop`
+    // (and a starting daemon, through the same check) sees the phone owned
+    // and removes nothing. On a case-insensitive volume the two spellings are
+    // one file; there the key's own lock is the held one. The key's own lock,
+    // held by this process, never counts as another spelling's.
+    #[cfg(unix)]
+    #[test]
+    fn an_older_daemon_under_another_spelling_owns_the_phone() {
+        let dir = short_dir();
+        let ep = Endpoint::in_dir(dir.path(), "0000810a-00ab");
+        std::fs::write(dir.path().join("0000810A-00AB.pid"), dead_pid().to_string()).unwrap();
+        let mut holder = hold_lock(&dir.path().join("0000810A-00AB.lock"));
+        assert!(owned_elsewhere(&ep) || matches!(own(&ep), Ok(None)), "the older daemon's lock was not seen");
+        assert_eq!(clear_stale(&ep), Stop::StillRunning);
+        assert!(dir.path().join("0000810A-00AB.pid").exists(), "an owned phone's files were removed");
+        let _ = holder.kill();
+        let _ = holder.wait();
+        let mine = own(&ep).unwrap().expect("the lock is free");
+        assert!(!owned_elsewhere(&ep), "this process's own lock counted as another daemon's");
+        drop(mine);
+    }
+
+    // Real case: whether the pid file names a live daemon is read from the
+    // process table; a process that exists but cannot be read counts as
+    // alive (nothing is removed), and only a missing one as gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_is_found_or_gone() {
+        assert!(matches!(process_command(std::process::id()), Probe::Found(..)));
+        assert!(matches!(process_command(dead_pid()), Probe::Gone));
     }
 
     #[cfg(unix)]

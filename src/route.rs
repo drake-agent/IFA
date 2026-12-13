@@ -320,8 +320,15 @@ async fn open_usb(udid: &str, device_id: u32, mux: &UsbmuxdAddr) -> Result<Route
 
 /// Open an authenticated direct Wi-Fi route (never through usbmuxd Connect).
 pub async fn open_wifi(udid: &str, addr: &WifiAddr, source: Source) -> Result<(Route, Identity), String> {
-    let pairing =
-        usbmux::read_pair_record(udid).await.map_err(|_| format!("no readable pairing record for device {udid}"))?;
+    // Pairing records go by the UDID as the phone spells it (upper case).
+    let pairing = match usbmux::read_pair_record(udid).await {
+        Ok(p) => Ok(p),
+        Err(e) if udid != udid.to_ascii_uppercase() => {
+            usbmux::read_pair_record(&udid.to_ascii_uppercase()).await.or(Err(e))
+        }
+        Err(e) => Err(e),
+    }
+    .map_err(|_| format!("no readable pairing record for device {udid}"))?;
     let provider = tcp_provider(addr, pairing);
     let identity = identity_with_provider(&provider, IDENTITY_LIMIT).await.map_err(|f| f.message)?;
     if !identity.udid.eq_ignore_ascii_case(udid) {
