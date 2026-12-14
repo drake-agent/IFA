@@ -211,12 +211,13 @@ when it cannot be (the client stopped reading, or Windows), that client sees the
   - not running: the lock is free and there is neither a socket nor a pid file.
 - "A possibly-live daemon of this phone": the pid is > 1 and not this process, and that process is this same program
   (its executable file name equals this executable's file name, case-insensitive) whose arguments after the program
-  include the `daemon` word and name no other phone by `--udid <u>` or `--udid=<u>` (a value that is empty, `daemon` or
-  starts with `-` names none: `ps` drops an empty value, so what follows may be the next argument). Anything else is
-  possibly this phone's: with no `--udid` the daemon chose its phone by `IFA_UDID` or the config, which cannot be read
-  from outside, and words the rule cannot place count as this phone's too (fail closed). A live process whose command
-  line cannot be read counts as possibly live too. (macOS checks that the process exists with signal 0, which sends
-  nothing, then reads `ps -o comm=` and `ps -o args=`; Windows reads the command line through CIM.)
+  include the `daemon` word and whose `--udid <u>` / `--udid=<u>` values name no phone or name this one (which one won
+  cannot be told from outside; a value that is empty, `daemon` or starts with `-` names none: `ps` drops an empty value,
+  so what follows may be the next argument). Anything else is possibly this phone's: with no `--udid` the daemon chose
+  its phone by `IFA_UDID` or the config, which cannot be read from outside, and words the rule cannot place count as
+  this phone's too (fail closed). A live process whose command line cannot be read counts as possibly live too. (macOS
+  checks that the process exists with signal 0, which sends nothing, then reads `ps -o comm=` and `ps -o args=`; Windows
+  reads the command line through CIM.)
 - No client ever sends a signal to a daemon. A daemon that hangs stops itself (section 6) by these rules:
   1. Holding the session means being watched. The only way to the session state is a guard that, when taken,
      registers the hold (its budget, its start and its client, if any) with the watchdog and clears it when let go.
@@ -241,7 +242,7 @@ when it cannot be (the client stopped reading, or Windows), that client sees the
 Examples of the argument rule: ` daemon --udid 0000-AB` ✓; ` --udid 0000-AB daemon` ✓;
 ` --human daemon --udid=0000-AB` ✓; ` daemon` ✓ (no `--udid`: possibly this phone's); ` daemon --udid=` ✓ (empty);
 ` daemon --udid --json` ✓ (an empty value `ps` dropped); ` daemon --` ✓; ` daemon --udid 0000-CD` ✗;
-` --udid=0000-CD daemon` ✗; ` read --udid 0000-AB` ✗ (no `daemon` word).
+` --udid 0000-CD daemon --udid 0000-AB` ✓; ` --udid=0000-CD daemon` ✗; ` read --udid 0000-AB` ✗ (no `daemon` word).
 
 ## 8. Idle behavior and housekeeping
 

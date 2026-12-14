@@ -543,18 +543,23 @@ fn windows_command(pid: u32) -> Option<Option<(String, String)>> {
 }
 
 /// Whether the words after the program may be this phone's daemon: `daemon`
-/// is among them and no other phone is named by `--udid <u>` or
-/// `--udid=<u>`. Anything else (no `--udid`, whose daemon chose its phone by
-/// `IFA_UDID` or the config; an empty value `ps` dropped; words it cannot
-/// place) may be this phone's: fail closed.
+/// is among them, and its `--udid <u>` / `--udid=<u>` values name no phone or
+/// name this one (which value won cannot be told from here). Anything else
+/// it cannot rule out (no `--udid`, whose daemon chose its phone by
+/// `IFA_UDID` or the config; an empty value `ps` dropped) may be this
+/// phone's: fail closed.
 pub fn daemon_args_match(rest: &str, udid: &str) -> bool {
     let words: Vec<&str> = rest.split_whitespace().collect();
-    let other = |u: &str| !u.is_empty() && u != udid && u != "daemon" && !u.starts_with('-');
-    words.contains(&"daemon")
-        && !words.iter().enumerate().any(|(i, w)| match *w {
-            "--udid" => words.get(i + 1).is_some_and(|u| other(u)),
-            w => w.strip_prefix("--udid=").is_some_and(other),
+    let named: Vec<&str> = words
+        .iter()
+        .enumerate()
+        .filter_map(|(i, w)| match *w {
+            "--udid" => words.get(i + 1).copied(),
+            w => w.strip_prefix("--udid="),
         })
+        .filter(|u| !u.is_empty() && *u != "daemon" && !u.starts_with('-'))
+        .collect();
+    words.contains(&"daemon") && (named.is_empty() || named.contains(&udid))
 }
 
 #[cfg(test)]
@@ -575,6 +580,8 @@ mod tests {
             " daemon --",
             " daemon daemon --udid 0000-AB",
             " --udid 0000-AB type daemon",
+            " --udid 0000-CD daemon --udid 0000-AB",
+            " daemon --udid 0000-AB --udid 0000-CD",
         ];
         for a in ok {
             assert!(daemon_args_match(a, "0000-AB"), "{a}");
@@ -583,7 +590,7 @@ mod tests {
             " daemon --udid 0000-CD",
             " read --udid 0000-AB",
             " --udid=0000-CD daemon",
-            " daemon --udid 0000-AB --udid 0000-CD",
+            " daemon --udid 0000-CD --udid=0000-EF",
             "",
         ];
         for a in bad {
