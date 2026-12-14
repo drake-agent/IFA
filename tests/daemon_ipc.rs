@@ -312,7 +312,11 @@ async fn d17_a_late_cleanup_never_touches_the_replacement_daemon() {
         std::thread::spawn(move || ifa::client::clear_stale(&ep2)),
     ];
     for t in late {
-        assert!(!t.join().unwrap(), "a cleanup ran while the new daemon owns the phone");
+        assert_eq!(
+            t.join().unwrap(),
+            ifa::client::Stop::StillRunning,
+            "a cleanup ran while the new daemon owns the phone"
+        );
     }
     assert!(sb.sock(UDID).exists(), "the new daemon's socket was removed");
     assert_eq!(std::fs::read_to_string(&pid_file).unwrap(), named, "the new daemon's pid file changed");
@@ -325,4 +329,80 @@ async fn d17_a_late_cleanup_never_touches_the_replacement_daemon() {
     let _ = other.kill();
     drop(held);
     sb.stop();
+}
+
+/// A pid no process has: a child that has already ended and been reaped.
+fn dead_pid() -> u32 {
+    let mut c = std::process::Command::new("true").spawn().unwrap();
+    let pid = c.id();
+    c.wait().unwrap();
+    pid
+}
+
+/// A socket file nobody listens on, plus a pid file naming `pid`.
+fn crashed_files(sb: &Sandbox, pid: u32) -> std::path::PathBuf {
+    std::fs::create_dir_all(sb.state()).unwrap();
+    drop(std::os::unix::net::UnixListener::bind(sb.sock(UDID)).unwrap());
+    let pid_file = sb.state().join(format!("{UDID}.pid"));
+    std::fs::write(&pid_file, pid.to_string()).unwrap();
+    pid_file
+}
+
+// Real case (R4): a daemon crashed and left its socket and pid files. `ifa
+// stop` clears them when nobody holds the lock, removes nothing while another
+// process holds it, and with nothing there says it was not running.
+#[test]
+fn r4_stop_clears_a_crashed_daemons_files_only_when_nobody_owns_the_phone() {
+    let sb = Sandbox::new();
+    let pid_file = crashed_files(&sb, dead_pid());
+    let lock = sb.state().join(format!("{UDID}.lock"));
+    let held = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock).unwrap();
+    held.try_lock().unwrap();
+    let v = json_out(&sb.run(&["stop"]));
+    assert_eq!(v["stopped"], false, "{v}");
+    assert_eq!(v["still_running"], true, "{v}");
+    assert!(sb.sock(UDID).exists() && pid_file.exists(), "files removed while another process holds the lock");
+    drop(held);
+
+    let v = json_out(&sb.run(&["stop"]));
+    assert_eq!(v["stopped"], true, "{v}");
+    assert!(!sb.sock(UDID).exists() && !pid_file.exists(), "the crashed daemon's files stayed");
+
+    let v = json_out(&sb.run(&["stop"]));
+    assert_eq!(v["stopped"], false, "{v}");
+    assert!(v.get("still_running").is_none(), "{v}");
+}
+
+// Real case (R4): the pid file names a live `ifa daemon` started without
+// `--udid` (it chose its phone by `IFA_UDID`); it may own this phone, so
+// `ifa stop` leaves its files and says it still runs.
+#[test]
+fn r4_stop_leaves_a_live_daemon_started_without_udid() {
+    let sb = Sandbox::new();
+    const OTHER: &str = "FAKE-0002";
+    let mut other = sb.cmd().env("IFA_UDID", OTHER).arg("daemon").spawn().unwrap();
+    assert!(wait_until(Duration::from_secs(10), || sb.sock(OTHER).exists()), "the other daemon never came up");
+    let pid_file = crashed_files(&sb, other.id());
+
+    let v = json_out(&sb.run(&["stop"]));
+    assert_eq!(v["stopped"], false, "{v}");
+    assert_eq!(v["still_running"], true, "{v}");
+    assert!(sb.sock(UDID).exists() && pid_file.exists(), "a live daemon's files were removed");
+    assert!(other.try_wait().unwrap().is_none(), "the live daemon was stopped");
+
+    std::fs::remove_file(&pid_file).unwrap();
+    let _ = sb.cmd().env("IFA_UDID", OTHER).arg("stop").output();
+    let _ = other.wait();
+}
+
+// Real case (R5): a UDID with a path in it is refused before any daemon file
+// is named after it.
+#[test]
+fn r5_a_udid_with_a_path_is_refused_and_touches_no_file() {
+    let sb = Sandbox::new();
+    let o = sb.run(&["--udid", "../x", "stop"]);
+    let v = json_out(&o);
+    assert_eq!(v.pointer("/error/code"), Some(&json!("invalid_argument")), "{v}");
+    assert!(!sb.state().exists(), "the state folder was touched");
+    assert!(!sb.dir.path().join("x.lock").exists() && !sb.dir.path().join("x.sock").exists());
 }

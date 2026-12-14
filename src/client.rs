@@ -204,16 +204,7 @@ pub async fn open_stream(udid: &str, cmd: &str, args: Value) -> Res<(Value, BufR
         conn.write_all(line.as_bytes()).await.map_err(|e| unreachable(format!("write: {e}")))?;
         let _ = conn.flush().await;
         let mut reader = BufReader::new(conn);
-        let mut buf = Vec::new();
-        let read = tokio::time::timeout(patience(cmd), reader.read_until(b'\n', &mut buf)).await;
-        let reply = match read {
-            Err(_) => return Err(unreachable(format!("the daemon did not answer `{cmd}` in time"))),
-            Ok(Ok(n)) if n > 0 => match serde_json::from_slice::<Value>(&buf) {
-                Ok(v @ Value::Object(_)) => v,
-                _ => return Err(connection_lost()),
-            },
-            Ok(_) => return Err(connection_lost()),
-        };
+        let reply = stream_reply(&mut reader, cmd).await?;
         let outdated = reply.get("ok") != Some(&Value::Bool(true))
             && reply.pointer("/error/code").and_then(Value::as_str) == Some(crate::codes::DAEMON_OUTDATED);
         if !outdated {
@@ -224,6 +215,35 @@ pub async fn open_stream(udid: &str, cmd: &str, args: Value) -> Res<(Value, BufR
         }
     }
     Err(unreachable("the daemon keeps reporting an older build"))
+}
+
+/// The reply line of a long-lived request, waiting at most [`patience`] for
+/// each line: a `queued` or `started` status line starts the wait again, as
+/// for any request held up behind another.
+async fn stream_reply(reader: &mut BufReader<Conn>, cmd: &str) -> Res<Value> {
+    let mut queued = false;
+    loop {
+        let mut buf = Vec::new();
+        let line = match tokio::time::timeout(patience(cmd), reader.read_until(b'\n', &mut buf)).await {
+            Err(_) => return Err(unreachable(format!("the daemon did not answer `{cmd}` in time"))),
+            Ok(Ok(n)) if n > 0 => match serde_json::from_slice::<Value>(&buf) {
+                Ok(v @ Value::Object(_)) => v,
+                _ => return Err(connection_lost()),
+            },
+            Ok(_) if queued => return Err(unreachable("the daemon closed the connection before running the request")),
+            Ok(_) => return Err(connection_lost()),
+        };
+        if line.get("ok").is_some() {
+            return Ok(line);
+        }
+        if line.get("started") == Some(&Value::Bool(true)) {
+            queued = false;
+        } else if line.get("queued") == Some(&Value::Bool(true)) {
+            queued = true;
+        } else {
+            return Ok(line);
+        }
+    }
 }
 
 /// How waiting for a reply ended.
@@ -339,13 +359,13 @@ fn spawn_daemon(ep: &Endpoint) -> std::io::Result<()> {
 /// What `ifa stop` found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop {
-    /// No daemon answered.
+    /// Nobody owns the phone and no daemon files were there.
     NotRunning,
-    /// The daemon exited, or it gave no answer and nobody holds the lock (its
+    /// The daemon exited, or it gave no answer and nobody owns the phone (its
     /// stale files were removed).
     Stopped,
-    /// It gave no answer, or did not let go after its answer, and still owns
-    /// the phone: nothing was removed.
+    /// It gave no answer, or did not let go after its answer, and ownership
+    /// could not be ruled out: nothing was removed.
     StillRunning,
 }
 
@@ -360,15 +380,12 @@ pub async fn stop_at(ep: &Endpoint) -> Stop {
 
 /// Send `shutdown` and wait up to `wait` for its reply. With a reply, wait up
 /// to 5 s for the daemon to let go of the phone (its endpoint stops answering
-/// and its lock is free), so a replacement can start. With none, never kill:
-/// remove the files only if nobody owns the phone ([`clear_stale`]).
+/// and its lock is free), so a replacement can start. Anything else (no
+/// connection, a failed write, no reply in time, a line that is not a reply)
+/// never kills: it goes to [`clear_stale`].
 pub async fn stop_with(ep: &Endpoint, wait: Duration) -> Stop {
-    let Ok(mut conn) = connect(ep).await else { return Stop::NotRunning };
-    let line = request_line(&crate::build::stamp(), "shutdown", &Value::Null);
-    let sent = conn.write_all(line.as_bytes()).await.is_ok();
-    let replied = sent && matches!(tokio::time::timeout(wait, read_reply(conn)).await, Ok(Some(_)));
-    if !replied {
-        return if clear_stale(ep) { Stop::Stopped } else { Stop::StillRunning };
+    if !shutdown_replied(ep, wait).await {
+        return clear_stale(ep);
     }
     let until = Instant::now() + Duration::from_secs(5);
     loop {
@@ -380,6 +397,16 @@ pub async fn stop_with(ep: &Endpoint, wait: Duration) -> Stop {
         }
         tokio::time::sleep(POLL_EVERY).await;
     }
+}
+
+/// Whether the daemon answered `shutdown` within `wait`.
+async fn shutdown_replied(ep: &Endpoint, wait: Duration) -> bool {
+    let Ok(mut conn) = connect(ep).await else { return false };
+    let line = request_line(&crate::build::stamp(), "shutdown", &Value::Null);
+    if conn.write_all(line.as_bytes()).await.is_err() {
+        return false;
+    }
+    matches!(tokio::time::timeout(wait, read_reply(conn)).await, Ok(Some(_)))
 }
 
 /// Take the phone's ownership lock if it is free: `None` when another
@@ -394,34 +421,71 @@ pub fn own(ep: &Endpoint) -> std::io::Result<Option<std::fs::File>> {
 }
 
 /// Whether nobody owns the phone now: the lock is free and the pid file names
-/// no live daemon of this phone (an older build that takes no lock).
+/// no possibly-live daemon of this phone (an older build that takes no lock).
 fn owner_gone(ep: &Endpoint) -> bool {
     matches!(own(ep), Ok(Some(_))) && !older_daemon_alive(ep)
 }
 
-/// Remove the phone's socket and pid files, only while holding its lock and
-/// only when the pid file names no live daemon of this phone. `true` when
-/// nobody owned the phone (the stale files, if any, are gone).
-pub fn clear_stale(ep: &Endpoint) -> bool {
-    let Ok(Some(_lock)) = own(ep) else { return false };
-    if older_daemon_alive(ep) {
-        return false;
+/// Remove the phone's stale socket and pid files, only while holding its
+/// lock and only when the pid file names no possibly-live daemon of this
+/// phone.
+/// [`Stop::Stopped`]: nobody owned the phone and its files are gone;
+/// [`Stop::NotRunning`]: nobody owned it and there were none;
+/// [`Stop::StillRunning`]: the lock is held or cannot be checked, a
+/// possibly-live daemon is named, a removal failed, or the state folder
+/// cannot be read.
+pub fn clear_stale(ep: &Endpoint) -> Stop {
+    match std::fs::read_dir(&ep.dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Stop::NotRunning,
+        Err(_) => return Stop::StillRunning,
+        Ok(_) => {}
     }
-    #[cfg(unix)]
-    let _ = std::fs::remove_file(&ep.sock);
-    let _ = std::fs::remove_file(&ep.pid);
-    true
+    let Ok(Some(_lock)) = own(ep) else { return Stop::StillRunning };
+    if older_daemon_alive(ep) {
+        return Stop::StillRunning;
+    }
+    let files: Vec<&PathBuf> = [cfg!(unix).then_some(&ep.sock), Some(&ep.pid)]
+        .into_iter()
+        .flatten()
+        .filter(|p| std::fs::symlink_metadata(p).is_ok())
+        .collect();
+    if files.is_empty() {
+        return Stop::NotRunning;
+    }
+    for p in &files {
+        match std::fs::remove_file(p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Stop::StillRunning,
+        }
+    }
+    if files.iter().any(|p| std::fs::symlink_metadata(p).is_ok()) { Stop::StillRunning } else { Stop::Stopped }
 }
 
-/// Whether the pid file names a live process other than this one that is
-/// this phone's daemon (one that does not take the lock: an older build).
+/// Whether the pid file names a live process other than this one that may be
+/// this phone's daemon (one that does not take the lock: an older build). A
+/// process that cannot be checked may be (fail closed).
 pub fn older_daemon_alive(ep: &Endpoint) -> bool {
     let named = std::fs::read_to_string(&ep.pid).ok().and_then(|s| s.trim().parse::<u32>().ok());
-    named.is_some_and(|p| p > 1 && p != std::process::id() && is_our_daemon(p, &ep.udid))
+    named.is_some_and(|p| p > 1 && p != std::process::id() && may_be_our_daemon(p, &ep.udid))
 }
 
-fn is_our_daemon(pid: u32, udid: &str) -> bool {
-    let Some((program, args)) = process_command(pid) else { return false };
+/// What a look at a process found.
+enum Probe {
+    /// No such process.
+    Gone,
+    /// It exists, but its command line could not be read.
+    Unknown,
+    /// Its executable path and whole command line.
+    Found(String, String),
+}
+
+fn may_be_our_daemon(pid: u32, udid: &str) -> bool {
+    let (program, args) = match process_command(pid) {
+        Probe::Gone => return false,
+        Probe::Unknown => return true,
+        Probe::Found(program, args) => (program, args),
+    };
     let ours = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
     let theirs = Path::new(&program).file_name().map(|n| n.to_string_lossy().to_lowercase());
     match (ours, theirs) {
@@ -435,22 +499,49 @@ fn is_our_daemon(pid: u32, udid: &str) -> bool {
     daemon_args_match(rest, udid)
 }
 
+/// Whether a process exists (a signal-0 probe sends nothing; one of another
+/// user exists too).
+#[cfg(unix)]
+fn process_exists(pid: u32) -> bool {
+    let Ok(p) = i32::try_from(pid) else { return false };
+    // SAFETY: signal 0 only checks that the process exists; nothing is sent.
+    let r = unsafe { libc::kill(p, 0) };
+    r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
 /// The executable path and the whole command line of a process.
 #[cfg(unix)]
-fn process_command(pid: u32) -> Option<(String, String)> {
+fn process_command(pid: u32) -> Probe {
+    if !process_exists(pid) {
+        return Probe::Gone;
+    }
     let ps = |field: &str| -> Option<String> {
-        let out = std::process::Command::new("ps").args(["-o", field, "-p", &pid.to_string()]).output().ok()?;
+        let out = std::process::Command::new("/bin/ps").args(["-o", field, "-p", &pid.to_string()]).output().ok()?;
         if !out.status.success() {
             return None;
         }
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         (!s.is_empty()).then_some(s)
     };
-    Some((ps("comm=")?, ps("args=")?))
+    match (ps("comm="), ps("args=")) {
+        (Some(program), Some(args)) => Probe::Found(program, args),
+        _ if process_exists(pid) => Probe::Unknown,
+        _ => Probe::Gone,
+    }
 }
 
 #[cfg(windows)]
-fn process_command(pid: u32) -> Option<(String, String)> {
+fn process_command(pid: u32) -> Probe {
+    match windows_command(pid) {
+        Some(Some((exe, args))) => Probe::Found(exe, args),
+        Some(None) => Probe::Gone,
+        None => Probe::Unknown,
+    }
+}
+
+/// `None`: the lookup failed; `Some(None)`: no such process.
+#[cfg(windows)]
+fn windows_command(pid: u32) -> Option<Option<(String, String)>> {
     let script = format!(
         "$p = Get-CimInstance Win32_Process -Filter \"ProcessId = {pid}\"; if ($p) {{ $p.ExecutablePath; $p.CommandLine }}"
     );
@@ -458,9 +549,12 @@ fn process_command(pid: u32) -> Option<(String, String)> {
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()
         .ok()?;
+    if !out.status.success() {
+        return None;
+    }
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
-    let exe = lines.next()?.to_string();
+    let Some(exe) = lines.next().map(str::to_string) else { return Some(None) };
     let cmdline = lines.next()?.to_string();
     // The command line starts with the program, maybe quoted.
     let rest = if let Some(r) = cmdline.strip_prefix('"') {
@@ -468,12 +562,14 @@ fn process_command(pid: u32) -> Option<(String, String)> {
     } else {
         cmdline.split_once(char::is_whitespace).map_or(String::new(), |(_, r)| r.to_string())
     };
-    Some((exe.clone(), format!("{exe} {rest}")))
+    Some(Some((exe.clone(), format!("{exe} {rest}"))))
 }
 
 /// Whether the words after the program are exactly `daemon` once and
-/// `--udid <udid>` (or `--udid=<udid>`) once, optionally with `--human` /
-/// `--json`, in any order, and nothing else.
+/// `--udid <udid>` (or `--udid=<udid>`) at most once, optionally with
+/// `--human` / `--json`, in any order, and nothing else. With no `--udid` the
+/// daemon chose its phone by `IFA_UDID` or the config, which cannot be read
+/// here: it may be this phone's (fail closed).
 pub fn daemon_args_match(rest: &str, udid: &str) -> bool {
     let words: Vec<&str> = rest.split_whitespace().collect();
     let (mut daemon, mut udids) = (0, 0);
@@ -496,7 +592,7 @@ pub fn daemon_args_match(rest: &str, udid: &str) -> bool {
         }
         i += 1;
     }
-    daemon == 1 && udids == 1
+    daemon == 1 && udids <= 1
 }
 
 #[cfg(test)]
@@ -505,7 +601,7 @@ mod tests {
 
     #[test]
     fn kill_rule_argument_shapes() {
-        let ok = [" daemon --udid 0000-AB", " --udid 0000-AB daemon", " --human daemon --udid=0000-AB"];
+        let ok = [" daemon --udid 0000-AB", " --udid 0000-AB daemon", " --human daemon --udid=0000-AB", " daemon"];
         for a in ok {
             assert!(daemon_args_match(a, "0000-AB"), "{a}");
         }
@@ -514,7 +610,7 @@ mod tests {
             " read --udid 0000-AB",
             " --udid 0000-AB type daemon",
             " daemon daemon --udid 0000-AB",
-            " daemon",
+            " daemon --udid 0000-AB --udid 0000-AB",
         ];
         for a in bad {
             assert!(!daemon_args_match(a, "0000-AB"), "{a}");

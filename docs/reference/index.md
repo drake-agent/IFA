@@ -70,7 +70,7 @@ Full CLI specification: [`spec/cli.md`](../../spec/cli.md).
 
 ## MCP Tools
 
-`ifa mcp` serves 22 tools in canonical `tools/list` order. Every tool except `ifa_devices` and `ifa_scripts` accepts an optional `udid` string.
+`ifa mcp` serves 23 tools in canonical `tools/list` order. Every tool except `ifa_devices` and `ifa_scripts` accepts an optional `udid` string.
 
 | Tool | Required Args | Optional Args (besides `udid`) | Purpose |
 |---|---|---|---|
@@ -169,7 +169,7 @@ Authoritative list: [`spec/acceptance-data/daemon_budget.txt`](../../spec/accept
 | `900 s` | `script` |
 | `600 s` | `batch` |
 | `120 s` | `doctor` |
-| `90 s` | All other daemon commands (`read`, `find`, `tap`, `swipe`, `pinch`, `scroll`, `type`, `key`, `button`, `launch`, `apps`, `screenshot`, `dnd`, `syslog`, `record`, `view`, `status`, `ping`, `shutdown`, debug commands, unknown names) |
+| `90 s` | All other daemon commands (`read`, `find`, `tap`, `swipe`, `pinch`, `scroll`, `type`, `key`, `button`, `launch`, `apps`, `screenshot`, `ready`, `dnd`, `syslog`, `record`, `view`, `status`, `ping`, `shutdown`, debug commands, unknown names) |
 
 ## Canonical Behavior Specs
 
@@ -177,7 +177,7 @@ Authoritative list: [`spec/acceptance-data/daemon_budget.txt`](../../spec/accept
 |---|---|
 | [`spec/README.md`](../../spec/README.md) | Spec overview, contracts, dependencies, and vendored `jktcp` rationale |
 | [`spec/cli.md`](../../spec/cli.md) | CLI commands, flags, envelope, exit codes, i18n, and `--human` output |
-| [`spec/mcp.md`](../../spec/mcp.md) | MCP stdio transport, 22 tools, multi-phone lanes, `ifa_launch`, and `ifa_dnd` |
+| [`spec/mcp.md`](../../spec/mcp.md) | MCP stdio transport, 23 tools, multi-phone lanes, `ifa_launch`, and `ifa_dnd` |
 | [`spec/daemon.md`](../../spec/daemon.md) | Resident daemon lifecycle, IPC framing, build-stamp replacement, and budgets |
 | [`spec/config-env.md`](../../spec/config-env.md) | `config.toml`, env vars, state files, and `events/<pid>.jsonl` records |
 | [`spec/scripting.md`](../../spec/scripting.md) | QuickJS runtime, globals, saved scripts, batch steps, selectors, and typing |

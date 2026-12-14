@@ -31,6 +31,9 @@ first one does not pay for connecting. The CLI (`cli.md`) and the MCP server (`m
 Unix socket paths are limited to about 104 bytes on macOS; a long `IFA_STATE_DIR` makes binding fail (tests use short
 dirs under `/tmp`).
 
+The `<udid>` in every file and pipe name is the UDID as given; a UDID that is not 1 to 128 ASCII letters, digits or
+`-` is refused with `invalid_argument` before any file name is built from it (7.1).
+
 Also at start the daemon writes its pid as decimal text to `<state dir>/<udid>.pid` (for people and tools; no client
 signals the pid it names).
 
@@ -163,10 +166,11 @@ may have gone out, check the screen with `ifa read`.
 **The watchdog.** The daemon itself decides when it is hung. A watchdog on its own OS thread (not a task of the async
 runtime, so a stuck runtime cannot stop it) watches whatever holds the session: a request from the moment it takes
 its turn (before its `started` line) until its reply line is written, with its command's budget; `shutdown` with the
-`shutdown` budget; housekeeping (section 8) with the default budget. When a hold passes its budget + 100 s (the
+`shutdown` budget and its client; housekeeping (section 8) with the default budget; the start and the close cleanup
+of `view` with the `view` budget (7.1 rule 1). When a hold passes its budget + 100 s (the
 100 s cover the reset, the after-command cleanup and the reply write that follow the budget with the session still
-held), the daemon is hung: the watchdog logs `hung for <N> s, stopping`, writes the holding request's client a
-reply, removes its own socket and pid files and ends the process (exit 1). Time spent queued behind a healthy
+held), the daemon is hung: the watchdog removes its own socket and pid files, writes the holding client a reply,
+logs `hung for <N> s, stopping` and ends the process (exit 1); nothing on that path waits (7.1 rule 2). Time spent queued behind a healthy
 request never counts, however long the queue.
 
 That reply is `outcome: "unknown"`, `error.code: "daemon_timeout"`, message
@@ -178,15 +182,15 @@ when it cannot be (the client stopped reading, or Windows), that client sees the
 
 ## 7. Stopping (`ifa stop`, replacement)
 
-1. Connect; none → "no daemon was running" (`stopped: false`).
+1. Connect.
 2. Send `{"build": …, "cmd": "shutdown", "args": null}`. The daemon takes the session lock (so the command in
    flight finishes first), ends any syslog capture and recording with the reason above (a recording's file is
    completed), replies `{"ok": true}`, closes the session, removes the socket file and the pid file, and exits 0.
-3. The client waits up to 90 s (the `shutdown` budget) for the reply; a refused connection, an end with no reply or a
-   reply that is not a JSON object count as no reply. It never kills. With no reply it clears the stale files (7.1):
-   when nobody owns the phone they are removed and the daemon counts as stopped; when a daemon still owns it, nothing
-   is removed and `ifa stop` says it did not stop (`cli.md` §3.4). A frozen or hung daemon is ended by its own
-   watchdog (section 6), never by a client.
+3. The client waits up to 90 s (the `shutdown` budget) for the reply. Every other outcome (a refused or failed
+   connection, a failed write, an end with no reply, a reply that is not a JSON object, the wait passing) goes to the
+   one stale-file cleanup (7.1). It never kills: it reports stopped, still running (`stopped: false`,
+   `still_running: true`, `cli.md` §3.4) or "no daemon was running" (`stopped: false`) as that cleanup says. A frozen
+   or hung daemon is ended by its own watchdog (section 6), never by a client.
 4. After a reply it waits up to 5 s, polling every 40 ms, until the endpoint no longer accepts connections **and**
    nobody owns the phone (the old daemon let go of the lock), so a replacement can start; if that does not happen in
    5 s, the daemon counts as still running. The build replacement (3.1) uses this same stop.
@@ -199,17 +203,39 @@ when it cannot be (the client stopped reading, or Windows), that client sees the
 - Only the daemon that holds the lock removes its own socket and pid files: on `shutdown`, at idle exit and from its
   watchdog (it removes the pid file only when it names its own pid).
 - Removing files of another process (the stale socket before a bind, `ifa stop` with no reply) happens only while
-  holding the lock. When another process holds it, nothing is removed. When the lock is free but the pid file names a
-  live daemon of this phone (an older build that takes no lock), nothing is removed either.
-- "A live daemon of this phone": the pid is > 1, and that process is this same program (its executable file name
-  equals this executable's file name, case-insensitive) whose arguments after the program are exactly the `daemon`
-  word once plus `--udid <udid>` or `--udid=<udid>`, optionally with `--human`/`--json`, in any order, and nothing
-  else. (macOS reads `ps -o comm=` and `ps -o args=`; Windows reads the command line through CIM.)
-- No client ever sends a signal to a daemon. A daemon that hangs stops itself (section 6).
+  holding the lock. The stale-file cleanup of `ifa stop` gives one of three results:
+  - stopped: the lock is free, the pid file names no possibly-live daemon of this phone, and afterwards neither the
+    socket nor the pid file exists;
+  - still running, nothing more removed: the lock is held or cannot be checked, the pid file names a possibly-live
+    daemon of this phone, a removal fails with anything other than "not found", or the state folder cannot be read;
+  - not running: the lock is free and there is neither a socket nor a pid file.
+- "A possibly-live daemon of this phone": the pid is > 1 and not this process, and that process is this same program
+  (its executable file name equals this executable's file name, case-insensitive) whose arguments after the program
+  are exactly the `daemon` word once plus at most one `--udid <udid>` or `--udid=<udid>`, optionally with
+  `--human`/`--json`, in any order, and nothing else. With no `--udid` the daemon chose its phone by `IFA_UDID` or the
+  config, which cannot be read from outside, so it may be this phone's. A live process whose command line cannot be
+  read counts as possibly live too (fail closed). (macOS checks that the process exists with signal 0, which sends
+  nothing, then reads `ps -o comm=` and `ps -o args=`; Windows reads the command line through CIM.)
+- No client ever sends a signal to a daemon. A daemon that hangs stops itself (section 6) by these rules:
+  1. Holding the session means being watched. The only way to the session state is a guard that, when taken,
+     registers the hold (its budget, its start and its client, if any) with the watchdog and clears it when let go.
+     Requests, `shutdown` (with its client), housekeeping (also its try-take) and the start and close cleanup of
+     `view` all take it. `view` holds for its budget (90 s) at start and at close; the frame stream is not a hold.
+     Queued requests see each hold in their `queued` lines, and a `view` start, like any request, gets `queued` and
+     `started` lines; its client waits its patience again from each of them.
+  2. Nothing on the hang path waits. Every daemon log line (at start, in `view` error paths, in the watchdog) is
+     handed to a writer of its own and dropped when that writer is behind. The watchdog's reply text is prepared at
+     start; when a hold passes its budget plus the extra time, the watchdog runs no subprocess and looks nothing up:
+     it removes its own socket and pid files, makes at most one write of the `daemon_timeout` line to the holding
+     client that never waits (dropped when it would), and ends the process.
+  3. One stop path: every outcome of `ifa stop` other than a `shutdown` reply goes to the stale-file cleanup above.
+  4. A UDID typed by a user or a client (`--udid`, `IFA_UDID`, the config, an MCP `udid`) is checked before any file
+     name is built from it (section 2).
 
 Examples of the argument rule: ` daemon --udid 0000-AB` ✓; ` --udid 0000-AB daemon` ✓;
 ` --human daemon --udid=0000-AB` ✓; ` daemon --udid 0000-CD` ✗; ` read --udid 0000-AB` ✗;
-` --udid 0000-AB type daemon` ✗; ` daemon daemon --udid 0000-AB` ✗; ` daemon` ✗.
+` --udid 0000-AB type daemon` ✗; ` daemon daemon --udid 0000-AB` ✗; ` daemon` ✓ (no `--udid`: possibly this
+phone's).
 
 ## 8. Idle behavior and housekeeping
 

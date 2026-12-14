@@ -8,10 +8,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::*;
-use crate::client::{Opts, request_at};
+use crate::client::{Opts, request_at, request_line};
 use crate::device::fake::{Fake, keyframe, screen};
 use crate::device::session::Session;
 use crate::reply::Outcome;
@@ -41,12 +41,19 @@ fn daemon_at(
     budgets: &[(&'static str, Duration)],
     stall: Option<(&'static str, Duration)>,
 ) -> Arc<Daemon> {
+    daemon_with(dir, fake, |d| {
+        d.budgets = budgets.iter().copied().collect();
+        d.stall = stall;
+    })
+}
+
+/// [`daemon_at`] with the daemon set up by `tune`.
+fn daemon_with(dir: &Path, fake: &Fake, tune: impl FnOnce(&mut Daemon)) -> Arc<Daemon> {
     let config = Arc::new(Config::default());
     let ctx = Ctx::new("FAKE".into(), config.clone(), Session::new(fake.link(), config.clone()));
     let mut d = Daemon::new("FAKE", "s".into(), config, Endpoint::in_dir(dir, "FAKE"), State { ctx: Some(ctx) });
-    d.budgets = budgets.iter().copied().collect();
     d.extra = EXTRA;
-    d.stall = stall;
+    tune(&mut d);
     let d = Arc::new(d);
     let listener = tokio::net::UnixListener::bind(&d.ep.sock).unwrap();
     std::fs::write(&d.ep.pid, std::process::id().to_string()).unwrap();
@@ -76,7 +83,9 @@ async fn a_request_queued_behind_a_long_one_waits_through_silence_and_the_record
     let secs = Duration::from_secs;
     let silence = secs(2);
     assert!(silence >= EXTRA * 3 / 2);
-    let d = daemon_at(dir.path(), &fake, &[("script", secs(8)), ("status", secs(1))], Some(("status", silence)));
+    let script = ("script", secs(8));
+    let status = ("status", secs(1));
+    let d = daemon_at(dir.path(), &fake, &[script, status], Some(("status", silence)));
     let ep = d.ep.clone();
 
     let mp4 = dir.path().join("rec.mp4");
@@ -87,7 +96,7 @@ async fn a_request_queued_behind_a_long_one_waits_through_silence_and_the_record
     let code = "sleep(3000); return 1";
     let long = tokio::spawn(async move { request_at(&long_ep, "script", json!({"code": code}), &opts()).await });
     let until = Instant::now() + secs(5);
-    while d.running.borrow().is_none() {
+    while d.session.running().borrow().is_none() {
         assert!(Instant::now() < until, "the script never started");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -127,7 +136,7 @@ async fn a_daemon_hung_on_its_running_request_stops_itself() {
     let v = request_at(&d.ep, "read", json!({}), &opts()).await.unwrap();
     let waited = sent.elapsed();
     let e = Fail::from_json(&v).expect("a failure");
-    assert_eq!(e.code, "daemon_timeout", "{v}");
+    assert_eq!(e.code, crate::codes::DAEMON_TIMEOUT, "{v}");
     assert_eq!(e.outcome, Outcome::Unknown);
     assert_eq!(e.message, "the daemon did not answer within 2 s and was stopped");
     assert!(e.hint.is_some());
@@ -140,5 +149,156 @@ async fn a_daemon_hung_on_its_running_request_stops_itself() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(stops(&d), vec![2], "the watchdog did not stop the daemon");
+    assert!(!d.ep.pid.exists() && !d.ep.sock.exists(), "the stopped daemon's files stayed");
+}
+
+/// Wait up to `within` for the watchdog's stop; its recorded cutoffs.
+async fn stop_within(d: &Daemon, within: Duration) -> Vec<u64> {
+    let until = Instant::now() + within;
+    while stops(d).is_empty() && Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    stops(d)
+}
+
+/// A log sink that never returns in time.
+fn stuck_log(_: &str) {
+    std::thread::sleep(Duration::from_secs(30));
+}
+
+/// A raw client: sends `line`, then reads lines until a reply or `within`.
+async fn raw_lines(sock: &Path, line: &str, within: Duration) -> Vec<Value> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let mut s = tokio::net::UnixStream::connect(sock).await.unwrap();
+    s.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+    let mut r = tokio::io::BufReader::new(s);
+    let mut out = Vec::new();
+    let until = tokio::time::Instant::now() + within;
+    loop {
+        let mut buf = String::new();
+        match tokio::time::timeout_at(until, r.read_line(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => {}
+            _ => return out,
+        }
+        let Ok(v) = serde_json::from_str::<Value>(buf.trim()) else { return out };
+        let done = v.get("ok").is_some();
+        out.push(v);
+        if done {
+            return out;
+        }
+    }
+}
+
+// Real case (R1): the daemon's log is a pipe nobody drains, and the hung
+// request's client stopped reading with its socket full. The watchdog still
+// stops the daemon at the hold's budget (1 s) + extra (1 s) and removes its
+// files: nothing on its path waits on the log or the client.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hung_daemon_stops_with_its_log_and_its_client_blocked() {
+    let dir = short_dir();
+    let fake = recordable();
+    fake.with(|s| s.read_blocks = Duration::from_secs(5));
+    let d = daemon_with(dir.path(), &fake, |d| {
+        d.budgets = [("read", Duration::from_secs(1))].into_iter().collect();
+        d.log_sink = stuck_log;
+    });
+
+    // The client sends `read` and never reads again.
+    let mut client = std::os::unix::net::UnixStream::connect(&d.ep.sock).unwrap();
+    std::io::Write::write_all(&mut client, request_line("s", "read", &json!({})).as_bytes()).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    let back = loop {
+        if let Some(b) = d.session.running().borrow().as_ref().and_then(|r| r.back.clone()) {
+            break b;
+        }
+        assert!(Instant::now() < until, "the read never started");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    // Fill the daemon's side of that connection until a write would block.
+    let junk = vec![b'x'; 64 * 1024];
+    let mut filled = 0;
+    while let Ok(n) = std::io::Write::write(&mut &back.0, &junk) {
+        filled += n;
+    }
+    assert!(filled > 0);
+
+    assert_eq!(stop_within(&d, Duration::from_secs(4)).await, vec![2], "the hung daemon did not stop");
+    assert!(!d.ep.pid.exists() && !d.ep.sock.exists(), "the stopped daemon's files stayed");
+    drop(client);
+}
+
+// Real case (R1): `ifa stop` reaches a daemon whose phone link never lets go
+// while it shuts down, and the log pipe is stuck. `shutdown` holds the
+// session with its client, which keeps reading; at the `shutdown` budget
+// (1 s) + extra (1 s) the watchdog sends that client one `daemon_timeout`
+// line, removes the files and stops the daemon.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hung_shutdown_is_watched_and_its_client_told() {
+    let dir = short_dir();
+    let fake = recordable();
+    fake.with(|s| s.shutdown_blocks = Duration::from_secs(6));
+    let d = daemon_with(dir.path(), &fake, |d| {
+        d.budgets = [("shutdown", Duration::from_secs(1))].into_iter().collect();
+        d.log_sink = stuck_log;
+    });
+
+    let stop = request_line("s", "shutdown", &Value::Null);
+    let lines = raw_lines(&d.ep.sock, stop.trim(), Duration::from_secs(5)).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].pointer("/error/code"), Some(&json!(crate::codes::DAEMON_TIMEOUT)), "{lines:?}");
+    assert_eq!(stop_within(&d, Duration::from_secs(2)).await, vec![2], "the hung shutdown did not stop the daemon");
+    assert!(!d.ep.pid.exists() && !d.ep.sock.exists(), "the stopped daemon's files stayed");
+}
+
+// Real case (R2): `ifa view` whose video start hangs on the phone holds the
+// session; an `ifa ready` sent behind it is told the view holds it, and the
+// watchdog stops the daemon at the view's budget (1 s) + extra (1 s).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_hung_at_start_is_watched_and_named_to_the_queue() {
+    let dir = short_dir();
+    let fake = recordable();
+    fake.with(|s| s.video_blocks = Duration::from_secs(6));
+    let d = daemon_at(dir.path(), &fake, &[("view", Duration::from_secs(1))], None);
+
+    let view_ep = d.ep.clone();
+    let view = tokio::spawn(async move { request_at(&view_ep, "view", json!({}), &opts()).await });
+    let until = Instant::now() + Duration::from_secs(5);
+    while d.session.running().borrow().is_none() {
+        assert!(Instant::now() < until, "the view never held the session");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let ready = json!({"build": "s", "cmd": "ready", "args": {}}).to_string();
+    let sock = d.ep.sock.clone();
+    let queued = tokio::spawn(async move { raw_lines(&sock, &ready, Duration::from_secs(3)).await });
+
+    assert_eq!(stop_within(&d, Duration::from_secs(4)).await, vec![2], "the hung view did not stop the daemon");
+    assert!(!d.ep.pid.exists() && !d.ep.sock.exists(), "the stopped daemon's files stayed");
+    let v = view.await.unwrap().unwrap();
+    assert_eq!(v.pointer("/error/code"), Some(&json!(crate::codes::DAEMON_TIMEOUT)), "{v}");
+
+    let lines = queued.await.unwrap();
+    let first = lines.first().expect("a queued line");
+    assert_eq!(first["queued"], true, "{lines:?}");
+    assert_eq!(first["running"]["budget_ms"], 1000, "{lines:?}");
+}
+
+// Real case (R2): the view ends and the phone cleanup after it hangs; it
+// holds the session with no client to tell, and the watchdog stops the
+// daemon at the view's budget (1 s) + extra (1 s).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_hung_in_its_close_cleanup_is_watched() {
+    let dir = short_dir();
+    let fake = recordable();
+    // Only the stop on the phone after a view asks the media status.
+    fake.with(|s| s.media_status_blocks = Duration::from_secs(6));
+    let d = daemon_at(dir.path(), &fake, &[("view", Duration::from_secs(1))], None);
+
+    let view = json!({"build": "s", "cmd": "view", "args": {}}).to_string();
+    // The client reads the reply line and leaves.
+    let lines = raw_lines(&d.ep.sock, &view, Duration::from_secs(5)).await;
+    assert_eq!(lines.last().map(|v| v["ok"].clone()), Some(json!(true)), "{lines:?}");
+
+    assert_eq!(stop_within(&d, Duration::from_secs(5)).await, vec![2], "the hung cleanup did not stop the daemon");
     assert!(!d.ep.pid.exists() && !d.ep.sock.exists(), "the stopped daemon's files stayed");
 }
