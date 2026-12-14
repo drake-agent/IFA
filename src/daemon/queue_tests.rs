@@ -152,6 +152,37 @@ async fn a_daemon_hung_on_its_running_request_stops_itself() {
     assert!(!d.ep.pid.exists() && !d.ep.sock.exists(), "the stopped daemon's files stayed");
 }
 
+// Real case (R1): an `ifa ready` queued behind a `read` stops reading, so its
+// `queued` line cannot be written. When the read ends, the turn is still
+// taken and watched at `ready`'s budget (1 s) + extra (1 s), so the daemon
+// stops instead of holding the session unwatched.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_client_that_stops_reading_is_watched_when_its_turn_comes() {
+    let dir = short_dir();
+    let fake = recordable();
+    fake.with(|s| s.read_blocks = Duration::from_millis(500));
+    let d = daemon_with(dir.path(), &fake, |d| {
+        d.budgets = [("ready", Duration::from_secs(1))].into_iter().collect();
+        d.queued_stall = Duration::from_secs(30);
+    });
+
+    let read_ep = d.ep.clone();
+    let read = tokio::spawn(async move { request_at(&read_ep, "read", json!({}), &opts()).await });
+    let until = Instant::now() + Duration::from_secs(5);
+    while d.session.running().borrow().is_none() {
+        assert!(Instant::now() < until, "the read never held the session");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut client = std::os::unix::net::UnixStream::connect(&d.ep.sock).unwrap();
+    std::io::Write::write_all(&mut client, request_line("s", "ready", &json!({})).as_bytes()).unwrap();
+
+    assert_eq!(read.await.unwrap().unwrap()["ok"], true);
+    let budget = d.session.running().borrow().as_ref().map(|r| r.budget);
+    assert_eq!(stop_within(&d, Duration::from_secs(4)).await, vec![2], "the turn was held unwatched ({budget:?})");
+    assert!(!d.ep.pid.exists() && !d.ep.sock.exists(), "the stopped daemon's files stayed");
+    drop(client);
+}
+
 /// Wait up to `within` for the watchdog's stop; its recorded cutoffs.
 async fn stop_within(d: &Daemon, within: Duration) -> Vec<u64> {
     let until = Instant::now() + within;

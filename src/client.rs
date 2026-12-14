@@ -555,13 +555,17 @@ pub fn daemon_args_match(rest: &str, udid: &str) -> bool {
         match words[i] {
             "daemon" => daemon += 1,
             "--human" | "--json" => {}
-            "--udid" => {
-                if words.get(i + 1) != Some(&udid) {
-                    return false;
+            // `ps` drops an empty value, so what follows may be the next
+            // argument: then `--udid` named no phone.
+            "--udid" => match words.get(i + 1) {
+                None => {}
+                Some(&w) if w == "daemon" || w.starts_with('-') => {}
+                Some(&w) if w == udid => {
+                    udids += 1;
+                    i += 1;
                 }
-                udids += 1;
-                i += 1;
-            }
+                Some(_) => return false,
+            },
             // An empty value names no phone, as on the command line.
             "--udid=" => {}
             w => match w.strip_prefix("--udid=") {
@@ -586,6 +590,9 @@ mod tests {
             " --human daemon --udid=0000-AB",
             " daemon",
             " daemon --udid=",
+            " daemon --udid",
+            " --udid daemon --json",
+            " daemon --udid --json",
         ];
         for a in ok {
             assert!(daemon_args_match(a, "0000-AB"), "{a}");

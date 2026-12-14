@@ -212,11 +212,11 @@ when it cannot be (the client stopped reading, or Windows), that client sees the
 - "A possibly-live daemon of this phone": the pid is > 1 and not this process, and that process is this same program
   (its executable file name equals this executable's file name, case-insensitive) whose arguments after the program are
   exactly the `daemon` word once plus at most one `--udid <udid>` or `--udid=<udid>`, optionally with
-  `--human`/`--json`, in any order, and nothing else. An empty `--udid=` names no phone. With no `--udid` the daemon
-  chose its phone by `IFA_UDID` or the config, which cannot be read from outside, so it may be this phone's. A live
-  process whose command line cannot be read counts as possibly live too (fail closed). (macOS checks that the process
-  exists with signal 0, which sends nothing, then reads `ps -o comm=` and `ps -o args=`; Windows reads the command line
-  through CIM.)
+  `--human`/`--json`, in any order, and nothing else. An empty `--udid=` names no phone, and so does a `--udid` that
+  `ps` shows with no value after it (an empty value leaves none). With no `--udid` the daemon chose its phone by
+  `IFA_UDID` or the config, which cannot be read from outside, so it may be this phone's. A live process whose command
+  line cannot be read counts as possibly live too (fail closed). (macOS checks that the process exists with signal 0,
+  which sends nothing, then reads `ps -o comm=` and `ps -o args=`; Windows reads the command line through CIM.)
 - No client ever sends a signal to a daemon. A daemon that hangs stops itself (section 6) by these rules:
   1. Holding the session means being watched. The only way to the session state is a guard that, when taken,
      registers the hold (its budget, its start and its client, if any) with the watchdog and clears it when let go.
@@ -224,6 +224,8 @@ when it cannot be (the client stopped reading, or Windows), that client sees the
      `view` all take it. `view` holds for its budget (90 s) at start and at close; the frame stream is not a hold.
      Queued requests see each hold in their `queued` lines, and a `view` start, like any request, gets `queued` and
      `started` lines and its client reads them and its reply like any other request, with no time limit of its own.
+     A queued request takes its turn even while its `queued` line is still being written, so a client that stops
+     reading never holds the session unwatched.
   2. Nothing on the hang path waits. Every daemon log line (at start, in `view` error paths, in the watchdog) is
      handed to a writer of its own and dropped when that writer is behind. The watchdog's reply text is prepared at
      start; when a hold passes its budget plus the extra time, the watchdog runs no subprocess and looks nothing up:

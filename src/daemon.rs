@@ -148,6 +148,10 @@ struct Daemon {
     /// writes nothing to that client meanwhile.
     #[cfg(test)]
     stall: Option<(&'static str, Duration)>,
+    /// A pause in writing each `queued` line, as to a client that stopped
+    /// reading.
+    #[cfg(test)]
+    queued_stall: Duration,
 }
 
 impl Daemon {
@@ -173,6 +177,8 @@ impl Daemon {
             stops: Default::default(),
             #[cfg(test)]
             stall: None,
+            #[cfg(test)]
+            queued_stall: Duration::ZERO,
         }
     }
 
@@ -420,7 +426,9 @@ async fn final_reply(conn: &mut Conn, back: Option<&Back>, v: &Value) -> bool {
 
 /// Wait for this request's turn at the session. While it waits, each time the
 /// running request changes, tell the client which one runs and for how long it
-/// has run (a `queued` line). When the turn comes, the session is held for
+/// has run (a `queued` line). The turn is taken while a line is still being
+/// written, so a client that stops reading never holds the session unwatched;
+/// the line is finished after. When the turn comes, the session is held for
 /// `budget` (the watchdog counts from here); say so (a `started` line)
 /// before any work. `None` when a line cannot be written: the client is gone
 /// and the request never runs.
@@ -444,8 +452,28 @@ async fn take_turn<'a>(
                     .borrow_and_update()
                     .as_ref()
                     .map(|r| json!({"budget_ms": r.budget.as_millis() as u64, "running_ms": ms(r.started)}));
-                if !reply(conn, &json!({"queued": true, "running": ahead, "pid": pid})).await {
-                    return None;
+                let line = json!({"queued": true, "running": ahead, "pid": pid});
+                let write = async {
+                    #[cfg(test)]
+                    tokio::time::sleep(daemon.queued_stall).await;
+                    reply(conn, &line).await
+                };
+                tokio::pin!(write);
+                let turn = tokio::select! {
+                    biased;
+                    state = &mut lock => Some(state),
+                    wrote = &mut write => {
+                        if !wrote {
+                            return None;
+                        }
+                        None
+                    }
+                };
+                if let Some(state) = turn {
+                    if !write.await {
+                        return None;
+                    }
+                    break state;
                 }
                 tokio::select! {
                     biased;
