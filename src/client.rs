@@ -542,40 +542,19 @@ fn windows_command(pid: u32) -> Option<Option<(String, String)>> {
     Some(Some((exe.clone(), format!("{exe} {rest}"))))
 }
 
-/// Whether the words after the program are exactly `daemon` once and
-/// `--udid <udid>` (or `--udid=<udid>`) at most once, optionally with
-/// `--human` / `--json`, in any order, and nothing else. With no `--udid` the
-/// daemon chose its phone by `IFA_UDID` or the config, which cannot be read
-/// here: it may be this phone's (fail closed).
+/// Whether the words after the program may be this phone's daemon: `daemon`
+/// is among them and no other phone is named by `--udid <u>` or
+/// `--udid=<u>`. Anything else (no `--udid`, whose daemon chose its phone by
+/// `IFA_UDID` or the config; an empty value `ps` dropped; words it cannot
+/// place) may be this phone's: fail closed.
 pub fn daemon_args_match(rest: &str, udid: &str) -> bool {
     let words: Vec<&str> = rest.split_whitespace().collect();
-    let (mut daemon, mut udids) = (0, 0);
-    let mut i = 0;
-    while i < words.len() {
-        match words[i] {
-            "daemon" => daemon += 1,
-            "--human" | "--json" => {}
-            // `ps` drops an empty value, so what follows may be the next
-            // argument: then `--udid` named no phone.
-            "--udid" => match words.get(i + 1) {
-                None => {}
-                Some(&w) if w == "daemon" || w.starts_with('-') => {}
-                Some(&w) if w == udid => {
-                    udids += 1;
-                    i += 1;
-                }
-                Some(_) => return false,
-            },
-            // An empty value names no phone, as on the command line.
-            "--udid=" => {}
-            w => match w.strip_prefix("--udid=") {
-                Some(u) if u == udid => udids += 1,
-                _ => return false,
-            },
-        }
-        i += 1;
-    }
-    daemon == 1 && udids <= 1
+    let other = |u: &str| !u.is_empty() && u != udid && u != "daemon" && !u.starts_with('-');
+    words.contains(&"daemon")
+        && !words.iter().enumerate().any(|(i, w)| match *w {
+            "--udid" => words.get(i + 1).is_some_and(|u| other(u)),
+            w => w.strip_prefix("--udid=").is_some_and(other),
+        })
 }
 
 #[cfg(test)]
@@ -593,6 +572,9 @@ mod tests {
             " daemon --udid",
             " --udid daemon --json",
             " daemon --udid --json",
+            " daemon --",
+            " daemon daemon --udid 0000-AB",
+            " --udid 0000-AB type daemon",
         ];
         for a in ok {
             assert!(daemon_args_match(a, "0000-AB"), "{a}");
@@ -600,9 +582,9 @@ mod tests {
         let bad = [
             " daemon --udid 0000-CD",
             " read --udid 0000-AB",
-            " --udid 0000-AB type daemon",
-            " daemon daemon --udid 0000-AB",
-            " daemon --udid 0000-AB --udid 0000-AB",
+            " --udid=0000-CD daemon",
+            " daemon --udid 0000-AB --udid 0000-CD",
+            "",
         ];
         for a in bad {
             assert!(!daemon_args_match(a, "0000-AB"), "{a}");

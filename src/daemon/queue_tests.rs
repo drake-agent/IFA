@@ -334,6 +334,36 @@ async fn a_view_hung_at_start_is_watched_and_named_to_the_queue() {
     assert_eq!(first["running"]["budget_ms"], 1000, "{lines:?}");
 }
 
+// Real case (R2): a browser opens `ifa view` and stops reading before the
+// daemon answers, so the view's reply cannot be written. The view start holds
+// the session until that reply is written, so the watchdog stops the daemon at
+// the view's budget (1 s) + extra (1 s).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_whose_client_stops_reading_before_its_reply_is_watched() {
+    let dir = short_dir();
+    let fake = recordable();
+    fake.with(|s| s.video_blocks = Duration::from_millis(500));
+    let d = daemon_at(dir.path(), &fake, &[("view", Duration::from_secs(1))], None);
+
+    let mut client = std::os::unix::net::UnixStream::connect(&d.ep.sock).unwrap();
+    std::io::Write::write_all(&mut client, request_line("s", "view", &json!({})).as_bytes()).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    let back = loop {
+        if let Some(b) = d.session.running().borrow().as_ref().and_then(|r| r.back.clone()) {
+            break b;
+        }
+        assert!(Instant::now() < until, "the view never held the session");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    // Fill the daemon's side of that connection before the view opens.
+    let junk = vec![b'x'; 64 * 1024];
+    while std::io::Write::write(&mut &back.s, &junk).is_ok() {}
+
+    assert_eq!(stop_within(&d, Duration::from_secs(4)).await, vec![2], "the view's blocked reply was not watched");
+    assert!(!d.ep.pid.exists() && !d.ep.sock.exists(), "the stopped daemon's files stayed");
+    drop(client);
+}
+
 // Real case (R2): the view ends and the phone cleanup after it hangs; it
 // holds the session with no client to tell, and the watchdog stops the
 // daemon at the view's budget (1 s) + extra (1 s).

@@ -46,18 +46,22 @@ pub(super) async fn serve(
         ctx.session.after_command().await;
         ctx.after_reset().await;
     }
-    drop(state);
-    daemon.touch();
+    // The hold lasts until the first reply is written; the frame stream is
+    // not a hold.
     let open = match opened {
         Ok(o) => o,
         Err(f) => {
             log_line(&daemon, &f, received);
             final_reply(&mut conn, back.as_deref(), &f.to_json(ms(received))).await;
+            drop(state);
+            daemon.touch();
             return;
         }
     };
     crate::events::record("daemon.command", "ok", ms(received), json!({"udid": daemon.udid, "command": "view"}));
     final_reply(&mut conn, back.as_deref(), &envelope(Ok(open.fields.clone()), ms(received))).await;
+    drop(state);
+    daemon.touch();
     let ended = crate::view::stream::pump(conn, open).await;
     daemon.touch();
     if ended.stop_phone {

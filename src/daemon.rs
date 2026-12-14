@@ -300,11 +300,13 @@ struct Request {
 }
 
 async fn run(udid: &str) -> Result<(), String> {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new(crate::env::log_filter()))
-        .with_ansi(false)
-        .with_writer(log::writer)
-        .try_init();
+    let filter = crate::env::log_filter();
+    // The lossy parser writes its warnings to stderr itself, which may block.
+    let filter = tracing_subscriber::EnvFilter::try_new(&filter).unwrap_or_else(|e| {
+        log::line(&format!("log filter `{filter}` ignored ({e}), using `warn`"));
+        tracing_subscriber::EnvFilter::new("warn")
+    });
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).with_ansi(false).with_writer(log::writer).try_init();
 
     let dir = crate::paths::ensure_state_dir().map_err(|e| format!("{}: {e}", crate::paths::state_dir().display()))?;
     let ep = Endpoint::in_dir(&dir, udid);

@@ -210,18 +210,19 @@ when it cannot be (the client stopped reading, or Windows), that client sees the
     daemon of this phone, a removal fails with anything other than "not found", or the state folder cannot be read;
   - not running: the lock is free and there is neither a socket nor a pid file.
 - "A possibly-live daemon of this phone": the pid is > 1 and not this process, and that process is this same program
-  (its executable file name equals this executable's file name, case-insensitive) whose arguments after the program are
-  exactly the `daemon` word once plus at most one `--udid <udid>` or `--udid=<udid>`, optionally with
-  `--human`/`--json`, in any order, and nothing else. An empty `--udid=` names no phone, and so does a `--udid` that
-  `ps` shows with no value after it (an empty value leaves none). With no `--udid` the daemon chose its phone by
-  `IFA_UDID` or the config, which cannot be read from outside, so it may be this phone's. A live process whose command
-  line cannot be read counts as possibly live too (fail closed). (macOS checks that the process exists with signal 0,
-  which sends nothing, then reads `ps -o comm=` and `ps -o args=`; Windows reads the command line through CIM.)
+  (its executable file name equals this executable's file name, case-insensitive) whose arguments after the program
+  include the `daemon` word and name no other phone by `--udid <u>` or `--udid=<u>` (a value that is empty, `daemon` or
+  starts with `-` names none: `ps` drops an empty value, so what follows may be the next argument). Anything else is
+  possibly this phone's: with no `--udid` the daemon chose its phone by `IFA_UDID` or the config, which cannot be read
+  from outside, and words the rule cannot place count as this phone's too (fail closed). A live process whose command
+  line cannot be read counts as possibly live too. (macOS checks that the process exists with signal 0, which sends
+  nothing, then reads `ps -o comm=` and `ps -o args=`; Windows reads the command line through CIM.)
 - No client ever sends a signal to a daemon. A daemon that hangs stops itself (section 6) by these rules:
   1. Holding the session means being watched. The only way to the session state is a guard that, when taken,
      registers the hold (its budget, its start and its client, if any) with the watchdog and clears it when let go.
      Requests, `shutdown` (with its client), housekeeping (also its try-take) and the start and close cleanup of
-     `view` all take it. `view` holds for its budget (90 s) at start and at close; the frame stream is not a hold.
+     `view` all take it. `view` holds for its budget (90 s) at start, until its first reply is written, and at close; the frame
+     stream is not a hold.
      Queued requests see each hold in their `queued` lines, and a `view` start, like any request, gets `queued` and
      `started` lines and its client reads them and its reply like any other request, with no time limit of its own.
      A queued request takes its turn even while its `queued` line is still being written, so a client that stops
@@ -238,9 +239,9 @@ when it cannot be (the client stopped reading, or Windows), that client sees the
      name is built from it (section 2).
 
 Examples of the argument rule: ` daemon --udid 0000-AB` ✓; ` --udid 0000-AB daemon` ✓;
-` --human daemon --udid=0000-AB` ✓; ` daemon --udid 0000-CD` ✗; ` read --udid 0000-AB` ✗;
-` --udid 0000-AB type daemon` ✗; ` daemon daemon --udid 0000-AB` ✗; ` daemon` ✓ (no `--udid`: possibly this
-phone's); ` daemon --udid=` ✓ (empty: no phone named).
+` --human daemon --udid=0000-AB` ✓; ` daemon` ✓ (no `--udid`: possibly this phone's); ` daemon --udid=` ✓ (empty);
+` daemon --udid --json` ✓ (an empty value `ps` dropped); ` daemon --` ✓; ` daemon --udid 0000-CD` ✗;
+` --udid=0000-CD daemon` ✗; ` read --udid 0000-AB` ✗ (no `daemon` word).
 
 ## 8. Idle behavior and housekeeping
 
