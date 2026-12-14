@@ -11,6 +11,8 @@ import { createAppApiMcpHandler } from '../lib/mcp.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const FLEET_CLI = resolve(__dirname, '..', 'fleet-cli.mjs');
+const TEST_AUTH = { apiToken: 'test-api-token', confirmToken: 'test-confirm-token' };
+const AUTH_HEADER = { authorization: `Bearer ${TEST_AUTH.apiToken}` };
 
 function makeTempDir() {
   return mkdtempSync(join(tmpdir(), 'ifa-fleet-test-'));
@@ -356,6 +358,7 @@ test('HTTP /v1/fleet/*, MCP fleet_* tools, and fleet-cli.mjs --server work end-t
 
   const { server, fleet } = createAppApiServer({
     runner,
+    ...TEST_AUTH,
     fleetOptions: { stateDir: dir, captureScreenshotOnStuck: false },
   });
 
@@ -365,7 +368,7 @@ test('HTTP /v1/fleet/*, MCP fleet_* tools, and fleet-cli.mjs --server work end-t
 
   try {
     // 1) Sync devices via HTTP
-    const syncRes = await fetch(`${baseUrl}/v1/fleet/devices/sync`, { method: 'POST' });
+    const syncRes = await fetch(`${baseUrl}/v1/fleet/devices/sync`, { method: 'POST', headers: AUTH_HEADER });
     assert.equal(syncRes.status, 200);
     const syncBody = await syncRes.json();
     assert.equal(syncBody.count, 2);
@@ -373,7 +376,7 @@ test('HTTP /v1/fleet/*, MCP fleet_* tools, and fleet-cli.mjs --server work end-t
     // 2) Enqueue job via HTTP & wait
     const jobRes = await fetch(`${baseUrl}/v1/fleet/jobs`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...AUTH_HEADER },
       body: JSON.stringify({ device: 'any_free', workflow: { name: 'ping-job', recipe: 'demo' }, waitMs: 5000 }),
     });
     assert.equal(jobRes.status, 200);
@@ -382,7 +385,7 @@ test('HTTP /v1/fleet/*, MCP fleet_* tools, and fleet-cli.mjs --server work end-t
 
     // 3) Run fleet-cli.mjs status --server
     const cliOut = await new Promise((resolveCli, rejectCli) => {
-      const child = spawn(process.execPath, [FLEET_CLI, 'status', '--server', baseUrl], { stdio: ['ignore', 'pipe', 'pipe'] });
+      const child = spawn(process.execPath, [FLEET_CLI, 'status', '--server', baseUrl, '--token', TEST_AUTH.apiToken], { stdio: ['ignore', 'pipe', 'pipe'] });
       let out = '';
       let err = '';
       child.stdout.on('data', (c) => (out += c.toString('utf8')));
@@ -664,6 +667,7 @@ test('worker exceptions pause cleanly without hanging waiters, recovered queued 
 
     const { server, fleet, queue } = createAppApiServer({
       runner,
+      ...TEST_AUTH,
       fleetOptions: { stateDir: dir, captureScreenshotOnStuck: false },
     });
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
@@ -682,14 +686,14 @@ test('worker exceptions pause cleanly without hanging waiters, recovered queued 
       // 2) Legacy POST /v1/devices/:udid/resume delegates cleanly to Fleet (requires confirmUnknown for exception)
       const legacyRefused = await fetch(`${baseUrl}/v1/devices/IPHONE-EXC/resume`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', ...AUTH_HEADER },
         body: JSON.stringify({}),
       });
       assert.equal(legacyRefused.status, 409);
 
       const legacyOk = await fetch(`${baseUrl}/v1/devices/IPHONE-EXC/resume`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', ...AUTH_HEADER },
         body: JSON.stringify({ action: 'retry', confirmUnknown: true }),
       });
       assert.equal(legacyOk.status, 200);

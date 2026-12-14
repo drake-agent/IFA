@@ -54,6 +54,7 @@ Commands appear in canonical `ifa --help` order.
 | `apps` | — | — | daemon |
 | `screenshot` | — | `-o/--output <PATH>` | daemon |
 | `record` | `<start\|stop\|status>` | `-o/--output <PATH>`, `--display <0..15>` | daemon |
+| `view` | — | `--port <PORT>` (default `0` = any free port), `--display <DISPLAY>` | CLI (serves a page on 127.0.0.1 until Ctrl-C) |
 | `batch` | `<FILE>` (path or `-`) | `--check-ready` | daemon |
 | `script` | `<FILE>` (path or `-`) | `--arg <K=V>` (repeatable), `--check-ready` | daemon |
 | `run` | `<NAME>` | `--arg <K=V>` (repeatable), `--check-ready` | daemon |
@@ -168,7 +169,7 @@ Authoritative list: [`spec/acceptance-data/daemon_budget.txt`](../../spec/accept
 | `900 s` | `script` |
 | `600 s` | `batch` |
 | `120 s` | `doctor` |
-| `90 s` | All other daemon commands (`read`, `find`, `tap`, `swipe`, `pinch`, `scroll`, `type`, `key`, `button`, `launch`, `apps`, `screenshot`, `dnd`, `syslog`, `record`, `status`, `ping`, `shutdown`, debug commands, unknown names) |
+| `90 s` | All other daemon commands (`read`, `find`, `tap`, `swipe`, `pinch`, `scroll`, `type`, `key`, `button`, `launch`, `apps`, `screenshot`, `dnd`, `syslog`, `record`, `view`, `status`, `ping`, `shutdown`, debug commands, unknown names) |
 
 ## Canonical Behavior Specs
 

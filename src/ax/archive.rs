@@ -11,7 +11,8 @@ use std::io::Cursor;
 use plist::Value as P;
 use serde_json::{Map, Value, json};
 
-/// Default number of instance expansions one archive may take.
+/// Default number of object expansions one archive may take: instances, and
+/// plain lists or dictionaries reached through a UID.
 pub const DEFAULT_BUDGET: usize = 400_000;
 /// Nesting deeper than this decodes as null.
 pub const MAX_DEPTH: usize = 200;
@@ -132,7 +133,7 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, String> {
     decode_with_budget(bytes, DEFAULT_BUDGET)
 }
 
-/// Decode one archive, allowing at most `budget` instance expansions.
+/// Decode one archive, allowing at most `budget` object expansions.
 pub fn decode_with_budget(bytes: &[u8], budget: usize) -> Result<Decoded, String> {
     let top = P::from_reader(Cursor::new(bytes)).map_err(|e| format!("not a plist: {e}"))?;
     let dict = top.as_dictionary().ok_or("archive is not a dictionary")?;
@@ -214,14 +215,15 @@ impl Decoder<'_> {
         }
         let obj =
             self.objects.get(index as usize).ok_or_else(|| format!("archive points at missing object {index}"))?;
-        let Some(dict) = obj.as_dictionary().filter(|d| d.contains_key("$class")) else {
-            if let P::String(s) = obj
-                && s == "$null"
-            {
-                return Ok(Decoded::Null);
-            }
+        if let P::String(s) = obj
+            && s == "$null"
+        {
+            return Ok(Decoded::Null);
+        }
+        let instance = obj.as_dictionary().filter(|d| d.contains_key("$class"));
+        if instance.is_none() && !matches!(obj, P::Array(_) | P::Dictionary(_)) {
             return self.value(obj, depth);
-        };
+        }
         if depth > MAX_DEPTH || self.path.contains(&index) {
             return Ok(Decoded::Null);
         }
@@ -230,7 +232,10 @@ impl Decoder<'_> {
             return Err("archive unfolds into too many objects".into());
         }
         self.path.push(index);
-        let result = self.instance(dict, depth);
+        let result = match instance {
+            Some(dict) => self.instance(dict, depth),
+            None => self.value(obj, depth),
+        };
         self.path.pop();
         result
     }
