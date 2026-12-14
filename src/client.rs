@@ -16,10 +16,6 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use crate::i18n::t;
 use crate::reply::{Fail, Res};
 
-/// Extra time beyond a hold's budget before the daemon's watchdog ends it (it
-/// covers the reset, cleanup and reply write after the budget); also what a
-/// `view` client adds to its budget while it waits for its reply line.
-pub const PATIENCE_EXTRA_SECS: u64 = 100;
 /// How often a starting daemon is polled, and for how long.
 const POLL_EVERY: Duration = Duration::from_millis(40);
 const POLL_FOR: Duration = Duration::from_secs(8);
@@ -88,11 +84,6 @@ pub async fn connect(ep: &Endpoint) -> std::io::Result<Conn> {
         }
         Err(std::io::Error::other("the daemon's pipe stayed busy"))
     }
-}
-
-/// How long a `view` client waits for its reply line.
-pub fn patience(cmd: &str) -> Duration {
-    Duration::from_secs(crate::registry::budget_secs(cmd) + PATIENCE_EXTRA_SECS)
 }
 
 /// The request line (with its newline).
@@ -173,7 +164,7 @@ pub async fn request_at(ep: &Endpoint, cmd: &str, args: Value, opts: &Opts) -> R
         };
         conn.write_all(line.as_bytes()).await.map_err(|e| unreachable(format!("write: {e}")))?;
         let _ = conn.flush().await;
-        let reply = match wait_reply(conn).await {
+        let reply = match wait_reply(&mut BufReader::new(conn)).await {
             Wait::Reply(v) => v,
             Wait::Closed { queued: true } => {
                 return Err(unreachable("the daemon closed the connection before running the request"));
@@ -204,7 +195,13 @@ pub async fn open_stream(udid: &str, cmd: &str, args: Value) -> Res<(Value, BufR
         conn.write_all(line.as_bytes()).await.map_err(|e| unreachable(format!("write: {e}")))?;
         let _ = conn.flush().await;
         let mut reader = BufReader::new(conn);
-        let reply = stream_reply(&mut reader, cmd).await?;
+        let reply = match wait_reply(&mut reader).await {
+            Wait::Reply(v) => v,
+            Wait::Closed { queued: true } => {
+                return Err(unreachable("the daemon closed the connection before running the request"));
+            }
+            Wait::Closed { queued: false } => return Err(connection_lost()),
+        };
         let outdated = reply.get("ok") != Some(&Value::Bool(true))
             && reply.pointer("/error/code").and_then(Value::as_str) == Some(crate::codes::DAEMON_OUTDATED);
         if !outdated {
@@ -215,35 +212,6 @@ pub async fn open_stream(udid: &str, cmd: &str, args: Value) -> Res<(Value, BufR
         }
     }
     Err(unreachable("the daemon keeps reporting an older build"))
-}
-
-/// The reply line of a long-lived request, waiting at most [`patience`] for
-/// each line: a `queued` or `started` status line starts the wait again, as
-/// for any request held up behind another.
-async fn stream_reply(reader: &mut BufReader<Conn>, cmd: &str) -> Res<Value> {
-    let mut queued = false;
-    loop {
-        let mut buf = Vec::new();
-        let line = match tokio::time::timeout(patience(cmd), reader.read_until(b'\n', &mut buf)).await {
-            Err(_) => return Err(unreachable(format!("the daemon did not answer `{cmd}` in time"))),
-            Ok(Ok(n)) if n > 0 => match serde_json::from_slice::<Value>(&buf) {
-                Ok(v @ Value::Object(_)) => v,
-                _ => return Err(connection_lost()),
-            },
-            Ok(_) if queued => return Err(unreachable("the daemon closed the connection before running the request")),
-            Ok(_) => return Err(connection_lost()),
-        };
-        if line.get("ok").is_some() {
-            return Ok(line);
-        }
-        if line.get("started") == Some(&Value::Bool(true)) {
-            queued = false;
-        } else if line.get("queued") == Some(&Value::Bool(true)) {
-            queued = true;
-        } else {
-            return Ok(line);
-        }
-    }
 }
 
 /// How waiting for a reply ended.
@@ -261,8 +229,7 @@ enum Wait {
 /// with no `ok` key that says `queued` or `started` is a status line (only
 /// whether the request still waits matters here); any other line is the
 /// reply. The daemon's watchdog answers a hung request itself.
-async fn wait_reply(conn: Conn) -> Wait {
-    let mut reader = BufReader::new(conn);
+async fn wait_reply(reader: &mut BufReader<Conn>) -> Wait {
     let mut queued = false;
     loop {
         let mut buf = Vec::new();
@@ -380,7 +347,8 @@ pub async fn stop_at(ep: &Endpoint) -> Stop {
 
 /// Send `shutdown` and wait up to `wait` for its reply. With a reply, wait up
 /// to 5 s for the daemon to let go of the phone (its endpoint stops answering
-/// and its lock is free), so a replacement can start. Anything else (no
+/// and its lock is free), so a replacement can start, and count it stopped
+/// only when [`clear_stale`] finds its files gone. Anything else (no
 /// connection, a failed write, no reply in time, a line that is not a reply)
 /// never kills: it goes to [`clear_stale`].
 pub async fn stop_with(ep: &Endpoint, wait: Duration) -> Stop {
@@ -390,7 +358,10 @@ pub async fn stop_with(ep: &Endpoint, wait: Duration) -> Stop {
     let until = Instant::now() + Duration::from_secs(5);
     loop {
         if connect(ep).await.is_err() && owner_gone(ep) {
-            return Stop::Stopped;
+            return match clear_stale(ep) {
+                Stop::StillRunning => Stop::StillRunning,
+                Stop::Stopped | Stop::NotRunning => Stop::Stopped,
+            };
         }
         if Instant::now() >= until {
             return Stop::StillRunning;
@@ -464,9 +435,15 @@ pub fn clear_stale(ep: &Endpoint) -> Stop {
 
 /// Whether the pid file names a live process other than this one that may be
 /// this phone's daemon (one that does not take the lock: an older build). A
-/// process that cannot be checked may be (fail closed).
+/// pid file that cannot be read, or a process that cannot be checked, may
+/// name one (fail closed).
 pub fn older_daemon_alive(ep: &Endpoint) -> bool {
-    let named = std::fs::read_to_string(&ep.pid).ok().and_then(|s| s.trim().parse::<u32>().ok());
+    let text = match std::fs::read_to_string(&ep.pid) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    let named = text.trim().parse::<u32>().ok();
     named.is_some_and(|p| p > 1 && p != std::process::id() && may_be_our_daemon(p, &ep.udid))
 }
 
@@ -617,14 +594,22 @@ mod tests {
         }
     }
 
-    // Real case: `view` still waits for its reply line from its send.
-    #[test]
-    fn view_patience_is_its_budget_plus_100() {
-        assert_eq!(patience("view").as_secs(), 190);
-    }
-
     fn short_dir() -> tempfile::TempDir {
         tempfile::Builder::new().prefix("iphc").tempdir_in("/tmp").unwrap()
+    }
+
+    // Real case: a pid file that cannot be read may name a live daemon, so
+    // stop keeps the phone's files.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_pid_file_keeps_the_files() {
+        let dir = short_dir();
+        let ep = Endpoint::in_dir(dir.path(), "FAKE");
+        std::fs::create_dir(&ep.pid).unwrap();
+        std::fs::write(&ep.sock, b"").unwrap();
+        assert!(older_daemon_alive(&ep));
+        assert_eq!(clear_stale(&ep), Stop::StillRunning);
+        assert!(ep.pid.exists() && ep.sock.exists());
     }
 
     // Real case: a daemon that says nothing for longer than the old patience

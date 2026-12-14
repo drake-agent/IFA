@@ -222,7 +222,7 @@ when it cannot be (the client stopped reading, or Windows), that client sees the
      Requests, `shutdown` (with its client), housekeeping (also its try-take) and the start and close cleanup of
      `view` all take it. `view` holds for its budget (90 s) at start and at close; the frame stream is not a hold.
      Queued requests see each hold in their `queued` lines, and a `view` start, like any request, gets `queued` and
-     `started` lines; its client waits its patience again from each of them.
+     `started` lines and its client reads them and its reply like any other request, with no time limit of its own.
   2. Nothing on the hang path waits. Every daemon log line (at start, in `view` error paths, in the watchdog) is
      handed to a writer of its own and dropped when that writer is behind. The watchdog's reply text is prepared at
      start; when a hold passes its budget plus the extra time, the watchdog runs no subprocess and looks nothing up:
