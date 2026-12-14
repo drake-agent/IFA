@@ -166,6 +166,24 @@ fn stuck_log(_: &str) {
     std::thread::sleep(Duration::from_secs(30));
 }
 
+/// A raw client: sends `line`, then reads lines until the connection ends or
+/// `within`.
+async fn every_line(sock: &Path, line: &str, within: Duration) -> Vec<Value> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let mut s = tokio::net::UnixStream::connect(sock).await.unwrap();
+    s.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+    let mut r = tokio::io::BufReader::new(s);
+    let mut out = Vec::new();
+    let until = tokio::time::Instant::now() + within;
+    loop {
+        let mut buf = String::new();
+        match tokio::time::timeout_at(until, r.read_line(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => out.push(serde_json::from_str::<Value>(buf.trim()).unwrap()),
+            _ => return out,
+        }
+    }
+}
+
 /// A raw client: sends `line`, then reads lines until a reply or `within`.
 async fn raw_lines(sock: &Path, line: &str, within: Duration) -> Vec<Value> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -217,7 +235,7 @@ async fn a_hung_daemon_stops_with_its_log_and_its_client_blocked() {
     // Fill the daemon's side of that connection until a write would block.
     let junk = vec![b'x'; 64 * 1024];
     let mut filled = 0;
-    while let Ok(n) = std::io::Write::write(&mut &back.0, &junk) {
+    while let Ok(n) = std::io::Write::write(&mut &back.s, &junk) {
         filled += n;
     }
     assert!(filled > 0);
@@ -243,7 +261,9 @@ async fn a_hung_shutdown_is_watched_and_its_client_told() {
     });
 
     let stop = request_line("s", "shutdown", &Value::Null);
-    let lines = raw_lines(&d.ep.sock, stop.trim(), Duration::from_secs(5)).await;
+    // Read on past the first reply, until the phone lets go (6 s) and the
+    // connection ends: the client gets one reply only.
+    let lines = every_line(&d.ep.sock, stop.trim(), Duration::from_secs(9)).await;
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert_eq!(lines[0].pointer("/error/code"), Some(&json!(crate::codes::DAEMON_TIMEOUT)), "{lines:?}");
     assert_eq!(stop_within(&d, Duration::from_secs(2)).await, vec![2], "the hung shutdown did not stop the daemon");
@@ -298,7 +318,20 @@ async fn a_view_hung_in_its_close_cleanup_is_watched() {
     // The client reads the reply line and leaves.
     let lines = raw_lines(&d.ep.sock, &view, Duration::from_secs(5)).await;
     assert_eq!(lines.last().map(|v| v["ok"].clone()), Some(json!(true)), "{lines:?}");
+    let until = Instant::now() + Duration::from_secs(5);
+    while d.session.running().borrow().is_none() {
+        assert!(Instant::now() < until, "the cleanup never held the session");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let ready = json!({"build": "s", "cmd": "ready", "args": {}}).to_string();
+    let sock = d.ep.sock.clone();
+    let queued = tokio::spawn(async move { raw_lines(&sock, &ready, Duration::from_secs(3)).await });
 
     assert_eq!(stop_within(&d, Duration::from_secs(5)).await, vec![2], "the hung cleanup did not stop the daemon");
     assert!(!d.ep.pid.exists() && !d.ep.sock.exists(), "the stopped daemon's files stayed");
+    let lines = queued.await.unwrap();
+    let first = lines.first().expect("a queued line");
+    assert_eq!(first["queued"], true, "{lines:?}");
+    assert_eq!(first["running"]["budget_ms"], 1000, "{lines:?}");
 }

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{Back, Daemon, ctx_of, ms, reply, take_turn};
+use super::{Back, Daemon, ctx_of, final_reply, ms, take_turn};
 use crate::client::Conn;
 use crate::i18n::t;
 use crate::reply::{Fail, envelope};
@@ -23,7 +23,7 @@ pub(super) async fn serve(
     received: Instant,
 ) {
     daemon.touch();
-    let Some(mut state) = take_turn(&daemon, &mut conn, budget, back).await else { return };
+    let Some(mut state) = take_turn(&daemon, &mut conn, budget, back.clone()).await else { return };
     daemon.touch();
     let opened = tokio::time::timeout(budget, async {
         let ctx = ctx_of(&daemon, &mut state);
@@ -52,12 +52,12 @@ pub(super) async fn serve(
         Ok(o) => o,
         Err(f) => {
             log_line(&daemon, &f, received);
-            reply(&mut conn, &f.to_json(ms(received))).await;
+            final_reply(&mut conn, back.as_deref(), &f.to_json(ms(received))).await;
             return;
         }
     };
     crate::events::record("daemon.command", "ok", ms(received), json!({"udid": daemon.udid, "command": "view"}));
-    reply(&mut conn, &envelope(Ok(open.fields.clone()), ms(received))).await;
+    final_reply(&mut conn, back.as_deref(), &envelope(Ok(open.fields.clone()), ms(received))).await;
     let ended = crate::view::stream::pump(conn, open).await;
     daemon.touch();
     if ended.stop_phone {

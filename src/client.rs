@@ -562,6 +562,8 @@ pub fn daemon_args_match(rest: &str, udid: &str) -> bool {
                 udids += 1;
                 i += 1;
             }
+            // An empty value names no phone, as on the command line.
+            "--udid=" => {}
             w => match w.strip_prefix("--udid=") {
                 Some(u) if u == udid => udids += 1,
                 _ => return false,
@@ -578,7 +580,13 @@ mod tests {
 
     #[test]
     fn kill_rule_argument_shapes() {
-        let ok = [" daemon --udid 0000-AB", " --udid 0000-AB daemon", " --human daemon --udid=0000-AB", " daemon"];
+        let ok = [
+            " daemon --udid 0000-AB",
+            " --udid 0000-AB daemon",
+            " --human daemon --udid=0000-AB",
+            " daemon",
+            " daemon --udid=",
+        ];
         for a in ok {
             assert!(daemon_args_match(a, "0000-AB"), "{a}");
         }

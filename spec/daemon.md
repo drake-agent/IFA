@@ -210,12 +210,13 @@ when it cannot be (the client stopped reading, or Windows), that client sees the
     daemon of this phone, a removal fails with anything other than "not found", or the state folder cannot be read;
   - not running: the lock is free and there is neither a socket nor a pid file.
 - "A possibly-live daemon of this phone": the pid is > 1 and not this process, and that process is this same program
-  (its executable file name equals this executable's file name, case-insensitive) whose arguments after the program
-  are exactly the `daemon` word once plus at most one `--udid <udid>` or `--udid=<udid>`, optionally with
-  `--human`/`--json`, in any order, and nothing else. With no `--udid` the daemon chose its phone by `IFA_UDID` or the
-  config, which cannot be read from outside, so it may be this phone's. A live process whose command line cannot be
-  read counts as possibly live too (fail closed). (macOS checks that the process exists with signal 0, which sends
-  nothing, then reads `ps -o comm=` and `ps -o args=`; Windows reads the command line through CIM.)
+  (its executable file name equals this executable's file name, case-insensitive) whose arguments after the program are
+  exactly the `daemon` word once plus at most one `--udid <udid>` or `--udid=<udid>`, optionally with
+  `--human`/`--json`, in any order, and nothing else. An empty `--udid=` names no phone. With no `--udid` the daemon
+  chose its phone by `IFA_UDID` or the config, which cannot be read from outside, so it may be this phone's. A live
+  process whose command line cannot be read counts as possibly live too (fail closed). (macOS checks that the process
+  exists with signal 0, which sends nothing, then reads `ps -o comm=` and `ps -o args=`; Windows reads the command line
+  through CIM.)
 - No client ever sends a signal to a daemon. A daemon that hangs stops itself (section 6) by these rules:
   1. Holding the session means being watched. The only way to the session state is a guard that, when taken,
      registers the hold (its budget, its start and its client, if any) with the watchdog and clears it when let go.
@@ -227,15 +228,17 @@ when it cannot be (the client stopped reading, or Windows), that client sees the
      handed to a writer of its own and dropped when that writer is behind. The watchdog's reply text is prepared at
      start; when a hold passes its budget plus the extra time, the watchdog runs no subprocess and looks nothing up:
      it removes its own socket and pid files, makes at most one write of the `daemon_timeout` line to the holding
-     client that never waits (dropped when it would), and ends the process.
-  3. One stop path: every outcome of `ifa stop` other than a `shutdown` reply goes to the stale-file cleanup above.
+     client that never waits (dropped when it would), and ends the process. A client gets one final reply:
+     the request and the watchdog each claim the right to send it, and only the first sends.
+  3. One stop path: every outcome of `ifa stop` goes to the stale-file cleanup above; after a `shutdown` reply it
+     runs once the daemon has let go of the phone, and `stopped` needs both files gone.
   4. A UDID typed by a user or a client (`--udid`, `IFA_UDID`, the config, an MCP `udid`) is checked before any file
      name is built from it (section 2).
 
 Examples of the argument rule: ` daemon --udid 0000-AB` ✓; ` --udid 0000-AB daemon` ✓;
 ` --human daemon --udid=0000-AB` ✓; ` daemon --udid 0000-CD` ✗; ` read --udid 0000-AB` ✗;
 ` --udid 0000-AB type daemon` ✗; ` daemon daemon --udid 0000-AB` ✗; ` daemon` ✓ (no `--udid`: possibly this
-phone's).
+phone's); ` daemon --udid=` ✓ (empty: no phone named).
 
 ## 8. Idle behavior and housekeeping
 

@@ -83,8 +83,13 @@ struct State {
     ctx: Option<Ctx>,
 }
 
-/// A second handle on a client's connection that a plain thread can write.
-struct Back(#[cfg(unix)] std::os::unix::net::UnixStream);
+/// A second handle on a client's connection that a plain thread can write,
+/// and the one right to send that client its final reply.
+struct Back {
+    #[cfg(unix)]
+    s: std::os::unix::net::UnixStream,
+    answered: std::sync::atomic::AtomicBool,
+}
 
 impl Back {
     #[cfg(unix)]
@@ -93,7 +98,13 @@ impl Back {
         let fd = s.as_fd().try_clone_to_owned().ok()?;
         let s = std::os::unix::net::UnixStream::from(fd);
         s.set_nonblocking(true).ok()?;
-        Some(Arc::new(Back(s)))
+        Some(Arc::new(Back { s, answered: Default::default() }))
+    }
+
+    /// Take the right to send the final reply; `false` when it was taken
+    /// before (by the watchdog or by the request itself).
+    fn claim(&self) -> bool {
+        !self.answered.swap(true, std::sync::atomic::Ordering::SeqCst)
     }
 
     /// One write that never waits (the socket is non-blocking): a full or
@@ -102,7 +113,7 @@ impl Back {
         #[cfg(unix)]
         {
             use std::io::Write;
-            let _ = (&self.0).write(format!("{v}\n").as_bytes());
+            let _ = (&self.s).write(format!("{v}\n").as_bytes());
         }
         #[cfg(windows)]
         let _ = v;
@@ -242,7 +253,7 @@ fn watchdog(daemon: std::sync::Weak<Daemon>) {
         let Some(r) = d.overdue() else { continue };
         let secs = (r.budget + d.extra).as_secs();
         d.cleanup_files();
-        if let Some(back) = &r.back {
+        if let Some(back) = r.back.as_ref().filter(|b| b.claim()) {
             let f = Fail::unknown(
                 crate::codes::DAEMON_TIMEOUT,
                 format!("the daemon did not answer within {secs} s and was stopped"),
@@ -399,6 +410,14 @@ async fn reply(conn: &mut Conn, v: &Value) -> bool {
     r.is_ok()
 }
 
+/// Write a request's final reply unless the watchdog has answered it.
+async fn final_reply(conn: &mut Conn, back: Option<&Back>, v: &Value) -> bool {
+    if back.is_some_and(|b| !b.claim()) {
+        return false;
+    }
+    reply(conn, v).await
+}
+
 /// Wait for this request's turn at the session. While it waits, each time the
 /// running request changes, tell the client which one runs and for how long it
 /// has run (a `queued` line). When the turn comes, the session is held for
@@ -507,7 +526,7 @@ async fn serve(daemon: Arc<Daemon>, conn: Conn, back: Option<Arc<Back>>) {
     {
         tokio::time::sleep(stall).await;
     }
-    let Some(mut state) = take_turn(&daemon, &mut conn, budget, back).await else { return };
+    let Some(mut state) = take_turn(&daemon, &mut conn, budget, back.clone()).await else { return };
     daemon.touch();
     let deadline = tokio::time::Instant::now() + budget;
     let result =
@@ -548,7 +567,7 @@ async fn serve(daemon: Arc<Daemon>, conn: Conn, back: Option<Arc<Back>>) {
     }
     let v = envelope(result, ms(received));
     // The hold lasts until the reply is written.
-    reply(&mut conn, &v).await;
+    final_reply(&mut conn, back.as_deref(), &v).await;
     drop(state);
     daemon.touch();
 }
@@ -661,11 +680,11 @@ async fn shutdown(daemon: &Daemon, conn: &mut Conn, back: Option<Arc<Back>>) {
     log::line("shutdown requested");
     // Wait for the command in flight; nothing runs after this.
     let budget = daemon.budget("shutdown", crate::registry::budget("shutdown"));
-    let mut state = daemon.session.take(budget, back).await;
+    let mut state = daemon.session.take(budget, back.clone()).await;
     if let Some(ctx) = state.ctx.as_mut() {
         ctx.shutdown(STOPPED_REASON).await;
     }
-    reply(conn, &json!({"ok": true})).await;
+    final_reply(conn, back.as_deref(), &json!({"ok": true})).await;
     daemon.cleanup_files();
     daemon.exit.notify_one();
     // Keep the lock: no other command may start on a closing daemon.
