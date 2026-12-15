@@ -1,7 +1,7 @@
-//! `scripts/check.sh` is the one check loop CI and agents share, and `.githooks/pre-push` runs it. These tests run the
-//! script in a scratch copy of the repo with recording `cargo` and `node` stubs first on `PATH`, so they check which
-//! commands run, in which order and with which flags, without building anything. A second group reads
-//! `.github/workflows/ci.yml` and checks that the linux, macos and app-api jobs call the script.
+//! `scripts/check.sh` is the one check loop CI and agents share. These tests run the script in a scratch copy of the
+//! repo with recording `cargo` and `node` stubs first on `PATH`, so they check which commands run, in which order and
+//! with which flags, without building anything. A second group reads `.github/workflows/ci.yml` and checks that the
+//! linux, macos and app-api jobs call the script.
 #![cfg(unix)]
 
 use std::fs;
@@ -40,15 +40,13 @@ struct Scratch {
 }
 
 impl Scratch {
-    /// A copy of the script and hook with a small app-api tree and stub tools.
+    /// A copy of the script with a small app-api tree and stub tools.
     fn new() -> Scratch {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
-        for rel in ["scripts/check.sh", ".githooks/pre-push"] {
-            let to = root.join(rel);
-            fs::create_dir_all(to.parent().unwrap()).unwrap();
-            fs::copy(repo().join(rel), &to).unwrap();
-        }
+        let script = root.join("scripts/check.sh");
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::copy(repo().join("scripts/check.sh"), &script).unwrap();
         for rel in ["app-api/server.mjs", "app-api/lib/fleet.mjs", "app-api/test/a.test.mjs", "app-api/test/b.test.mjs"]
         {
             let to = root.join(rel);
@@ -83,12 +81,6 @@ impl Scratch {
             .env("PATH", self.path_env())
             .env("TRACE", self.trace_path())
             .env("IFA_FLEET_STATE_DIR", self.dir.path().join("operator-fleet"));
-        // A hook that runs this suite exports these for the outer repo; the scratch git calls must never see them.
-        for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR"] {
-            cmd.env_remove(var);
-        }
-        // Scratch git ignores the developer's own config (signing, global hooks).
-        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
         match fail_at {
             Some(f) => cmd.env("FAIL_AT", f),
             None => cmd.env_remove("FAIL_AT"),
@@ -234,50 +226,10 @@ fn app_api_tests_use_a_private_fleet_state_folder() {
     assert_eq!(fs::read_to_string(operator.join("state.json")).unwrap(), "{\"queued\":true}");
 }
 
-/// A4: with the hook turned on, a failing check refuses the push and the remote ref stays where it was.
 #[test]
-fn pre_push_hook_blocks_a_push_when_a_check_fails() {
-    let s = Scratch::new();
-    let root = s.root();
-    let remote = s.dir.path().join("remote.git");
-    let git = |args: &[&str]| {
-        let out = s
-            .command(Path::new("git"), None)
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    };
-    git(&["init", "-q", "-b", "main"]);
-    git(&["add", "-A"]);
-    git(&["commit", "-qm", "base"]);
-    git(&["init", "-q", "--bare", remote.to_str().unwrap()]);
-    git(&["remote", "add", "origin", remote.to_str().unwrap()]);
-    git(&["push", "-q", "origin", "main"]);
-    let remote_main = || {
-        let out =
-            s.command(Path::new("git"), None).arg("-C").arg(&remote).args(["rev-parse", "main"]).output().unwrap();
-        String::from_utf8(out.stdout).unwrap()
-    };
-    let base = remote_main();
-
-    git(&["config", "core.hooksPath", ".githooks"]);
-    fs::write(root.join("app-api/test/a.test.mjs"), "export const x = 1;\n").unwrap();
-    git(&["commit", "-qam", "change"]);
-    let out = s.command(Path::new("git"), Some("node --test")).args(["push", "-q", "origin", "main"]).output().unwrap();
-    assert!(!out.status.success(), "push went through a failing check");
-    assert_eq!(base, remote_main());
-    let calls = s.calls();
-    assert_eq!(&calls[..4], RUST_STEPS, "the hook runs both targets");
-}
-
-#[test]
-fn script_and_hook_are_executable() {
-    for rel in ["scripts/check.sh", ".githooks/pre-push"] {
-        let mode = fs::metadata(repo().join(rel)).unwrap().permissions().mode();
-        assert!(mode & 0o111 != 0, "{rel} is not executable");
-    }
+fn script_is_executable() {
+    let mode = fs::metadata(repo().join("scripts/check.sh")).unwrap().permissions().mode();
+    assert!(mode & 0o111 != 0, "scripts/check.sh is not executable");
 }
 
 /// The lines of one job in ci.yml: from `  <name>:` to the next two-space key.
