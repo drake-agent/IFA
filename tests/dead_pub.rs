@@ -181,7 +181,7 @@ fn self_test_a_stale_baseline_entry_fails() {
     // Real case: a baselined item gets a caller, or is deleted, and its baseline line stays behind.
     let srcs = fixture(&[
         ("src/clock.rs", LIB, true),
-        ("src/main.rs", "fn f() { ifa::clock::only_here(); }", false),
+        ("src/main.rs", "fn f() { ifa::clock::only_here(); ifa::clock::used(); }", false),
         ("tests/t.rs", "use x::Clock;", false),
     ]);
     assert_eq!(
