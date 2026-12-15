@@ -1,5 +1,7 @@
 import http from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { isIPv6 } from 'node:net';
+import { networkInterfaces as osNetworkInterfaces } from 'node:os';
 import { CallQueue } from './queue.mjs';
 import { ConfirmationStore } from './confirmations.mjs';
 import { createIfaRunner, validateUdid } from './ifa-runner.mjs';
@@ -124,6 +126,10 @@ export function createAppApiServer(options = {}) {
   const confirmToken =
     options.confirmToken !== undefined ? options.confirmToken : process.env.APP_API_CONFIRM_TOKEN || null;
   const bindHost = String(options.host !== undefined ? options.host : process.env.APP_API_HOST || '').toLowerCase();
+  const bareBind = bindHost.replace(/^\[(.*)\]$/, '$1');
+  // Any spelling of the all-zero address (0.0.0.0, ::, 0:0:0:0:0:0:0:0, [::]) is a wildcard bind.
+  const wildcardBind = bareBind === '0.0.0.0' || (isIPv6(bareBind) && /^[0:]+$/.test(bareBind));
+  const networkInterfaces = options.networkInterfaces || osNetworkInterfaces;
 
   // Constant-time; an unset expected token or a non-string credential never matches.
   function tokenMatches(given, expected) {
@@ -143,11 +149,30 @@ export function createAppApiServer(options = {}) {
     }
   }
 
+  const bracketV6 = (h) => (h.includes(':') && !h.startsWith('[') ? `[${h}]` : h);
+
+  // Addresses this machine's interfaces own right now; an unreadable list yields none (fail closed).
+  function interfaceAddresses() {
+    try {
+      return Object.values(networkInterfaces() || {})
+        .flat()
+        .map((i) => (i && typeof i.address === 'string' ? i.address.split('%')[0] : ''))
+        .filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  // A wildcard bind admits the machine's own interface addresses, never the wildcard literal itself.
   function allowedHosts() {
     const { port } = server.address();
     const names = ['127.0.0.1', 'localhost', '[::1]'];
-    if (bindHost) names.push(bindHost.includes(':') && !bindHost.startsWith('[') ? `[${bindHost}]` : bindHost);
-    return new Set(names.map((n) => normalizeHost(`${n}:${port}`)).filter(Boolean));
+    if (wildcardBind) names.push(...interfaceAddresses().map(bracketV6));
+    else if (bindHost) names.push(bracketV6(bindHost));
+    const allowed = new Set(names.map((n) => normalizeHost(`${n}:${port}`)).filter(Boolean));
+    allowed.delete(normalizeHost(`0.0.0.0:${port}`));
+    allowed.delete(normalizeHost(`[::]:${port}`));
+    return allowed;
   }
 
   // Bearer on every request (401), then Host and Origin allowlist (403).
