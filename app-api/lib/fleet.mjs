@@ -23,6 +23,7 @@ import {
 } from './fleet-workflow.mjs';
 import { rollout, runCanary, runExperiment } from './fleet-rollout.mjs';
 import { env } from './settings.mjs';
+import { setJobState, TERMINAL } from './fleet-job-state.mjs';
 
 export { BLOCKED_FLEET_RECIPES, computeWorkflowHash, normalizeWorkflow };
 
@@ -150,7 +151,7 @@ export class FleetManager {
     if (this.jobs.size > this.maxStoredJobs) {
       for (const [id, job] of this.jobs) {
         if (this.jobs.size <= this.maxStoredJobs) break;
-        if (job.state === 'done' || job.state === 'failed' || job.state === 'cancelled') {
+        if (TERMINAL.has(job.state)) {
           this.jobs.delete(id);
         }
       }
@@ -193,7 +194,7 @@ export class FleetManager {
         if (!j?.jobId) continue;
         // Safety on crash recovery: never blindly re-run an in-flight job whose input may have reached the phone.
         if (j.state === 'running') {
-          j.state = 'paused_stuck';
+          setJobState(j, 'paused_stuck', 'crash recovery on load');
           j.stuckReason = 'interrupted_before_completion';
           j.stuckOutcomeUnknown = true;
           j.updatedAt = new Date().toISOString();
@@ -599,7 +600,7 @@ export class FleetManager {
     if (!job) {
       throw Object.assign(new Error(`Unknown jobId: ${jobId}`), { status: 404, code: 'job_not_found' });
     }
-    if (['done', 'failed', 'cancelled', 'paused_stuck'].includes(job.state)) {
+    if (TERMINAL.has(job.state) || job.state === 'paused_stuck') {
       return { ...job };
     }
     return new Promise((resolveWait) => {
@@ -719,7 +720,7 @@ export class FleetManager {
       activeJob.updatedAt = new Date().toISOString();
 
       if (action === 'abort') {
-        activeJob.state = 'failed';
+        setJobState(activeJob, 'failed', 'resume abort');
         activeJob.error = { code: 'aborted_after_stuck', message: 'Job aborted by operator on resume' };
         activeJob.finishedAt = new Date().toISOString();
         this.activeJobs.delete(key);
@@ -736,7 +737,7 @@ export class FleetManager {
           });
           activeJob.currentStepIndex += 1;
         }
-        activeJob.state = 'queued';
+        setJobState(activeJob, 'queued', `resume ${action}`);
         const q = this.deviceQueues.get(key) || [];
         if (!q.includes(activeJob.jobId)) q.unshift(activeJob.jobId);
         this.deviceQueues.set(key, q);
@@ -790,14 +791,14 @@ export class FleetManager {
 
       const jobId = queue.shift();
       const job = this.jobs.get(jobId);
-      if (!job || job.state === 'cancelled') continue;
+      if (!job) continue;
 
       this.activeJobs.set(key, jobId);
       try {
         await this._executeJob(job);
       } catch (err) {
         // Never leave a job orphaned in `running` or leave waiters hanging!
-        await this._pauseStuck(job, {
+        if (job.state === 'running') await this._pauseStuck(job, {
           code: err?.code || 'worker_exception',
           message: err?.message || String(err),
           stepId: job.workflow.steps[job.currentStepIndex]?.id || null,
@@ -921,7 +922,7 @@ export class FleetManager {
       }
     }
 
-    job.state = 'paused_stuck';
+    setJobState(job, 'paused_stuck', code);
     job.stuckReason = `${code}: ${message}`;
     job.stuckOutcomeUnknown = Boolean(outcomeUnknown);
     job.stuckScreenshotPath = screenshotPath;
@@ -947,7 +948,7 @@ export class FleetManager {
 
   async _executeJob(job) {
     const dev = this.devices.get(this._key(job.udid));
-    job.state = 'running';
+    setJobState(job, 'running', 'start');
     if (!job.startedAt) job.startedAt = new Date().toISOString();
     job.updatedAt = new Date().toISOString();
     this._saveState();
@@ -974,7 +975,7 @@ export class FleetManager {
     for (let i = job.currentStepIndex; i < steps.length; i += 1) {
       if (this.pauseController.status(job.udid).paused) {
         job.currentStepIndex = i;
-        job.state = 'paused_stuck';
+        setJobState(job, 'paused_stuck', 'paused mid-job');
         job.stuckReason = this.pauseController.status(job.udid).reason || 'Paused mid-job';
         return;
       }
@@ -1012,7 +1013,7 @@ export class FleetManager {
           });
           return;
         }
-        job.state = 'failed';
+        setJobState(job, 'failed', outcome.code);
         job.error = { code: outcome.code, message: outcome.message, stepId: step.id };
         job.finishedAt = new Date().toISOString();
         this._log(job.udid, 'job_failed', { jobId: job.jobId, code: outcome.code, message: outcome.message });
@@ -1062,7 +1063,7 @@ export class FleetManager {
     }
 
     job.currentStepIndex = steps.length;
-    job.state = 'done';
+    setJobState(job, 'done', 'all steps ok');
     job.error = null;
     job.stuckReason = null;
     job.stuckScreenshotPath = null;
