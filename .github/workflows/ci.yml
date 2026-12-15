@@ -27,15 +27,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - run: cargo fmt --check
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
       - uses: taiki-e/install-action@nextest
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo nextest run --locked --profile ci
-      - run: cargo test --doc --locked
+      - run: scripts/check.sh rust
 
+  # windows runs its narrower test scope inline, not through scripts/check.sh.
   windows:
     runs-on: windows-latest
     steps:
@@ -52,12 +50,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
       - uses: taiki-e/install-action@nextest
-      - run: cargo nextest run --locked --profile ci
-      - run: cargo test --doc --locked
+      - run: scripts/check.sh rust
 
   app-api:
     # macOS: on Linux, Tesseract finds no text in the rendered SoM wireframe (som.test.mjs, --psm 11).
@@ -68,4 +67,4 @@ jobs:
         with:
           node-version: 22
       - run: brew install tesseract tesseract-lang && python3 -m pip install --break-system-packages Pillow
-      - run: node --test app-api/test/*.test.mjs
+      - run: scripts/check.sh app-api
