@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { LIMITS } from './settings.mjs';
 
 /**
  * Two-step confirmation store for KakaoTalk message sending.
@@ -63,7 +64,10 @@ export class ConfirmationStore {
   createPending({ udid = null, appBundle = 'com.iwilab.KakaoTalk', room, message, stage = 'verify', preview = null, ttlMs } = {}) {
     const confirmationId = `cfm_${randomUUID()}`;
     const nowMs = this.now();
-    const effectiveTtl = Math.max(15_000, Math.min(30 * 60 * 1000, Number(ttlMs) || this.defaultTtlMs));
+    const effectiveTtl = Math.max(
+      LIMITS.confirmTtlMinMs,
+      Math.min(LIMITS.confirmTtlMaxMs, Number(ttlMs) || this.defaultTtlMs),
+    );
     const item = {
       confirmationId,
       app: 'kakao',

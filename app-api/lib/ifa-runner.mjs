@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { resolve, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { childEnv, env } from './settings.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 export const RECIPES_DIR = resolve(__dirname, '..', 'recipes');
@@ -49,13 +50,13 @@ export function validateUdid(udid) {
  *   2 = outcome unknown (input may have reached the phone; inspect before retrying)
  */
 export function createIfaRunner(options = {}) {
-  const bin = options.bin || process.env.IFA_BIN || 'ifa';
+  const bin = options.bin || env('IFA_BIN');
   const recipesDir = options.recipesDir || RECIPES_DIR;
   // Exceeds IFA's default 300s script timeout so the daemon terminates the script cleanly first.
   const defaultTimeoutMs = options.timeoutMs || 320_000;
   const maxBufferBytes = options.maxBufferBytes || 2 * 1024 * 1024;
 
-  function execIfa(argv, { timeoutMs = defaultTimeoutMs, env = process.env } = {}) {
+  function execIfa(argv, { timeoutMs = defaultTimeoutMs, env = childEnv() } = {}) {
     return new Promise((resolvePromise) => {
       const child = spawn(bin, argv, {
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -156,9 +157,9 @@ export function createIfaRunner(options = {}) {
     recipesDir,
 
     async listDevices({ ignoreSelected = false } = {}) {
-      let env = process.env;
+      let env = childEnv();
       if (ignoreSelected) {
-        env = { ...process.env };
+        env = { ...childEnv() };
         delete env.IFA_UDID;
         // Point IFA_CONFIG_DIR to a non-existent dir so config.toml's default `udid` does not filter other phones.
         env.IFA_CONFIG_DIR = join(tmpdir(), `ifa-no-config-${process.pid}`);

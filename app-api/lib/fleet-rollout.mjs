@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { computeWorkflowHash, normalizeWorkflow } from './fleet-workflow.mjs';
+import { LIMITS } from './settings.mjs';
 
 // Canary, rollout and experiment for FleetManager. Each function runs with
 // `this` bound to the FleetManager instance (see its delegating methods).
@@ -7,7 +8,7 @@ import { computeWorkflowHash, normalizeWorkflow } from './fleet-workflow.mjs';
 /**
  * Runs doctor + full workflow on one canary iPhone and issues a tamper-evident canary receipt.
  */
-export async function runCanary({ device, workflow, runDoctor = true, requireVerify = false, timeoutMs = 120_000 } = {}) {
+export async function runCanary({ device, workflow, runDoctor = true, requireVerify = false, timeoutMs = LIMITS.canaryTimeoutMs } = {}) {
   const dev = this.resolveDevice(device);
   if (!dev) {
     throw Object.assign(new Error(`Unknown canary device: ${device}`), { status: 404, code: 'device_not_found' });
@@ -158,7 +159,7 @@ export function rollout({ canaryId, workflow, devices = null, tag = null, skipCa
  * Never auto-resumes on unknown/guarded/auth/manual pause, stops on timeout,
  * and reverts each change after its run so every variation starts from baseline.
  */
-export async function runExperiment({ device, workflow, changes = [], stopOnFail = true, timeoutMs = 120_000 } = {}) {
+export async function runExperiment({ device, workflow, changes = [], stopOnFail = true, timeoutMs = LIMITS.experimentTimeoutMs } = {}) {
   const dev = this.resolveDevice(device);
   if (!dev) {
     throw Object.assign(new Error(`Unknown experiment device: ${device}`), { status: 404, code: 'device_not_found' });

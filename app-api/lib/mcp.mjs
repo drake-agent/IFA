@@ -4,6 +4,7 @@ import { createIfaRunner, validateUdid } from './ifa-runner.mjs';
 import { PauseController } from './pause.mjs';
 import { SomController } from './som-controller.mjs';
 import { FleetManager } from './fleet.mjs';
+import { env, LIMITS } from './settings.mjs';
 
 const DEFAULT_KAKAO_BUNDLE = 'com.iwilab.KakaoTalk';
 
@@ -90,7 +91,7 @@ export const MCP_TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        timeout_ms: { type: 'integer', minimum: 500, maximum: 120000 },
+        timeout_ms: { type: 'integer', minimum: 500, maximum: LIMITS.maxWaitMs },
         ocr: { type: 'boolean' },
         icons: { type: 'boolean' },
         include_image: { type: 'boolean' },
@@ -296,7 +297,7 @@ export const MCP_TOOLS = [
         device: { type: 'string', description: 'Device alias, UDID, or "any_free" (default).' },
         tag: { type: 'string', description: 'Optional device tag filter when device="any_free".' },
         workflow: { type: 'object', description: 'Workflow object with `steps` or `recipe` + `args` + optional `verify`.' },
-        wait_ms: { type: 'integer', minimum: 0, maximum: 120000 },
+        wait_ms: { type: 'integer', minimum: 0, maximum: LIMITS.maxWaitMs },
       },
       required: ['workflow'],
       additionalProperties: false,
@@ -408,7 +409,7 @@ export function createAppApiMcpHandler(options = {}) {
       ...(options.fleetOptions || {}),
     });
   const confirmToken =
-    options.confirmToken !== undefined ? options.confirmToken : process.env.APP_API_CONFIRM_TOKEN || null;
+    options.confirmToken !== undefined ? options.confirmToken : env('APP_API_CONFIRM_TOKEN');
   const allowMcpConfirm = options.allowMcpConfirm === true;
 
   async function callTool(name, rawArgs = {}) {
@@ -491,10 +492,10 @@ export function createAppApiMcpHandler(options = {}) {
     }
 
     if (name === 'som_wait_auth') {
-      const res = await queue.enqueue({ app: 'som', action: 'wait_auth', udid, waitMs: 120_000 }, () =>
+      const res = await queue.enqueue({ app: 'som', action: 'wait_auth', udid, waitMs: LIMITS.maxWaitMs }, () =>
         somController.waitAuth({
           udid,
-          timeoutMs: args.timeout_ms ?? 30_000,
+          timeoutMs: args.timeout_ms ?? LIMITS.defaultWaitMs,
           pollIntervalMs: options.pollIntervalMs ?? 1500,
           som: true,
           ocr: args.ocr === true,
@@ -681,7 +682,7 @@ export function createAppApiMcpHandler(options = {}) {
           workflow: args.workflow,
         });
         const waitMs = Number(args.wait_ms ?? 0);
-        const finalJob = waitMs > 0 ? await fleet.waitForJob(job.jobId, { timeoutMs: Math.min(120_000, waitMs) }) : job;
+        const finalJob = waitMs > 0 ? await fleet.waitForJob(job.jobId, { timeoutMs: Math.min(LIMITS.maxWaitMs, waitMs) }) : job;
         const isErr = finalJob.state === 'failed' || finalJob.state === 'paused_stuck';
         return stripImageAndFormatToolResult({ ok: !isErr, job: finalJob }, isErr);
       } catch (err) {
