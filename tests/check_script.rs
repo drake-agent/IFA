@@ -155,6 +155,17 @@ fn no_argument_runs_both_targets() {
     assert_eq!(sorted_checks(&calls[4..]), app_api_steps());
 }
 
+/// The deps target runs `cargo machete` alone and names it in its log; the no-argument run never does (above).
+#[test]
+fn deps_target_runs_cargo_machete_only() {
+    let s = Scratch::new();
+    let out = s.run(&["deps"], None);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(s.calls(), ["cargo machete"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("+ cargo machete"));
+    assert!(!s.run(&["deps"], Some("cargo machete")).status.success());
+}
+
 /// A12: an unknown target or an extra argument prints usage, exits non-zero and runs nothing.
 #[test]
 fn unknown_target_prints_usage_and_runs_nothing() {
@@ -259,6 +270,17 @@ fn linux_and_macos_jobs_run_the_rust_target() {
         assert!(j.contains("Swatinem/rust-cache@v2"), "{name}");
         assert!(before(&j, "taiki-e/install-action@nextest", "run: scripts/check.sh rust"), "{name}");
         assert!(!j.contains("run: cargo"), "{name} still runs cargo inline");
+    }
+}
+
+/// Only the linux job installs cargo-machete and runs the deps target, after the rust target.
+#[test]
+fn only_the_linux_job_runs_the_deps_target() {
+    let j = job("linux");
+    assert!(before(&j, "run: scripts/check.sh rust", "taiki-e/install-action@cargo-machete"));
+    assert!(before(&j, "taiki-e/install-action@cargo-machete", "run: scripts/check.sh deps"));
+    for name in ["windows", "macos", "app-api"] {
+        assert!(!job(name).contains("scripts/check.sh deps"), "{name}");
     }
 }
 

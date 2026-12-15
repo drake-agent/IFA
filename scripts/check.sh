@@ -2,12 +2,13 @@
 # The one check loop: CI (linux, macos, app-api jobs) and agents run this.
 #   scripts/check.sh rust      cargo fmt, clippy, nextest (profile ci) and doctests
 #   scripts/check.sh app-api   node --check on every app-api .mjs file, then the app-api Node tests
-#   scripts/check.sh           both, rust first
+#   scripts/check.sh deps      cargo machete (unused Cargo dependencies); needs cargo-machete, so only on request
+#   scripts/check.sh           rust then app-api (not deps)
 # The first failing step stops the script with its exit status.
 set -euo pipefail
 
 usage() {
-  echo "usage: scripts/check.sh [rust|app-api]" >&2
+  echo "usage: scripts/check.sh [rust|app-api|deps]" >&2
   exit 2
 }
 
@@ -22,6 +23,10 @@ check_rust() {
   step cargo clippy --all-targets --locked -- -D warnings
   step cargo nextest run --locked --profile ci
   step cargo test --doc --locked
+}
+
+check_deps() {
+  step cargo machete
 }
 
 check_app_api() {
@@ -45,6 +50,7 @@ CDPATH= cd -- "$(dirname "$0")/.."
 case "${1:-all}" in
   rust) check_rust ;;
   app-api) check_app_api ;;
+  deps) check_deps ;;
   all)
     check_rust
     check_app_api

@@ -1,0 +1,24 @@
+# Dead-exports baseline (dead-exports check in app-api/test/structure.test.mjs).
+# Every name an app-api/lib/*.mjs module exports must be imported by a .mjs file under app-api/ outside test/.
+# An export listed below (`<file> <name>`, file from app-api/) was already imported by none when the check landed
+# and stays allowed until someone drops its export or deletes it; then its line must go too (a stale line fails).
+# Never add a line without a reason in the PR body.
+lib/fleet-store.mjs deviceLogPath
+lib/fleet-store.mjs isPidAlive
+lib/fleet-workflow.mjs ALLOWED_SOM_ACTIONS
+lib/fleet-workflow.mjs assertRecipeAllowed
+lib/fleet.mjs BLOCKED_FLEET_RECIPES
+lib/fleet.mjs computeWorkflowHash
+lib/fleet.mjs normalizeWorkflow
+lib/mcp.mjs MCP_TOOLS
+lib/settings.mjs ENV
+lib/som-vision.mjs parseTesseractTsv
+lib/som-vision.mjs resetVisionBackendCache
+lib/som-vision.mjs shutdownVisionSidecar
+lib/som.mjs centerInside
+lib/som.mjs computeIoU
+lib/som.mjs extractScreenSize
+lib/som.mjs isControlElement
+lib/som.mjs isGuardedLabel
+lib/som.mjs parseMarkRef
+lib/som.mjs rectArea

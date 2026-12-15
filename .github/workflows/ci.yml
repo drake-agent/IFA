@@ -32,6 +32,8 @@ jobs:
           cache-on-failure: true
       - uses: taiki-e/install-action@nextest
       - run: scripts/check.sh rust
+      - uses: taiki-e/install-action@cargo-machete
+      - run: scripts/check.sh deps
 
   # windows runs its narrower test scope inline, not through scripts/check.sh.
   windows:
