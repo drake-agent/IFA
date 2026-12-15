@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The one check loop: CI (linux, macos, app-api jobs), agents and the pre-push hook all run this.
+# The one check loop: CI (linux, macos, app-api jobs) and agents run this.
 #   scripts/check.sh rust      cargo fmt, clippy, nextest (profile ci) and doctests
 #   scripts/check.sh app-api   node --check on every app-api .mjs file, then the app-api Node tests
 #   scripts/check.sh           both, rust first
