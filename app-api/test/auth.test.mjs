@@ -539,34 +539,38 @@ test('A11: every curl example in the README sends the Bearer; the confirm exampl
   assert.ok(commands.some((c) => c.includes('/confirm ')));
 });
 
-// Run a README bash block in its own process group (so it can be stopped), typing `input` on its stdin.
+// Run a README bash block in its own process group (so it can be stopped) the way a paste reaches bash:
+// the block and then the typed `input` arrive on one stdin, so a `read` that runs before the whole block
+// is parsed swallows the block's next line instead of the token.
 function runReadmeBlock(block, input, port, extraEnv = {}) {
   const script = block.replace(/^```bash\n|```$/g, '').replaceAll('8787', String(port));
   const env = { ...process.env, ...extraEnv };
   delete env.APP_API_TOKEN;
   delete env.APP_API_CONFIRM_TOKEN;
   delete env.APP_API_HOST;
-  const child = spawn('/bin/sh', ['-c', script], {
+  const child = spawn('/bin/bash', ['-s'], {
     cwd: resolve(__dirname, '..', '..'),
     env,
     detached: true,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
-  child.stdin.end(input);
+  child.stdin.end(script + input);
   return child;
 }
 
 // Real case: a user types both tokens into README section 3's two terminals; a token on a command line lands in shell history.
-test('A14: following README section 3 in two fresh terminals gives the caller the server tokens; /health answers 200', async () => {
+test('A14: pasting README section 3 into two fresh terminals starts the server and gives the caller only the Bearer; /health answers 200', async () => {
   const text = readFileSync(README, 'utf8');
   const section = text.slice(text.indexOf('## 3. HTTP App API'), text.indexOf('### 쿠팡'));
   const blocks = section.match(/```bash\n[\s\S]*?```/g) || [];
   const serverBlock = blocks.find((b) => b.includes('node app-api/server.mjs'));
-  const callerBlock = blocks.find((b) => /^curl .*\/health/m.test(b));
+  const callerBlock = blocks.find((b) => /^\s*curl .*\/health/m.test(b));
   assert.ok(serverBlock && callerBlock && serverBlock !== callerBlock, 'separate server and caller blocks');
   const reads = (block) => [...block.matchAll(/\bread -r (\w+)/g)].map((m) => m[1]);
+  assert.deepEqual(reads(serverBlock), ['APP_API_TOKEN', 'APP_API_CONFIRM_TOKEN'], 'server tokens are typed at a prompt, in this order');
+  assert.deepEqual(reads(callerBlock), ['APP_API_TOKEN'], 'the caller types only the Bearer token');
+  assert.doesNotMatch(callerBlock, /APP_API_CONFIRM_TOKEN/, 'an agent started from the caller terminal never holds the approval token');
   for (const block of [serverBlock, callerBlock]) {
-    assert.deepEqual(reads(block), ['APP_API_TOKEN', 'APP_API_CONFIRM_TOKEN'], 'tokens are typed at a prompt, in this order');
     assert.match(block, /stty -echo/, 'token input is not echoed');
     assert.doesNotMatch(block, /^[^#\n]*APP_API_(CONFIRM_)?TOKEN=/m, 'no token value on a command line');
   }
@@ -593,7 +597,7 @@ test('A14: following README section 3 in two fresh terminals gives the caller th
       });
     });
     assert.equal(ready, true, out);
-    const caller = runReadmeBlock(callerBlock, tokens, port);
+    const caller = runReadmeBlock(callerBlock, 'readme-api-token\n', port);
     let body = '';
     caller.stdout.on('data', (c) => (body += c));
     const code = await new Promise((r) => caller.on('exit', r));
@@ -606,5 +610,24 @@ test('A14: following README section 3 in two fresh terminals gives the caller th
       await exited;
     }
     rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+// Real case: the human approval token is typed only for the /confirm request, so no agent shell ever holds it.
+test('A15: README asks for the approval token only inside the /confirm request', () => {
+  const text = readFileSync(README, 'utf8');
+  const blocks = text.match(/```bash\n[\s\S]*?```/g) || [];
+  const confirmBlocks = blocks.filter((b) => b.includes('/confirm '));
+  assert.equal(confirmBlocks.length, 1);
+  const lines = confirmBlocks[0]
+    .replace(/^```bash\n|```$/g, '')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('#'));
+  assert.equal(lines[0], '(', 'the approval request is one subshell');
+  assert.equal(lines.at(-1), ')', 'nothing follows the subshell for the prompt to swallow');
+  assert.match(lines[1], /stty -echo; read -r APP_API_CONFIRM_TOKEN; stty echo/);
+  for (const b of blocks.filter((x) => !x.includes('node app-api/server.mjs'))) {
+    assert.doesNotMatch(b, /export [^\n]*APP_API_CONFIRM_TOKEN/, 'only the server process exports the approval token');
   }
 });
