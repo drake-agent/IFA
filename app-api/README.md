@@ -319,5 +319,5 @@ node --test app-api/test/*.test.mjs
 | --- | --- |
 | 실행 스크립트 | `server.mjs`, `mcp-server.mjs`, `fleet-cli.mjs`, `som-cli.mjs`, `kakao-send.mjs` |
 | 표면 | `lib/http.mjs`, `lib/mcp.mjs`, `lib/http-fleet.mjs` |
-| 서비스 | `lib/fleet.mjs`, `lib/fleet-rollout.mjs`, `lib/fleet-workflow.mjs`, `lib/fleet-store.mjs`, `lib/queue.mjs`, `lib/confirmations.mjs`, `lib/pause.mjs`, `lib/fallback.mjs`, `lib/som-controller.mjs`, `lib/som.mjs`, `lib/som-render.mjs`, `lib/som-vision.mjs` |
+| 서비스 | `lib/fleet.mjs`, `lib/fleet-rollout.mjs`, `lib/fleet-workflow.mjs`, `lib/fleet-store.mjs`, `lib/fleet-job-state.mjs`, `lib/queue.mjs`, `lib/confirmations.mjs`, `lib/pause.mjs`, `lib/fallback.mjs`, `lib/som-controller.mjs`, `lib/som.mjs`, `lib/som-render.mjs`, `lib/som-vision.mjs` |
 | 바닥 | `lib/ifa-runner.mjs`, `lib/settings.mjs` |
