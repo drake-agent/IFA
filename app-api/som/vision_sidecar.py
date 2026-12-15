@@ -59,7 +59,7 @@ def _append_poly_detection(detections, box, text, score, img_w: int, img_h: int)
 _PADDLE_CACHE = {}
 
 
-def run_paddleocr(image_path: str, img_w: int, img_h: int):
+def run_paddleocr(image_path: str, img_w: int, img_h: int, lang: str = "korean"):
     """
     Run PaddleOCR (Korean + English) locally.
 
@@ -67,7 +67,7 @@ def run_paddleocr(image_path: str, img_w: int, img_h: int):
       1) `rapidocr` v3+ running official PaddleOCR PP-OCRv5/v4 Korean ONNX models (fast, lightweight).
       2) Official `paddleocr` Python package (`PaddleOCR(lang='korean')`).
     """
-    lang_pref = (os.environ.get("IFA_PADDLE_OCR_LANG") or "korean").strip().lower()
+    lang_pref = (lang or "korean").strip().lower()
 
     # 1) RapidOCR v3+ (PaddleOCR ONNX with native Korean PP-OCRv5/v4 recognition models)
     try:
@@ -175,8 +175,8 @@ def run_rapidocr(image_path: str, img_w: int, img_h: int):
     return ("rapidocr", detections)
 
 
-def run_tesseract(image_path: str, img_w: int, img_h: int):
-    bin_path = os.environ.get("TESSERACT_BIN") or shutil.which("tesseract")
+def run_tesseract(image_path: str, img_w: int, img_h: int, tesseract_bin=None):
+    bin_path = tesseract_bin or shutil.which("tesseract")
     if not bin_path:
         return None
     try:
@@ -429,11 +429,11 @@ def handle_request(spec: dict) -> dict:
     if want_ocr and ocr_backend_pref != "none":
         res = None
         if ocr_backend_pref in ("auto", "paddleocr"):
-            res = run_paddleocr(image_path, img_w, img_h)
+            res = run_paddleocr(image_path, img_w, img_h, spec.get("paddleOcrLang") or "korean")
         if res is None and ocr_backend_pref in ("auto", "paddleocr", "rapidocr"):
             res = run_rapidocr(image_path, img_w, img_h)
         if res is None and ocr_backend_pref in ("auto", "tesseract"):
-            res = run_tesseract(image_path, img_w, img_h)
+            res = run_tesseract(image_path, img_w, img_h, spec.get("tesseractBin"))
         if res is not None:
             ocr_backend, ocr_dets = res
             detections.extend(ocr_dets)

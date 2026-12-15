@@ -8,10 +8,7 @@ import { join } from 'node:path';
  * the two in step.
  */
 
-/**
- * Every environment variable app-api reads: its default (null = unset) and what it changes. The Python
- * sidecar and install-recipes.sh read theirs from the environment they inherit; they are listed here too.
- */
+/** Every environment variable app-api reads: its default (null = unset) and what it changes. */
 export const ENV = Object.freeze({
   APP_API_TOKEN: { default: null, about: 'Bearer token every HTTP request needs; fleet-cli sends it to --server' },
   APP_API_CONFIRM_TOKEN: { default: null, about: 'X-Confirm-Token a human sends to /confirm' },
@@ -29,12 +26,8 @@ export const ENV = Object.freeze({
   IFA_SOM_VISION_CMD: { default: null, about: 'shell command that replaces the built-in OCR and icon pass' },
   IFA_APPLE_VISION_TIMEOUT_MS: { default: '2500', about: 'Apple Vision OCR timeout before the next backend' },
   IFA_DISABLE_APPLE_VISION: { default: null, about: '1 skips Apple Vision OCR' },
-  IFA_PADDLE_OCR_LANG: { default: 'korean', about: 'PaddleOCR language the vision sidecar asks for' },
+  IFA_PADDLE_OCR_LANG: { default: 'korean', about: 'PaddleOCR language the vision sidecar uses' },
   TESSERACT_BIN: { default: null, about: 'tesseract binary the vision sidecar runs; unset finds it on PATH' },
-  IFA_CONFIG_DIR: {
-    default: join(homedir(), '.config', 'ifa'),
-    about: 'ifa config folder; install-recipes.sh copies the recipes into its scripts folder',
-  },
   PYTHON_BIN: { default: 'python3', about: 'Python for the SoM renderer and vision sidecar' },
   XDG_CACHE_HOME: {
     default: join(homedir() || tmpdir(), '.cache'),

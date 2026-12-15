@@ -292,7 +292,16 @@ async function runPythonSidecar({ imagePath, screen, ocr, icons, ocrBackend = 'a
   const pythonBin = env('PYTHON_BIN');
   const line = await sendSidecarRequest(
     pythonBin,
-    { imagePath, screen, ocr, icons, ocrBackend, excludeBoxes },
+    {
+      imagePath,
+      screen,
+      ocr,
+      icons,
+      ocrBackend,
+      excludeBoxes,
+      paddleOcrLang: env('IFA_PADDLE_OCR_LANG'),
+      tesseractBin: env('TESSERACT_BIN'),
+    },
     45_000,
   );
   const parsed = JSON.parse(line || '{}');
