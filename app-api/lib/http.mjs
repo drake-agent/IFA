@@ -1,5 +1,6 @@
 import http from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { isIPv6 } from 'node:net';
 import { networkInterfaces as osNetworkInterfaces } from 'node:os';
 import { CallQueue } from './queue.mjs';
 import { ConfirmationStore } from './confirmations.mjs';
@@ -125,7 +126,9 @@ export function createAppApiServer(options = {}) {
   const confirmToken =
     options.confirmToken !== undefined ? options.confirmToken : process.env.APP_API_CONFIRM_TOKEN || null;
   const bindHost = String(options.host !== undefined ? options.host : process.env.APP_API_HOST || '').toLowerCase();
-  const wildcardBind = ['0.0.0.0', '::', '[::]'].includes(bindHost);
+  const bareBind = bindHost.replace(/^\[(.*)\]$/, '$1');
+  // Any spelling of the all-zero address (0.0.0.0, ::, 0:0:0:0:0:0:0:0, [::]) is a wildcard bind.
+  const wildcardBind = bareBind === '0.0.0.0' || (isIPv6(bareBind) && /^[0:]+$/.test(bareBind));
   const networkInterfaces = options.networkInterfaces || osNetworkInterfaces;
 
   // Constant-time; an unset expected token or a non-string credential never matches.

@@ -307,7 +307,7 @@ function realLanIPv4() {
 }
 
 test('A12: a wildcard bind accepts only addresses this machine owns, with the listening port; the wildcard literal, foreign IPs and names stay 403; a wrong Bearer stays 401', async (t) => {
-  for (const host of ['0.0.0.0', '::']) {
+  for (const host of ['0.0.0.0', '::', '0:0:0:0:0:0:0:0']) {
     const srv = await startServer({ apiToken: API, confirmToken: CONFIRM, host, networkInterfaces: FAKE_IFACES });
     try {
       const p = srv.port;
@@ -374,7 +374,12 @@ test('A13: a specific bind host does not widen to interface addresses', async ()
   for (const host of ['127.0.0.1', undefined]) {
     const opts = { apiToken: API, confirmToken: CONFIRM, networkInterfaces: FAKE_IFACES };
     if (host !== undefined) opts.host = host;
-    const srv = await startServer(opts);
+    // The default case reads APP_API_HOST; a shell that exported a wildcard must not leak into it.
+    const savedHost = process.env.APP_API_HOST;
+    delete process.env.APP_API_HOST;
+    const srv = await startServer(opts).finally(() => {
+      if (savedHost !== undefined) process.env.APP_API_HOST = savedHost;
+    });
     try {
       const p = srv.port;
       for (const h of [`${lan}:${p}`, `192.168.7.23:${p}`]) {
