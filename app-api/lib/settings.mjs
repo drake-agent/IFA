@@ -51,6 +51,8 @@ export const LIMITS = Object.freeze({
   canaryTimeoutMs: 120_000,
   /** Timeout of each experiment run when the caller names none. */
   experimentTimeoutMs: 120_000,
+  /** Timeout of the custom IFA_SOM_VISION_CMD OCR command. */
+  visionCmdTimeoutMs: 30_000,
 });
 
 /** The value of `name`, or `fallback` (its ENV default unless given) when unset or empty. */

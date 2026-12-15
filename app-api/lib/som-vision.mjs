@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { env } from './settings.mjs';
+import { env, LIMITS } from './settings.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SWIFT_OCR_SRC = resolve(__dirname, '..', 'som', 'apple-vision-ocr.swift');
@@ -10,7 +10,7 @@ const SIDECAR_SCRIPT = resolve(__dirname, '..', 'som', 'vision_sidecar.py');
 const CACHE_DIR = join(env('XDG_CACHE_HOME'), 'ifa-som');
 const SWIFT_OCR_BIN = join(CACHE_DIR, 'apple-vision-ocr');
 
-function execFilePromise(bin, args, { stdinText = null, timeoutMs = 30_000, shell = false } = {}) {
+function execFilePromise(bin, args, { stdinText = null, timeoutMs, shell = false } = {}) {
   return new Promise((resolvePromise, rejectPromise) => {
     const child = spawn(bin, args, { shell, stdio: [stdinText !== null ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
     let stdout = '';
@@ -350,7 +350,7 @@ export async function detectVisionElements({
     const res = await execFilePromise(customCmd, [], {
       shell: true,
       stdinText: JSON.stringify({ imagePath, screen, ocr, icons }),
-      timeoutMs: 30_000,
+      timeoutMs: LIMITS.visionCmdTimeoutMs,
     });
     const parsed = JSON.parse(res.stdout.trim() || '[]');
     const detections = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.detections) ? parsed.detections : [];

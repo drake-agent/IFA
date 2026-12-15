@@ -213,6 +213,7 @@ const LIMIT_USERS = [
   'lib/confirmations.mjs',
   'lib/som-controller.mjs',
   'lib/fleet-rollout.mjs',
+  'lib/som-vision.mjs',
 ];
 
 /** Numbers that equal a LIMITS value but are not that limit: `[file, text on the line]`. */
@@ -286,7 +287,15 @@ test('Toss Face ID waits over HTTP are capped at LIMITS.defaultWaitMs', async ()
       return { ok: true, outcome: 'done', outputs: {} };
     },
   };
-  const { server } = createAppApiServer({ apiToken: 't1', confirmToken: 't2', aiFallback: null, runner });
+  // Stub fleet and SoM so the server never opens a real fleet store or touches a phone.
+  const { server } = createAppApiServer({
+    apiToken: 't1',
+    confirmToken: 't2',
+    aiFallback: null,
+    runner,
+    fleet: { close() {} },
+    somController: {},
+  });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   try {
     const { port } = server.address();
