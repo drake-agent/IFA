@@ -325,7 +325,13 @@ fn only_the_linux_job_runs_the_deps_and_baselines_targets() {
     assert!(j.contains("actions/checkout@v4\n        with:\n          fetch-depth: 2"));
     assert!(before(&j, "run: scripts/check.sh rust", "taiki-e/install-action@cargo-machete"));
     assert!(before(&j, "taiki-e/install-action@cargo-machete", "run: scripts/check.sh deps"));
-    assert!(j.contains("run: scripts/check.sh baselines"));
+    // A push to main compares with the pre-push tip, fetched first; other events leave the base at HEAD^1.
+    assert!(before(&j, "run: scripts/check.sh deps", "if: github.event_name == 'push'"));
+    assert!(before(&j, "run: git fetch --no-tags --depth=1 origin \"$BEFORE\"", "run: scripts/check.sh baselines"));
+    assert!(j.contains("BEFORE: ${{ github.event.before }}"));
+    assert!(j.contains(
+        "run: scripts/check.sh baselines\n        env:\n          BASELINE_BASE: ${{ github.event.before }}"
+    ));
     for name in ["windows", "macos", "app-api"] {
         assert!(!job(name).contains("scripts/check.sh deps"), "{name}");
         assert!(!job(name).contains("scripts/check.sh baselines"), "{name}");
