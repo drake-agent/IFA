@@ -8,7 +8,7 @@ import { join } from 'node:path';
  * the two in step.
  */
 
-/** Every environment variable app-api reads: its default (null = unset) and what it changes. */
+/** Every environment variable the app-api JavaScript reads: its default (null = unset) and what it changes. */
 export const ENV = Object.freeze({
   APP_API_TOKEN: { default: null, about: 'Bearer token every HTTP request needs; fleet-cli sends it to --server' },
   APP_API_CONFIRM_TOKEN: { default: null, about: 'X-Confirm-Token a human sends to /confirm' },
@@ -26,8 +26,6 @@ export const ENV = Object.freeze({
   IFA_SOM_VISION_CMD: { default: null, about: 'shell command that replaces the built-in OCR and icon pass' },
   IFA_APPLE_VISION_TIMEOUT_MS: { default: '2500', about: 'Apple Vision OCR timeout before the next backend' },
   IFA_DISABLE_APPLE_VISION: { default: null, about: '1 skips Apple Vision OCR' },
-  IFA_PADDLE_OCR_LANG: { default: 'korean', about: 'PaddleOCR language the vision sidecar uses' },
-  TESSERACT_BIN: { default: null, about: 'tesseract binary the vision sidecar runs; unset finds it on PATH' },
   PYTHON_BIN: { default: 'python3', about: 'Python for the SoM renderer and vision sidecar' },
   XDG_CACHE_HOME: {
     default: join(homedir() || tmpdir(), '.cache'),
@@ -47,12 +45,8 @@ export const LIMITS = Object.freeze({
   confirmTtlMinMs: 15_000,
   /** ... and at most this long. */
   confirmTtlMaxMs: 30 * MINUTE_MS,
-  /** Canary run timeout when the caller names none. */
-  canaryTimeoutMs: 120_000,
-  /** Timeout of each experiment run when the caller names none. */
-  experimentTimeoutMs: 120_000,
-  /** Timeout of the custom IFA_SOM_VISION_CMD OCR command. */
-  visionCmdTimeoutMs: 30_000,
+  /** Fleet canary and experiment run timeout, and fleet-cli's job wait, when the caller names none. */
+  fleetRunTimeoutMs: 120_000,
 });
 
 /** The value of `name`, or `fallback` (its ENV default unless given) when unset or empty. */

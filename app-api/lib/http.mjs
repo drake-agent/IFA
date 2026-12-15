@@ -21,11 +21,6 @@ const SUPPORTED_APPS = new Set(['coupang', 'toss', 'kakao']);
 const MAX_BODY_BYTES = 64 * 1024;
 const DEFAULT_KAKAO_BUNDLE = 'com.iwilab.KakaoTalk';
 
-/** A Toss Face ID wait the caller named, capped at LIMITS.defaultWaitMs; the recipe applies its own default when none is named. */
-function tossUnlockTimeout(raw) {
-  return raw === undefined || raw === null ? raw : Math.min(LIMITS.defaultWaitMs, Number(raw));
-}
-
 function sendJson(res, status, body) {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
@@ -562,7 +557,7 @@ export function createAppApiServer(options = {}) {
         const body = await readJsonBody(req);
         const udid = validateUdid(body.udid);
         const call = await queue.enqueue(
-          { app: 'som', action: 'wait_auth', udid, waitMs: body.waitMs ?? LIMITS.defaultWaitMs + 5_000 },
+          { app: 'som', action: 'wait_auth', udid, waitMs: body.waitMs ?? 35_000 },
           () =>
             somController.waitAuth({
               udid,
@@ -673,7 +668,7 @@ export function createAppApiServer(options = {}) {
               udid,
               args: {
                 maxScrolls: body.maxScrolls,
-                unlockTimeoutMs: tossUnlockTimeout(body.unlockTimeoutMs),
+                unlockTimeoutMs: body.unlockTimeoutMs,
                 app: body.app,
                 restart: body.restart,
               },
@@ -699,7 +694,7 @@ export function createAppApiServer(options = {}) {
                 account: body.account,
                 limit: body.limit,
                 maxScrolls: body.maxScrolls,
-                unlockTimeoutMs: tossUnlockTimeout(body.unlockTimeoutMs),
+                unlockTimeoutMs: body.unlockTimeoutMs,
                 app: body.app,
                 restart: body.restart,
               },

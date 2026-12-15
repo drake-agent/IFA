@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { env, LIMITS } from './settings.mjs';
+import { env } from './settings.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SWIFT_OCR_SRC = resolve(__dirname, '..', 'som', 'apple-vision-ocr.swift');
@@ -10,7 +10,7 @@ const SIDECAR_SCRIPT = resolve(__dirname, '..', 'som', 'vision_sidecar.py');
 const CACHE_DIR = join(env('XDG_CACHE_HOME'), 'ifa-som');
 const SWIFT_OCR_BIN = join(CACHE_DIR, 'apple-vision-ocr');
 
-function execFilePromise(bin, args, { stdinText = null, timeoutMs, shell = false } = {}) {
+function execFilePromise(bin, args, { stdinText = null, timeoutMs = 30_000, shell = false } = {}) {
   return new Promise((resolvePromise, rejectPromise) => {
     const child = spawn(bin, args, { shell, stdio: [stdinText !== null ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
     let stdout = '';
@@ -292,16 +292,7 @@ async function runPythonSidecar({ imagePath, screen, ocr, icons, ocrBackend = 'a
   const pythonBin = env('PYTHON_BIN');
   const line = await sendSidecarRequest(
     pythonBin,
-    {
-      imagePath,
-      screen,
-      ocr,
-      icons,
-      ocrBackend,
-      excludeBoxes,
-      paddleOcrLang: env('IFA_PADDLE_OCR_LANG'),
-      tesseractBin: env('TESSERACT_BIN'),
-    },
+    { imagePath, screen, ocr, icons, ocrBackend, excludeBoxes },
     45_000,
   );
   const parsed = JSON.parse(line || '{}');
@@ -350,7 +341,7 @@ export async function detectVisionElements({
     const res = await execFilePromise(customCmd, [], {
       shell: true,
       stdinText: JSON.stringify({ imagePath, screen, ocr, icons }),
-      timeoutMs: LIMITS.visionCmdTimeoutMs,
+      timeoutMs: 30_000,
     });
     const parsed = JSON.parse(res.stdout.trim() || '[]');
     const detections = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.detections) ? parsed.detections : [];

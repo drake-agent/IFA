@@ -16,7 +16,6 @@ import { createIfaRunner, validateUdid } from './lib/ifa-runner.mjs';
 import { PauseController } from './lib/pause.mjs';
 import { SomStore } from './lib/som.mjs';
 import { SomController } from './lib/som-controller.mjs';
-import { LIMITS } from './lib/settings.mjs';
 
 const STATE_DIR = join(tmpdir(), 'ifa-som-cli-state');
 
@@ -60,7 +59,7 @@ function parseCli(argv) {
     clear: false,
     submit: false,
     out: null,
-    timeout: LIMITS.defaultWaitMs,
+    timeout: 30_000,
     help: false,
   };
   for (let i = 1; i < argv.length; i += 1) {

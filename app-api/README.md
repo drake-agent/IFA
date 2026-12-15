@@ -70,7 +70,27 @@ node app-api/server.mjs
 - `APP_API_TOKEN`: 모든 요청(`/health` 포함)에 `Authorization: Bearer <token>` 필수
 - `APP_API_CONFIRM_TOKEN`: `/confirm`에는 Bearer에 더해 `X-Confirm-Token` 필수 (에이전트 자가승인 차단)
 
-옵션 환경변수는 [8. 환경변수](#8-환경변수)에 모두 있습니다. 다른 기기(LAN, Tailscale)에서 부르려면 `APP_API_HOST=0.0.0.0`으로 띄웁니다. 서버는 암호화 없는 HTTP라 토큰이 평문으로 오가므로, 다른 기기에서는 Tailscale처럼 암호화된 경로로 부릅니다.
+환경변수 전체: app-api JavaScript가 읽는 변수는 아래 표가 전부입니다. 코드에서는 `lib/settings.mjs`만 읽고, 대기 한도(최대 대기 120초, 기본 대기 30초 등)도 같은 파일의 `LIMITS`에 있습니다.
+
+| 변수 | 기본값 | 바꾸는 것 |
+| --- | --- | --- |
+| `APP_API_TOKEN` | 없음 (서버 필수) | 모든 HTTP 요청에 필요한 Bearer 토큰. `fleet-cli.mjs`는 `--server`로 보낼 때 씁니다 |
+| `APP_API_CONFIRM_TOKEN` | 없음 (서버 필수) | 사람이 `/confirm`에 보내는 `X-Confirm-Token` |
+| `APP_API_HOST` | `127.0.0.1` | 서버가 듣는 주소이자 허용하는 `Host` |
+| `APP_API_PORT` | `8787` | 서버 포트 |
+| `APP_API_SERVER` | 없음 | `fleet-cli.mjs`가 폰을 직접 다루지 않고 부를 실행 중인 서버 주소 |
+| `APP_API_AI_FALLBACK_CMD` | 없음 | 레시피 실패 또는 `/ask`에 쓰는 AI fallback 셸 명령 |
+| `IFA_BIN` | `ifa` | `ifa` 실행 파일 경로 |
+| `IFA_FLEET_STATE_DIR` | `~/.local/state/ifa/fleet` | 플릿 작업과 폰별 로그 폴더 |
+| `IFA_FLEET_ALLOW_INLINE_CODE` | 없음 | `1`이면 플릿 작업에 인라인 스크립트 코드 허용 |
+| `IFA_FLEET_GATEWAY_HOSTS` | 없음 | 플릿 게이트웨이 URL이 가리킬 수 있는 호스트 (쉼표 구분) |
+| `IFA_SOM_VISION_CMD` | 없음 | 기본 OCR·아이콘 탐지 대신 쓸 셸 명령 |
+| `IFA_APPLE_VISION_TIMEOUT_MS` | `2500` | Apple Vision OCR이 다음 방식으로 넘어가기 전 대기 |
+| `IFA_DISABLE_APPLE_VISION` | 없음 | `1`이면 Apple Vision OCR 건너뜀 |
+| `PYTHON_BIN` | `python3` | SoM 렌더러와 비전 사이드카를 돌리는 Python |
+| `XDG_CACHE_HOME` | `~/.cache` | 캐시 위치. 빌드한 Apple Vision 도우미가 그 아래 `ifa-som`에 들어갑니다 |
+
+다른 기기(LAN, Tailscale)에서 부르려면 `APP_API_HOST=0.0.0.0`으로 띄웁니다. 서버는 암호화 없는 HTTP라 토큰이 평문으로 오가므로, 다른 기기에서는 Tailscale처럼 암호화된 경로로 부릅니다.
 
 터미널 2 — 호출: 아래 curl 예제를 실행하기 전에 이 터미널에서도 터미널 1과 같은 값으로 `APP_API_TOKEN`을 export합니다. 사람 승인용 비밀값은 이 터미널에 export하지 않습니다.
 
@@ -291,33 +311,7 @@ node --test app-api/test/*.test.mjs
 
 ---
 
-## 8. 환경변수
-
-app-api가 읽는 환경변수 전부입니다. 코드에서는 `lib/settings.mjs`만 읽고, 대기·타임아웃 한도(최대 대기 120초, 기본 대기 30초 등)도 같은 파일의 `LIMITS`에 있습니다.
-
-| 변수 | 기본값 | 바꾸는 것 |
-| --- | --- | --- |
-| `APP_API_TOKEN` | 없음 (서버 필수) | 모든 HTTP 요청에 필요한 Bearer 토큰. `fleet-cli.mjs`는 `--server`로 보낼 때 씁니다 |
-| `APP_API_CONFIRM_TOKEN` | 없음 (서버 필수) | 사람이 `/confirm`에 보내는 `X-Confirm-Token` |
-| `APP_API_HOST` | `127.0.0.1` | 서버가 듣는 주소이자 허용하는 `Host` |
-| `APP_API_PORT` | `8787` | 서버 포트 |
-| `APP_API_SERVER` | 없음 | `fleet-cli.mjs`가 폰을 직접 다루지 않고 부를 실행 중인 서버 주소 |
-| `APP_API_AI_FALLBACK_CMD` | 없음 | 레시피 실패 또는 `/ask`에 쓰는 AI fallback 셸 명령 |
-| `IFA_BIN` | `ifa` | `ifa` 실행 파일 경로 |
-| `IFA_FLEET_STATE_DIR` | `~/.local/state/ifa/fleet` | 플릿 작업과 폰별 로그 폴더 |
-| `IFA_FLEET_ALLOW_INLINE_CODE` | 없음 | `1`이면 플릿 작업에 인라인 스크립트 코드 허용 |
-| `IFA_FLEET_GATEWAY_HOSTS` | 없음 | 플릿 게이트웨이 URL이 가리킬 수 있는 호스트 (쉼표 구분) |
-| `IFA_SOM_VISION_CMD` | 없음 | 기본 OCR·아이콘 탐지 대신 쓸 셸 명령 |
-| `IFA_APPLE_VISION_TIMEOUT_MS` | `2500` | Apple Vision OCR이 다음 방식으로 넘어가기 전 대기 |
-| `IFA_DISABLE_APPLE_VISION` | 없음 | `1`이면 Apple Vision OCR 건너뜀 |
-| `IFA_PADDLE_OCR_LANG` | `korean` | 비전 사이드카가 PaddleOCR에 쓰는 언어 |
-| `TESSERACT_BIN` | 없음 (`PATH`에서 찾음) | 비전 사이드카가 실행하는 tesseract 경로 |
-| `PYTHON_BIN` | `python3` | SoM 렌더러와 비전 사이드카용 Python |
-| `XDG_CACHE_HOME` | `~/.cache` | 캐시 위치. 빌드한 Apple Vision 도우미가 그 아래 `ifa-som`에 들어갑니다 |
-
----
-
-## 9. 모듈 지도
+## 8. 모듈 지도
 
 위 층이 아래 층을 가져다 쓰고, 아래 층은 위 층을 가져오지 않습니다. 같은 층끼리는 순환 없이 쓸 수 있습니다. `test/structure.test.mjs`가 이 규칙과 이 표, 환경변수 표, MCP 툴 이름을 코드와 맞춰 봅니다.
 

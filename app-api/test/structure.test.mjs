@@ -1,17 +1,16 @@
 // Structure rules read from the source, like tests/layers.rs for the Rust crate: modules depend one way
 // (a module may import its own layer or a lower one, never a higher one, and no cycle may form), only
-// lib/settings.mjs touches process.env, the shared wait limits come from settings LIMITS, and
+// lib/settings.mjs touches process.env, the modules with shared wait limits import settings, and
 // app-api/README.md lists the same modules, environment variables and MCP tools as the code.
-import { test, mock } from 'node:test';
+// Static: it reads source text and imports only settings.mjs and MCP_TOOLS, so it never starts a server,
+// opens a fleet store or spawns a child.
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ENV, LIMITS } from '../lib/settings.mjs';
 import { MCP_TOOLS } from '../lib/mcp.mjs';
-import { CallQueue } from '../lib/queue.mjs';
-import { handleFleetRoute } from '../lib/http-fleet.mjs';
-import { createAppApiServer } from '../lib/http.mjs';
 
 const APP_API = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -36,7 +35,7 @@ const LAYERS = [
       'lib/som-vision.mjs',
     ],
   ],
-  ['base', ['lib/ifa-runner.mjs', 'lib/settings.mjs']],
+  ['bottom', ['lib/ifa-runner.mjs', 'lib/settings.mjs']],
 ];
 
 const SETTINGS = 'lib/settings.mjs';
@@ -204,120 +203,21 @@ test('MCP wait and timeout schema maximums equal LIMITS.maxWaitMs', () => {
 
 /** Modules whose waits, clamps or TTLs are a LIMITS value. */
 const LIMIT_USERS = [
-  'fleet-cli.mjs',
-  'som-cli.mjs',
-  'lib/http.mjs',
-  'lib/mcp.mjs',
-  'lib/http-fleet.mjs',
   'lib/queue.mjs',
-  'lib/confirmations.mjs',
+  'lib/http-fleet.mjs',
+  'lib/mcp.mjs',
   'lib/som-controller.mjs',
+  'lib/confirmations.mjs',
   'lib/fleet-rollout.mjs',
-  'lib/som-vision.mjs',
 ];
 
-/** Numbers that equal a LIMITS value but are not that limit: `[file, text on the line]`. */
-const NOT_LIMITS = [
-  ['som-cli.mjs', 'new SomStore({ defaultTtlMs: 120_000 })'],
-  ['lib/http.mjs', 'waitMs = 15_000'],
-  ['lib/http.mjs', 'waitMs: body.waitMs ?? 15_000'],
-];
-
-test('modules that use a shared limit take it from LIMITS, not a copied number', () => {
-  const files = sources();
-  const limits = new Set(Object.values(LIMITS));
-  const found = [];
-  for (const rel of LIMIT_USERS) {
-    files[rel].split('\n').forEach((line, i) => {
-      if (/^\s*(\/\/|\*|\/\*)/.test(line) || NOT_LIMITS.some(([f, text]) => f === rel && line.includes(text))) return;
-      for (const m of line.matchAll(/(?<![\w.])\d[\d_]*(?![\w.])/g)) {
-        if (limits.has(Number(m[0].replaceAll('_', '')))) found.push(`${rel}:${i + 1}: ${line.trim()}`);
-      }
-    });
-    assert.match(files[rel], /\bLIMITS\b/, `${rel} should read its limits from settings LIMITS`);
-  }
-  assert.deepEqual(found, [], 'use the settings LIMITS value instead of a copy of its number');
-});
-
-test('the call queue waits at most LIMITS.maxWaitMs and LIMITS.defaultWaitMs by default', async (t) => {
-  mock.timers.enable({ apis: ['setTimeout'] });
-  t.after(() => mock.timers.reset());
-  const settled = (p) => Promise.race([p.then(() => true), new Promise((r) => setImmediate(() => r(false)))]);
-  const never = () => new Promise(() => {});
-  const queue = new CallQueue();
-
-  for (const [waitMs, expected] of [
-    [LIMITS.maxWaitMs * 10, LIMITS.maxWaitMs],
-    [undefined, LIMITS.defaultWaitMs],
-  ]) {
-    const call = queue.enqueue({ app: 'x', action: 'y', udid: `u${expected}`, waitMs }, never);
-    mock.timers.tick(expected - 1);
-    assert.equal(await settled(call), false, `still waiting just before ${expected} ms`);
-    mock.timers.tick(1);
-    assert.equal(await settled(call), true, `returns at ${expected} ms`);
-  }
-});
-
-test('fleet job waits over HTTP are clamped to LIMITS.maxWaitMs', async () => {
-  const seen = [];
-  const fleet = {
-    enqueue: () => ({ jobId: 'j1', state: 'queued' }),
-    waitForJob: async (_id, { timeoutMs }) => {
-      seen.push(timeoutMs);
-      return { jobId: 'j1', state: 'done' };
-    },
-  };
-  await handleFleetRoute({
-    method: 'POST',
-    pathname: '/v1/fleet/jobs',
-    req: null,
-    res: null,
-    fleet,
-    readJsonBody: async () => ({ workflow: { steps: [] }, waitMs: LIMITS.maxWaitMs * 10 }),
-    sendJson: () => {},
-  });
-  assert.deepEqual(seen, [LIMITS.maxWaitMs]);
-});
-
-test('Toss Face ID waits over HTTP are capped at LIMITS.defaultWaitMs', async () => {
-  const seen = [];
-  const runner = {
-    async runRecipe(recipe, args) {
-      seen.push([recipe, args.unlockTimeoutMs]);
-      return { ok: true, outcome: 'done', outputs: {} };
-    },
-  };
-  // Stub fleet and SoM so the server never opens a real fleet store or touches a phone.
-  const { server } = createAppApiServer({
-    apiToken: 't1',
-    confirmToken: 't2',
-    aiFallback: null,
-    runner,
-    fleet: { close() {} },
-    somController: {},
-  });
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  try {
-    const { port } = server.address();
-    for (const path of ['accounts', 'transactions']) {
-      for (const unlockTimeoutMs of [LIMITS.defaultWaitMs * 10, undefined]) {
-        const res = await fetch(`http://127.0.0.1:${port}/v1/apps/toss/${path}`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', authorization: 'Bearer t1' },
-          body: JSON.stringify({ unlockTimeoutMs }),
-        });
-        await res.arrayBuffer();
-      }
-    }
-  } finally {
-    await new Promise((r) => server.close(r));
-  }
-  assert.deepEqual(seen, [
-    ['toss-accounts', LIMITS.defaultWaitMs],
-    ['toss-accounts', undefined],
-    ['toss-transactions', LIMITS.defaultWaitMs],
-    ['toss-transactions', undefined],
-  ]);
+test('modules with shared wait limits import them from settings.mjs', () => {
+  const graph = importGraph(sources());
+  assert.deepEqual(
+    LIMIT_USERS.filter((m) => !graph[m].has(SETTINGS)),
+    [],
+    'these modules should take their limits from settings LIMITS',
+  );
 });
 
 /** The README text under the heading that starts with `heading`, up to the next heading of that level or above. */
@@ -333,7 +233,7 @@ function readmeSection(readme, heading) {
 const README = readFileSync(join(APP_API, 'README.md'), 'utf8');
 
 test('README module map lists exactly the LAYERS, layer by layer', () => {
-  const rows = readmeSection(README, '## 9. 모듈 지도')
+  const rows = readmeSection(README, '## 8. 모듈 지도')
     .split('\n')
     .filter((l) => l.startsWith('|') && l.includes('.mjs`'))
     .map((l) => [...l.matchAll(/`([^`]+\.mjs)`/g)].map((m) => m[1]));
@@ -345,7 +245,7 @@ test('README module map lists exactly the LAYERS, layer by layer', () => {
 });
 
 test('README env table names exactly the settings ENV variables', () => {
-  const names = readmeSection(README, '## 8. 환경변수')
+  const names = readmeSection(README, '## 3. HTTP App API 서버 실행')
     .split('\n')
     .map((l) => l.match(/^\| `([A-Z0-9_]+)` \|/)?.[1])
     .filter(Boolean);

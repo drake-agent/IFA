@@ -117,7 +117,7 @@ export async function handleFleetRoute({ method, pathname, url, req, res, fleet,
       workflow: body.workflow || body,
       runDoctor: body.runDoctor !== false,
       requireVerify: body.requireVerify === true,
-      timeoutMs: body.timeoutMs ?? LIMITS.canaryTimeoutMs,
+      timeoutMs: body.timeoutMs ?? LIMITS.fleetRunTimeoutMs,
     });
     sendJson(res, out.ok ? 200 : 409, out);
     return true;
@@ -147,7 +147,7 @@ export async function handleFleetRoute({ method, pathname, url, req, res, fleet,
       workflow: body.workflow,
       changes: Array.isArray(body.changes) ? body.changes : [],
       stopOnFail: body.stopOnFail !== false,
-      timeoutMs: body.timeoutMs ?? LIMITS.experimentTimeoutMs,
+      timeoutMs: body.timeoutMs ?? LIMITS.fleetRunTimeoutMs,
     });
     sendJson(res, out.ok ? 200 : 409, out);
     return true;

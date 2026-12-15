@@ -290,7 +290,7 @@ async function main() {
         tag: flags.tag || null,
         workflow,
       });
-      const finalJob = await fleet.waitForJob(job.jobId, { timeoutMs: Number(flags['wait-ms'] || LIMITS.maxWaitMs) });
+      const finalJob = await fleet.waitForJob(job.jobId, { timeoutMs: Number(flags['wait-ms'] || LIMITS.fleetRunTimeoutMs) });
       console.log(JSON.stringify({ ok: finalJob.state === 'done', job: finalJob }, null, 2));
       if (finalJob.state !== 'done') process.exit(1);
       return;
@@ -317,7 +317,7 @@ async function main() {
         skipCanaryDevice: Boolean(flags['skip-canary']),
       });
       const settled = await Promise.all(
-        out.jobs.map((j) => fleet.waitForJob(j.jobId, { timeoutMs: Number(flags['wait-ms'] || LIMITS.maxWaitMs) })),
+        out.jobs.map((j) => fleet.waitForJob(j.jobId, { timeoutMs: Number(flags['wait-ms'] || LIMITS.fleetRunTimeoutMs) })),
       );
       const allOk = settled.every((j) => j.state === 'done');
       console.log(JSON.stringify({ ...out, ok: allOk, results: settled }, null, 2));

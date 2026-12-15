@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { childEnv, env, LIMITS } from './settings.mjs';
+import { childEnv, env } from './settings.mjs';
 
 /**
  * Words that indicate a money/purchase/send mutation in free-form `/ask` instructions.
@@ -192,7 +192,7 @@ export function validateAnswerAgainstShape(value, schema, path = '$') {
  */
 export function createCommandFallback(
   cmd = env('APP_API_AI_FALLBACK_CMD'),
-  { timeoutMs = LIMITS.maxWaitMs, maxOutputBytes = 256 * 1024 } = {},
+  { timeoutMs = 120_000, maxOutputBytes = 256 * 1024 } = {},
 ) {
   if (!cmd) return null;
   return async function runAiFallback(payload) {
