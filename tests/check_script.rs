@@ -130,13 +130,17 @@ fn sorted_checks(calls: &[String]) -> Vec<String> {
     checks
 }
 
-/// A6: the rust target runs the four linux checks with their exact flags, in order.
+/// A6: the rust target runs the four linux checks with their exact flags, in order, and names each in its log.
 #[test]
 fn rust_target_runs_the_four_checks_in_order() {
     let s = Scratch::new();
     let out = s.run(&["rust"], None);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{log}");
     assert_eq!(s.calls(), RUST_STEPS);
+    for step in RUST_STEPS {
+        assert!(log.contains(&format!("+ {step}")), "log does not name `{step}`: {log}");
+    }
 }
 
 /// A8/A9/A12: the app-api target syntax-checks every `.mjs` file one by one, then runs the CI test glob; no cargo.

@@ -11,11 +11,17 @@ usage() {
   exit 2
 }
 
+# Print each check command before it runs, so a CI log shows which check ran.
+step() {
+  echo "+ $*" >&2
+  "$@"
+}
+
 check_rust() {
-  cargo fmt --check
-  cargo clippy --all-targets --locked -- -D warnings
-  cargo nextest run --locked --profile ci
-  cargo test --doc --locked
+  step cargo fmt --check
+  step cargo clippy --all-targets --locked -- -D warnings
+  step cargo nextest run --locked --profile ci
+  step cargo test --doc --locked
 }
 
 check_app_api() {
@@ -31,11 +37,11 @@ check_app_api() {
 
   # The tests start fleet managers; give them a fresh state folder so they never load or run an operator's jobs.
   mkdir "$work/fleet"
-  IFA_FLEET_STATE_DIR="$work/fleet" node --test app-api/test/*.test.mjs
+  step env IFA_FLEET_STATE_DIR="$work/fleet" node --test app-api/test/*.test.mjs
 }
 
 [ $# -le 1 ] || usage
-cd "$(dirname "$0")/.."
+CDPATH= cd -- "$(dirname "$0")/.."
 case "${1:-all}" in
   rust) check_rust ;;
   app-api) check_app_api ;;
