@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { RECIPES_DIR, validateUdid } from './ifa-runner.mjs';
 import { PauseController } from './pause.mjs';
@@ -23,10 +22,9 @@ import {
   validateGatewayUrl,
 } from './fleet-workflow.mjs';
 import { rollout, runCanary, runExperiment } from './fleet-rollout.mjs';
+import { env } from './settings.mjs';
 
 export { BLOCKED_FLEET_RECIPES, computeWorkflowHash, normalizeWorkflow };
-
-const DEFAULT_STATE_DIR = join(homedir(), '.local', 'state', 'ifa', 'fleet');
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
@@ -51,13 +49,13 @@ export class FleetManager {
     this.visionHandler = options.visionHandler || null;
     this.decisionHandler = options.decisionHandler || null;
     this.networkChecker = options.networkChecker || null;
-    this.stateDir = options.stateDir || process.env.IFA_FLEET_STATE_DIR || DEFAULT_STATE_DIR;
+    this.stateDir = options.stateDir || env('IFA_FLEET_STATE_DIR');
     this.maxStoredJobs = options.maxStoredJobs || 1000;
     this.captureScreenshotOnStuck = options.captureScreenshotOnStuck !== false;
 
     // Security policy controls
     this.allowInlineCode =
-      options.allowInlineCode === true || process.env.IFA_FLEET_ALLOW_INLINE_CODE === '1';
+      options.allowInlineCode === true || env('IFA_FLEET_ALLOW_INLINE_CODE') === '1';
     this.allowedRecipes = options.allowedRecipes ? new Set(options.allowedRecipes) : null;
     this.blockedRecipes = new Set([
       ...BLOCKED_FLEET_RECIPES,
@@ -65,8 +63,8 @@ export class FleetManager {
     ]);
     this.allowedGatewayHosts =
       options.allowedGatewayHosts ||
-      (process.env.IFA_FLEET_GATEWAY_HOSTS
-        ? process.env.IFA_FLEET_GATEWAY_HOSTS.split(',').map((s) => s.trim()).filter(Boolean)
+      (env('IFA_FLEET_GATEWAY_HOSTS')
+        ? env('IFA_FLEET_GATEWAY_HOSTS').split(',').map((s) => s.trim()).filter(Boolean)
         : null);
     this.allowGatewayUrls =
       options.allowGatewayUrls === true ||

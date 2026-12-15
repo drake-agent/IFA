@@ -15,6 +15,7 @@ import {
   validateAnswerAgainstShape,
   validateAnswerShapeSchema,
 } from './fallback.mjs';
+import { env, LIMITS } from './settings.mjs';
 
 const SUPPORTED_APPS = new Set(['coupang', 'toss', 'kakao']);
 const MAX_BODY_BYTES = 64 * 1024;
@@ -121,11 +122,11 @@ export function createAppApiServer(options = {}) {
       visionHandler: defaultVisionHandler,
       ...(options.fleetOptions || {}),
     });
-  const apiToken = options.apiToken !== undefined ? options.apiToken : process.env.APP_API_TOKEN || null;
+  const apiToken = options.apiToken !== undefined ? options.apiToken : env('APP_API_TOKEN');
   // Separate human-approval secret for /confirm so an agent holding only APP_API_TOKEN cannot self-approve sends.
   const confirmToken =
-    options.confirmToken !== undefined ? options.confirmToken : process.env.APP_API_CONFIRM_TOKEN || null;
-  const bindHost = String(options.host !== undefined ? options.host : process.env.APP_API_HOST || '').toLowerCase();
+    options.confirmToken !== undefined ? options.confirmToken : env('APP_API_CONFIRM_TOKEN');
+  const bindHost = String(options.host !== undefined ? options.host : env('APP_API_HOST', '')).toLowerCase();
   const bareBind = bindHost.replace(/^\[(.*)\]$/, '$1');
   // Any spelling of the all-zero address (0.0.0.0, ::, 0:0:0:0:0:0:0:0, [::]) is a wildcard bind.
   const wildcardBind = bareBind === '0.0.0.0' || (isIPv6(bareBind) && /^[0:]+$/.test(bareBind));
@@ -560,7 +561,7 @@ export function createAppApiServer(options = {}) {
           () =>
             somController.waitAuth({
               udid,
-              timeoutMs: body.timeoutMs ?? 30_000,
+              timeoutMs: body.timeoutMs ?? LIMITS.defaultWaitMs,
               pollIntervalMs: body.pollIntervalMs ?? 1500,
               som: body.som !== false,
               ocr: body.ocr === true,

@@ -1,13 +1,13 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { env } from './settings.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SWIFT_OCR_SRC = resolve(__dirname, '..', 'som', 'apple-vision-ocr.swift');
 const SIDECAR_SCRIPT = resolve(__dirname, '..', 'som', 'vision_sidecar.py');
-const CACHE_DIR = join(process.env.XDG_CACHE_HOME || join(homedir() || tmpdir(), '.cache'), 'ifa-som');
+const CACHE_DIR = join(env('XDG_CACHE_HOME'), 'ifa-som');
 const SWIFT_OCR_BIN = join(CACHE_DIR, 'apple-vision-ocr');
 
 function execFilePromise(bin, args, { stdinText = null, timeoutMs = 30_000, shell = false } = {}) {
@@ -289,7 +289,7 @@ async function runAppleVisionOcr({ imagePath, screen, icons, timeoutMs }) {
 }
 
 async function runPythonSidecar({ imagePath, screen, ocr, icons, ocrBackend = 'auto', excludeBoxes = [] }) {
-  const pythonBin = process.env.PYTHON_BIN || 'python3';
+  const pythonBin = env('PYTHON_BIN');
   const line = await sendSidecarRequest(
     pythonBin,
     { imagePath, screen, ocr, icons, ocrBackend, excludeBoxes },
@@ -330,8 +330,8 @@ export async function detectVisionElements({
   mode = 'auto',
   ocr = true,
   icons = false,
-  customCmd = process.env.IFA_SOM_VISION_CMD || null,
-  appleVisionTimeoutMs = Number(process.env.IFA_APPLE_VISION_TIMEOUT_MS || 2500),
+  customCmd = env('IFA_SOM_VISION_CMD'),
+  appleVisionTimeoutMs = Number(env('IFA_APPLE_VISION_TIMEOUT_MS')),
 } = {}) {
   if (!imagePath || !existsSync(imagePath) || mode === 'none' || (!ocr && !icons && mode !== 'icons')) {
     return { backend: 'none', ocrBackend: 'none', iconBackend: 'none', detections: [] };
@@ -360,7 +360,7 @@ export async function detectVisionElements({
     mode === 'auto' &&
     wantOcr &&
     process.platform === 'darwin' &&
-    process.env.IFA_DISABLE_APPLE_VISION !== '1' &&
+    env('IFA_DISABLE_APPLE_VISION') !== '1' &&
     Date.now() >= appleVisionUnavailableUntil
   ) {
     try {

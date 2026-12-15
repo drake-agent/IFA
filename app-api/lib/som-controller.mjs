@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { buildSomMarks, SomStore } from './som.mjs';
 import { renderSomImage } from './som-render.mjs';
 import { detectVisionElements } from './som-vision.mjs';
+import { LIMITS } from './settings.mjs';
 
 const AUTH_SCREEN_RE = /(face\s*id|touch\s*id|얼굴이\s*인식되지|암호\s*입력|비밀번호\s*입력|잠금\s*해제|인증\s*필요|passcode|unlock\s+iphone|localauthentication)/i;
 
@@ -391,14 +392,14 @@ export class SomController {
 
   async waitAuth({
     udid = null,
-    timeoutMs = 30_000,
+    timeoutMs = LIMITS.defaultWaitMs,
     pollIntervalMs = 1500,
     som = true,
     ocr = false,
     icons = false,
     includeImage = false,
   } = {}) {
-    const deadline = Date.now() + Math.max(500, Math.min(120_000, Number(timeoutMs) || 30_000));
+    const deadline = Date.now() + Math.max(500, Math.min(LIMITS.maxWaitMs, Number(timeoutMs) || LIMITS.defaultWaitMs));
     const started = Date.now();
 
     while (Date.now() <= deadline) {
