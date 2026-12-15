@@ -23,7 +23,10 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     steps:
+      # Depth 2: the baselines check compares with HEAD^1, a pull request's target tip.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -34,6 +37,7 @@ jobs:
       - run: scripts/check.sh rust
       - uses: taiki-e/install-action@cargo-machete
       - run: scripts/check.sh deps
+      - run: scripts/check.sh baselines
 
   # windows runs its narrower test scope inline, not through scripts/check.sh.
   windows:

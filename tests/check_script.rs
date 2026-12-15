@@ -166,6 +166,50 @@ fn deps_target_runs_cargo_machete_only() {
     assert!(!s.run(&["deps"], Some("cargo machete")).status.success());
 }
 
+fn git(root: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(root)
+        .args(["-c", "user.name=check", "-c", "user.email=check@example.invalid", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// The baselines target lets a dead-code baseline only shrink against the base revision: an added line or a
+/// one-for-one swap fails and is named, a removed line or a comment change passes, a baseline the base lacks is
+/// being seeded and passes, and a base that does not resolve fails.
+#[test]
+fn baselines_target_lets_the_dead_code_baselines_only_shrink() {
+    let s = Scratch::new();
+    let root = s.root();
+    let base_text = "# header\nsrc/a.rs one\nsrc/a.rs two\n";
+    fs::write(root.join("dead-pub-baseline.txt"), base_text).unwrap();
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "dead-pub-baseline.txt"]);
+    git(&root, &["commit", "-qm", "base"]);
+    fs::write(root.join("app-api/test/dead-exports-baseline.txt"), "lib/x.mjs seeded\n").unwrap();
+    let run = |pub_text: &str, base: &str| {
+        fs::write(root.join("dead-pub-baseline.txt"), pub_text).unwrap();
+        let mut cmd = s.command(&root.join("scripts/check.sh"), None);
+        let out = cmd.env("BASELINE_BASE", base).arg("baselines").output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    for shrunk in [base_text, "# new header\nsrc/a.rs  two\n", ""] {
+        let (ok, log) = run(shrunk, "HEAD");
+        assert!(ok, "{shrunk:?}: {log}");
+    }
+    for grown in ["src/a.rs one\nsrc/a.rs two\nsrc/b.rs three\n", "src/a.rs one\nsrc/b.rs three\n"] {
+        let (ok, log) = run(grown, "HEAD");
+        assert!(!ok, "{grown:?}: {log}");
+        assert!(log.contains("dead-pub-baseline.txt only shrinks") && log.contains("  src/b.rs three"), "{log}");
+        assert!(!log.contains("seeded"), "{log}");
+    }
+    let (ok, log) = run(base_text, "no-such-rev");
+    assert!(!ok && log.contains("does not resolve"), "{log}");
+    assert!(s.calls().is_empty(), "{:?}", s.calls());
+}
+
 /// A12: an unknown target or an extra argument prints usage, exits non-zero and runs nothing.
 #[test]
 fn unknown_target_prints_usage_and_runs_nothing() {
@@ -273,14 +317,18 @@ fn linux_and_macos_jobs_run_the_rust_target() {
     }
 }
 
-/// Only the linux job installs cargo-machete and runs the deps target, after the rust target.
+/// Only the linux job installs cargo-machete and runs the deps target, after the rust target, then the baselines
+/// target on a checkout deep enough to hold HEAD^1.
 #[test]
-fn only_the_linux_job_runs_the_deps_target() {
+fn only_the_linux_job_runs_the_deps_and_baselines_targets() {
     let j = job("linux");
+    assert!(j.contains("actions/checkout@v4\n        with:\n          fetch-depth: 2"));
     assert!(before(&j, "run: scripts/check.sh rust", "taiki-e/install-action@cargo-machete"));
     assert!(before(&j, "taiki-e/install-action@cargo-machete", "run: scripts/check.sh deps"));
+    assert!(j.contains("run: scripts/check.sh baselines"));
     for name in ["windows", "macos", "app-api"] {
         assert!(!job(name).contains("scripts/check.sh deps"), "{name}");
+        assert!(!job(name).contains("scripts/check.sh baselines"), "{name}");
     }
 }
 
