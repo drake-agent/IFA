@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { FleetManager } from '../lib/fleet.mjs';
+import { JOB_TRANSITIONS, TERMINAL, setJobState } from '../lib/fleet-job-state.mjs';
 import { createAppApiServer } from '../lib/http.mjs';
 import { createAppApiMcpHandler } from '../lib/mcp.mjs';
 
@@ -805,5 +806,43 @@ test('canary hash binds checkNetwork policy, rollout deduplicates alias/UDID and
     assert.equal(rVis.error.code, 'vision_handler_not_configured');
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('fleet job moves follow JOB_TRANSITIONS: every row succeeds, every other move throws', () => {
+  for (const { from, to, why } of JOB_TRANSITIONS) {
+    const job = { state: from };
+    setJobState(job, to, why);
+    assert.equal(job.state, to, `${from} -> ${to} (${why})`);
+  }
+  const states = new Set(JOB_TRANSITIONS.flatMap(({ from, to }) => [from, to]));
+  for (const from of [...states, 'cancelled']) {
+    for (const to of [...states, 'cancelled']) {
+      if (JOB_TRANSITIONS.some((r) => r.from === from && r.to === to)) continue;
+      const job = { state: from };
+      assert.throws(() => setJobState(job, to, 'test'), (err) => err.message.includes(`${from} -> ${to}`));
+      assert.equal(job.state, from);
+    }
+  }
+  for (const [from, to] of [['done', 'running'], ['failed', 'queued'], ['queued', 'done']]) {
+    assert.throws(() => setJobState({ state: from }, to, 'test'));
+  }
+});
+
+test('fleet job lifecycle: every state is reachable from queued and TERMINAL is {done, failed}', () => {
+  for (const { from } of JOB_TRANSITIONS) {
+    assert.ok(from === 'queued' || JOB_TRANSITIONS.some((r) => r.to === from), `${from} has no inbound row`);
+  }
+  assert.deepEqual([...TERMINAL].sort(), ['done', 'failed']);
+  assert.ok(Object.isFrozen(TERMINAL));
+});
+
+test('fleet job state is only written by setJobState and no cancelled state remains', () => {
+  for (const name of ['fleet.mjs', 'fleet-job-state.mjs']) {
+    const src = readFileSync(resolve(__dirname, '..', 'lib', name), 'utf8');
+    assert.doesNotMatch(src, /cancelled/, `${name} mentions cancelled`);
+    const writes = src.split('\n').filter((line) => /\.state\s*=[^=]/.test(line));
+    const allowed = name === 'fleet-job-state.mjs' ? ['  job.state = next;'] : [];
+    assert.deepEqual(writes, allowed, `${name} writes job state outside setJobState`);
   }
 });

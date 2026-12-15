@@ -25,6 +25,7 @@ const LAYERS = [
       'lib/fleet-rollout.mjs',
       'lib/fleet-workflow.mjs',
       'lib/fleet-store.mjs',
+      'lib/fleet-job-state.mjs',
       'lib/queue.mjs',
       'lib/confirmations.mjs',
       'lib/pause.mjs',
