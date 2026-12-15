@@ -35,10 +35,6 @@ pub const POLL: Duration = Duration::from_millis(500);
 const DRAFT: &str = "draft";
 const CLAIM: &str = "claim";
 const HIDDEN: &str = "hidden";
-/// Ends a draft's name line once `stop` (or recovery) chose that name to
-/// publish under: only then is a target of that name holding the same text
-/// this draft's own earlier publish.
-const PUBLISHING: &str = "\tpublish";
 
 struct Live {
     /// The name given at `start`, if any.
@@ -64,8 +60,9 @@ struct Live {
     fresh: bool,
     /// A different screen seen once, waiting for a second look.
     candidate: Option<Screen>,
-    /// Every settled screen's title, for the description.
-    trail: Vec<String>,
+    /// Every settled screen's title, for the description (`None`: the
+    /// phone showed none).
+    trail: Vec<Option<String>>,
     seen_apps: Vec<String>,
     /// The watch list: field values seen in any reading (§1.7). A phone
     /// string holding one is never written.
@@ -87,7 +84,7 @@ impl Live {
             entered: first.clone(),
             fresh: false,
             candidate: None,
-            trail: vec![infer::screen_name(&first)],
+            trail: vec![infer::screen_title(&first)],
             seen_apps: Vec::new(),
             watch: Vec::new(),
             steps: Vec::new(),
@@ -140,7 +137,7 @@ impl Live {
             self.seen_apps.push(app.clone());
         }
         infer::push(&mut self.steps, step);
-        let name = infer::screen_name(&now);
+        let name = infer::screen_title(&now);
         if self.trail.last() != Some(&name) {
             self.trail.push(name);
         }
@@ -160,11 +157,12 @@ impl Live {
         let mut strings: Vec<String> = steps.iter().flat_map(Step::phone_strings).map(String::from).collect();
         let mut trail = Vec::new();
         for n in &self.trail {
-            if infer::shows(n, &self.watch) {
-                trail.push("?");
-            } else {
-                trail.push(n.as_str());
-                strings.push(n.clone());
+            match n {
+                Some(n) if !infer::shows(n, &self.watch) => {
+                    trail.push(n.as_str());
+                    strings.push(n.clone());
+                }
+                _ => trail.push(infer::UNTITLED),
             }
         }
         let trail = trail.join(" › ");
@@ -305,7 +303,7 @@ impl Slot {
             .map_err(|e| write_failed(&self.drafts, &e))?;
         let draft = new_draft(&self.drafts, &self.key).map_err(|e| write_failed(&self.drafts, &e))?;
         let live = Live::new(name, dir, draft, first.screen);
-        let shown = live.trail[0].clone();
+        let shown = live.trail[0].clone().unwrap_or_else(|| infer::UNTITLED.into());
         self.live = Some(live);
         if self.write(&[], None).is_none() {
             // Nothing was recorded: the failure is this call's answer.
@@ -374,7 +372,7 @@ impl Slot {
         };
         let live = self.live.as_ref().expect("a live recording");
         let text = draft_text(&live.written).to_string();
-        let published = match publish_new(&live.dir, &name, &text) {
+        let published = match publish_new(&live.dir, &name, &text, &id_of(&live.draft)) {
             Ok(p) => p,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(taken(&live.dir, &name)),
             Err(e) => {
@@ -385,12 +383,14 @@ impl Slot {
             }
         };
         let draft = self.live.take().expect("a live recording").draft;
-        // The draft goes only once the published file is durable; a draft
-        // left is found by recovery next to the same text and only removed.
-        if published.durable
-            && let Err(e) = std::fs::remove_file(&draft).and_then(|()| crate::paths::sync_dir(&self.drafts))
-        {
-            crate::log::line(&format!("the published recording's draft stays: {}: {e}", draft.display()));
+        // The draft goes only once the published file is durable, and the
+        // recording's link only once the draft is gone: a draft left is
+        // found by recovery as published through that link, and only removed.
+        if published.durable {
+            match std::fs::remove_file(&draft).and_then(|()| crate::paths::sync_dir(&self.drafts)) {
+                Ok(()) => published.done(),
+                Err(e) => crate::log::line(&format!("the published recording's draft stays: {}: {e}", draft.display())),
+            }
         }
         let path = published.path;
         Ok(Saved { path, name, known: counts.known, unknown: counts.unknown, skipped: counts.skipped })
@@ -405,8 +405,7 @@ impl Slot {
         let live = self.live.as_mut().expect("a live recording");
         let (text, counts, strings) = live.render(apps);
         let name = final_name.or(live.name.as_deref()).unwrap_or("");
-        let mark = if final_name.is_some() { PUBLISHING } else { "" };
-        let content = format!("{name}{mark}\n{text}");
+        let content = format!("{name}\n{text}");
         if content == live.written {
             live.watched = live.watch.len();
             live.strings = strings;
@@ -513,10 +512,22 @@ fn next_order() -> u64 {
 }
 
 /// A new empty private draft `<drafts>/<key>.<20-digit order>-<32 hex>.draft`,
-/// never one that exists.
+/// never one that exists. Its order is above every pending file of that
+/// phone (its daemon holds the phone's lock), so a clock set back between
+/// daemon runs never sorts a later recording first.
 fn new_draft(drafts: &Path, key: &str) -> std::io::Result<PathBuf> {
+    let floor = std::fs::read_dir(drafts)?
+        .flatten()
+        .filter_map(|e| {
+            let file = e.file_name().to_string_lossy().to_string();
+            let (stem, _) = draft_file(&file, key)?;
+            order_of(stem)?.checked_add(1)
+        })
+        .max()
+        .unwrap_or(0);
     for _ in 0..100 {
-        let path = drafts.join(format!("{key}.{:020}-{}.{DRAFT}", next_order(), crate::paths::hex32()));
+        let order = next_order().max(floor);
+        let path = drafts.join(format!("{key}.{order:020}-{}.{DRAFT}", crate::paths::hex32()));
         match crate::paths::create_private_new(&path) {
             Ok(_) => return Ok(path),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -541,6 +552,19 @@ fn draft_file<'a>(file: &'a str, key: &str) -> Option<(&'a str, &'a str)> {
     ok.then_some((stem, ext))
 }
 
+/// A draft stem's order (`<key>.<order>-<hex>`).
+fn order_of(stem: &str) -> Option<u64> {
+    stem.split_once('.')?.1.split_once('-')?.0.parse().ok()
+}
+
+/// The recording a draft file belongs to: the 32 hex of its name.
+fn id_of(draft: &Path) -> String {
+    let stem = draft.file_stem().unwrap_or_default().to_string_lossy();
+    let id = stem.rsplit_once('-').map_or("", |(_, hex)| hex).to_string();
+    assert_eq!(id.len(), 32, "a draft name ends in 32 hex: {}", draft.display());
+    id
+}
+
 /// The script part of a draft (after its name line).
 fn draft_text(content: &str) -> &str {
     content.split_once('\n').map_or("", |(_, text)| text)
@@ -559,9 +583,8 @@ fn remove_if_there(path: &Path) -> std::io::Result<()> {
 /// exactly as that phone's drafts are touched. A recording with a
 /// `.hidden` file, or an empty draft, is removed and never published; any
 /// other is first taken out of its place (a claim), then published under
-/// its name if free, else a free one, and removed. A target already
-/// holding the same text counts as published only when this draft chose
-/// that name to publish under. Each recording is reported: published,
+/// its name if free, else a free one, and removed. A target that is its
+/// own earlier publish (see [`publish_new`]) is only reported. Each recording is reported: published,
 /// removed, or kept with its error. Run once at the start of the phone's
 /// daemon, before it takes any command.
 pub fn recover(udid: &str, drafts: &Path, scripts: &Path) -> Vec<Recovered> {
@@ -619,6 +642,9 @@ fn recover_one(drafts: &Path, scripts: &Path, stem: &str, exts: &[String]) -> Re
     match r {
         Ok(Some(p)) => {
             crate::log::line(&format!("a recording left behind was saved: {}", p.path.display()));
+            if p.durable {
+                p.done();
+            }
             Recovered::published(p.path)
         }
         Ok(None) => Recovered::removed(claim),
@@ -629,70 +655,84 @@ fn recover_one(drafts: &Path, scripts: &Path, stem: &str, exts: &[String]) -> Re
     }
 }
 
-/// Publish one claimed draft; `None` when it held no script. A target of
-/// the name it chose to publish under that already holds its exact text
-/// was published before: reported as that path, nothing new is written.
+/// Publish one claimed draft; `None` when it held no script. Its own
+/// earlier publish (cut short before the claim went) is found by
+/// [`publish_new`] and reported as that path, nothing new written.
 fn publish_claim(claim: &Path, scripts: &Path) -> std::io::Result<Option<Published>> {
     let content = std::fs::read_to_string(claim)?;
     let (head, text) = content.split_once('\n').unwrap_or(("", ""));
     if text.is_empty() {
         return Ok(None);
     }
-    let (mut name, mut own) = match head.strip_suffix(PUBLISHING) {
-        Some(n) => (n.to_string(), true),
-        None => (head.to_string(), false),
-    };
+    let id = id_of(claim);
+    let mut name = head.to_string();
     for _ in 0..100 {
         if !name.is_empty() {
-            let target = script_path(scripts, &name);
-            if own && std::fs::read(&target).is_ok_and(|now| now == text.as_bytes()) {
-                // Published before; the claim goes only once that file's
-                // folder is synced.
-                let durable = crate::paths::sync_dir(scripts).is_ok();
-                return Ok(Some(Published { path: target, durable }));
-            }
-            match publish_new(scripts, &name, text) {
+            match publish_new(scripts, &name, text, &id) {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 other => return other.map(Some),
             }
         }
         // A new name is written into the claim before it is used, so a
-        // recovery cut short finds it there and never publishes twice.
+        // recovery cut short tries that name again and finds its publish.
         name = free_name(scripts);
-        own = true;
-        crate::paths::write_atomic_private(claim, format!("{name}{PUBLISHING}\n{text}").as_bytes())?;
+        crate::paths::write_atomic_private(claim, format!("{name}\n{text}").as_bytes())?;
         crate::paths::sync_dir(claim.parent().unwrap_or(Path::new(".")))?;
     }
     Err(std::io::Error::other("no free name for the script"))
 }
 
-/// A script put in the scripts folder: where, and whether its folder sync
-/// finished (only then may its draft go).
+/// A script put in the scripts folder: where, whether its folder sync
+/// finished (only then may its draft go), and the recording's link to it.
 struct Published {
     path: PathBuf,
     durable: bool,
+    link: PathBuf,
 }
 
-/// Put `text` at `<dir>/<name>.js` as a new private file, never over
-/// anything there (`AlreadyExists`): a scripts folder made here is synced
-/// into its parent first (a failure refuses the publish); then a private
-/// temp file of a short fixed length name in `dir`, synced, linked or
-/// renamed to the target without replacing, then the folder synced. Once
-/// the target is there it is published, even when that last sync fails.
-fn publish_new(dir: &Path, name: &str, text: &str) -> std::io::Result<Published> {
+impl Published {
+    /// The draft is gone: the recording's link to its script goes too.
+    fn done(&self) {
+        if let Err(e) = remove_if_there(&self.link)
+            .and_then(|()| crate::paths::sync_dir(self.link.parent().unwrap_or(Path::new("."))))
+        {
+            crate::log::line(&format!("a published script's link stays: {}: {e}", self.link.display()));
+        }
+    }
+}
+
+/// Put `text` at `<dir>/<name>.js` as a new private file for recording
+/// `id`, never over anything there (`AlreadyExists`). The recording's link
+/// `<dir>/.rec-<id>.tmp` is written private and synced, then hard-linked to
+/// the target without replacing, and stays until [`Published::done`]: a
+/// target that is that same file is this recording's own publish, cut short
+/// before its draft went, and is only reported. A scripts folder made here
+/// is synced into its parent first (a failure refuses the publish); the
+/// folder is synced after the link. Once the target is there it is
+/// published, even when that last sync fails. Where hard links are not
+/// supported the link is renamed to the target instead.
+fn publish_new(dir: &Path, name: &str, text: &str, id: &str) -> std::io::Result<Published> {
     let target = script_path(dir, name);
     crate::paths::create_dir_synced(dir)?;
-    let tmp = dir.join(format!(".rec-{}.tmp", crate::paths::hex32()));
-    let result = (|| {
-        let mut f = crate::paths::create_private_new(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-        drop(f);
-        crate::paths::set_mode(&tmp, 0o600)?;
-        crate::video::mp4::publish(&tmp, &target)
-    })();
-    let _ = std::fs::remove_file(&tmp);
-    result?;
+    let link = dir.join(format!(".rec-{id}.tmp"));
+    if !same_file(&link, &target) {
+        remove_if_there(&link)?;
+        let result = (|| {
+            let mut f = crate::paths::create_private_new(&link)?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            crate::paths::set_mode(&link, 0o600)?;
+            match std::fs::hard_link(&link, &target) {
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => crate::video::mp4::publish(&link, &target),
+                other => other,
+            }
+        })();
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(&link);
+            return Err(e);
+        }
+    }
     let durable = match crate::paths::sync_dir(dir) {
         Ok(()) => true,
         Err(e) => {
@@ -700,7 +740,23 @@ fn publish_new(dir: &Path, name: &str, text: &str) -> std::io::Result<Published>
             false
         }
     };
-    Ok(Published { path: target, durable })
+    Ok(Published { path: target, durable, link })
+}
+
+/// Whether `a` and `b` are one file (Windows: the same bytes).
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+            (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        matches!((std::fs::read(a), std::fs::read(b)), (Ok(x), Ok(y)) if x == y)
+    }
 }
 
 fn write_failed(path: &Path, e: &std::io::Error) -> Fail {

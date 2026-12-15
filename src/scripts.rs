@@ -186,9 +186,11 @@ fn new_name(name: &str) -> Res<String> {
     Ok(name.to_string())
 }
 
-/// The `record_script` command: its script goes to the personal folder.
+/// The `record_script` command: its script goes to the context's scripts
+/// folder (the personal folder).
 pub async fn record(ctx: &mut Ctx, args: Value) -> Res<Fields> {
-    record_in(ctx, args, &personal_dir()).await
+    let dir = ctx.scripts.clone();
+    record_in(ctx, args, &dir).await
 }
 
 pub(crate) async fn record_in(ctx: &mut Ctx, args: Value, dir: &Path) -> Res<Fields> {

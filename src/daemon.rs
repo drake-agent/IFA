@@ -5,6 +5,7 @@
 mod calls;
 mod view;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -66,12 +67,31 @@ struct State {
     recovered: Vec<crate::record::script::Recovered>,
 }
 
+/// Makes the phone link of a daemon's context.
+pub(crate) type LinkMaker = Box<dyn Fn(&str, Arc<Config>) -> Box<dyn crate::model::link::Link> + Send + Sync>;
+
+/// What one daemon runs with (tests pass a fake phone and their own folders).
+pub(crate) struct Setup {
+    pub udid: String,
+    /// Holds the lock, socket and pid files.
+    pub state: PathBuf,
+    /// Script-recording drafts.
+    pub drafts: PathBuf,
+    /// Where `record_script` publishes.
+    pub scripts: PathBuf,
+    pub config: Arc<Config>,
+    pub link: LinkMaker,
+}
+
 struct Daemon {
     udid: String,
     stamp: String,
     config: Arc<Config>,
     debug: bool,
     ep: Endpoint,
+    drafts: PathBuf,
+    scripts: PathBuf,
+    link: LinkMaker,
     state: Mutex<State>,
     last: std::sync::Mutex<Instant>,
     exit: Notify,
@@ -108,7 +128,24 @@ async fn run(udid: &str) -> Result<(), String> {
         .with_writer(std::io::stderr)
         .try_init();
 
-    let dir = crate::paths::ensure_state_dir().map_err(|e| format!("{}: {e}", crate::paths::state_dir().display()))?;
+    let state =
+        crate::paths::ensure_state_dir().map_err(|e| format!("{}: {e}", crate::paths::state_dir().display()))?;
+    let config = Arc::new(Config::load()?);
+    serve_phone(Setup {
+        udid: udid.to_string(),
+        state,
+        drafts: crate::paths::record_script_dir(),
+        scripts: crate::paths::scripts_dir(),
+        config,
+        link: Box::new(real_link),
+    })
+    .await
+}
+
+/// Serve one phone until the daemon is stopped or idle.
+pub(crate) async fn serve_phone(setup: Setup) -> Result<(), String> {
+    let Setup { udid, state: dir, drafts, scripts, config, link } = setup;
+    let udid = udid.as_str();
     // Held for the daemon's life: one daemon per phone owns its socket and
     // its script-recording draft.
     let _lock = lock_phone(&dir, udid).await?;
@@ -116,15 +153,13 @@ async fn run(udid: &str) -> Result<(), String> {
     if crate::client::connect(&ep).await.is_ok() {
         return Err(format!("a daemon for {udid} is already running"));
     }
-    let config = Arc::new(Config::load()?);
     let listener = bind(&ep)?;
     let _ = std::fs::write(&ep.pid, std::process::id().to_string());
     let stamp = crate::build::stamp();
     log::line(&format!("daemon for {udid} listening, build {stamp}"));
     // A script recording an earlier daemon left behind is published before
     // any command is taken (scripting.md §1.7).
-    let recovered =
-        crate::record::script::recover(udid, &crate::paths::record_script_dir(), &crate::paths::scripts_dir());
+    let recovered = crate::record::script::recover(udid, &drafts, &scripts);
 
     let daemon = Arc::new(Daemon {
         udid: udid.to_string(),
@@ -132,6 +167,9 @@ async fn run(udid: &str) -> Result<(), String> {
         config,
         debug: crate::env::debug(),
         ep,
+        drafts,
+        scripts,
+        link,
         state: Mutex::new(State { ctx: None, recovered }),
         last: std::sync::Mutex::new(Instant::now()),
         exit: Notify::new(),
@@ -363,9 +401,11 @@ fn ms(since: Instant) -> u64 {
 fn ctx_of<'a>(daemon: &Daemon, state: &'a mut State) -> &'a mut Ctx {
     let recovered = &mut state.recovered;
     state.ctx.get_or_insert_with(|| {
-        let link = real_link(&daemon.udid, daemon.config.clone());
+        let link = (daemon.link)(&daemon.udid, daemon.config.clone());
         let session = crate::device::session::Session::new(link, daemon.config.clone());
         let mut ctx = Ctx::new(daemon.udid.clone(), daemon.config.clone(), session);
+        ctx.script_recorder = crate::record::script::Slot::new(&daemon.udid, daemon.drafts.clone());
+        ctx.scripts = daemon.scripts.clone();
         ctx.script_recorder.add_recovered(std::mem::take(recovered));
         ctx
     })

@@ -206,12 +206,13 @@ A person shows a flow once on the phone; ifa saves it as a saved script (§1.6) 
   is recorded. Drafts left by earlier recordings never block a `start`. Files of the old fixed names
   (`<udid>.draft`, `<udid>.hidden`) are left untouched.
 - **One publish at `stop`.** `ifa record-script stop [--name <name>]` / `{action: "stop", name?}`: one last reading,
-  launches by bundle id, the final draft written (its first line now marked with the name it publishes under), then
+  launches by bundle id, the final draft written (its first line now the name it publishes under), then
   the script is published once as `<config dir>/scripts/<name>.js` (the daemon's config dir; the name `--name`, else
-  `start`'s, else `recorded-<YYYYMMDDTHHMMSSmmmZ>` with `-2`, `-3`… if taken): a 0600 temp file of a short
-  fixed-length name in the scripts folder, linked or renamed to the target without replacing anything, the folder
-  synced, then the draft removed (kept when that sync fails: the file is published all the same, and recovery removes
-  the draft next to the same text). A scripts folder the publish creates is synced into its parent first, and a
+  `start`'s, else `recorded-<YYYYMMDDTHHMMSSmmmZ>` with `-2`, `-3`… if taken): the recording's own 0600 link
+  file `.rec-<32 hex of its draft name>.tmp` in the scripts folder, hard-linked (else renamed) to the target without
+  replacing anything, the folder synced, then the draft removed, then that link file (the draft is kept when the
+  folder sync fails: the file is published all the same, and recovery finds it through the link file and only removes
+  the draft). A scripts folder the publish creates is synced into its parent first, and a
   failure there refuses the publish. The answer is `{path, name, known_steps, unknown_steps, skipped_steps}`; exactly
   one file is left, under that name, and no draft. A name already used by a
   file (also one written there by someone else during the recording) → `not_sent` `write_failed` (`path` = that file):
@@ -225,9 +226,11 @@ A person shows a flow once on the phone; ifa saves it as a saved script (§1.6) 
   exactly as its drafts, one recording at a time in start order. A recording with a `.hidden` file, or an empty draft,
   is removed and never published. Any other is first taken out of its place (renamed to a `.claim` beside it), then
   published under its start name when free, else a `recorded-…` name, then removed; a `recorded-…` name is written into
-  the claim (marked as chosen) before it is used. A target already holding the draft's exact text counts as published
-  (so only the draft is removed, never a second copy) only when the draft's first line marks that name as the one it
-  chose to publish under; the claim goes only once the scripts folder is synced. Another recording's files are never
+  the claim before it is used. A target that is the same file as the recording's own link file is its own earlier
+  publish (so only the claim is removed, never a second copy); a target holding the same text from any other
+  recording is taken, and a free name is used. The claim goes only once the scripts folder is synced, and the link file
+  only after the claim. New drafts take an order above every pending draft of the phone, so recordings are recovered
+  in start order even when the clock was set back between daemon runs. Another recording's files are never
   touched. The daemon holds `<state dir>/<key>.lock` for its life, so one daemon per phone recovers and records. A
   draft that cannot be handled stays in the state folder. The next `record_script` call on that phone (whatever it
   answers) carries `recovered: [...]` once, one entry per recording: `{path}` (the published file),

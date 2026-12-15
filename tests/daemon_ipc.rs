@@ -261,30 +261,4 @@ fn udid_spellings_reach_one_daemon() {
     }
     assert!(on_disk.iter().all(|n| n.starts_with("fake-0001.")), "{on_disk:?}");
     sb.stop();
-
-    // A recording the CLI started is the one MCP's status shows.
-    let sb = Sandbox::new();
-    let recording = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let seen = recording.clone();
-    let _daemon = sb.fake_daemon(move |req| {
-        use std::sync::atomic::Ordering::SeqCst;
-        if req["cmd"] != "record_script" {
-            return None;
-        }
-        if req["args"]["action"] == "start" {
-            seen.store(true, SeqCst);
-            return Some(r#"{"ok":true,"state":"recording","name":"r5","screen":"설정","elapsed_ms":1}"#.into());
-        }
-        Some(if seen.load(SeqCst) {
-            r#"{"ok":true,"state":"recording","name":"r5","steps":1,"elapsed_ms":1}"#.into()
-        } else {
-            r#"{"ok":true,"state":"idle","elapsed_ms":1}"#.into()
-        })
-    });
-    assert!(sb.sock(UDID).ends_with("fake-0001.sock"));
-    let o = sb.run(&["--udid", "FAKE-0001", "record-script", "start", "--name", "r5"]);
-    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stdout));
-    assert!(recording.load(std::sync::atomic::Ordering::SeqCst));
-    let r = mcp(&sb, &[mcp_call(1, "ifa_record_script", json!({"udid": "fake-0001", "action": "status"}))]);
-    assert_eq!((&r[0]["state"], &r[0]["name"]), (&json!("recording"), &json!("r5")), "{r:?}");
 }

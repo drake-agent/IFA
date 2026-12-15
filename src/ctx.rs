@@ -23,12 +23,15 @@ pub struct Ctx {
     pub viewers: crate::view::stream::Viewers,
     /// The script recording (`record_script`).
     pub script_recorder: crate::record::script::Slot,
+    /// The folder `record_script` publishes to.
+    pub scripts: std::path::PathBuf,
 }
 
 impl Ctx {
     pub fn new(udid: String, config: Arc<Config>, session: Session) -> Ctx {
         Ctx {
             script_recorder: crate::record::script::Slot::new(&udid, crate::paths::record_script_dir()),
+            scripts: crate::paths::scripts_dir(),
             udid,
             config,
             session,

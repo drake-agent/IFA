@@ -45,27 +45,15 @@ impl Sel {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
     /// Bring an app to the front (`app` is its name until resolved to a bundle id).
-    Launch {
-        app: String,
-        restart: bool,
-        wait: Option<Sel>,
-    },
+    Launch { app: String, restart: bool, wait: Option<Sel> },
     /// `scroll`: scroll down until the target shows first (it was not on
     /// screen when its screen came up, or the app was launched fresh).
-    Tap {
-        target: Sel,
-        wait: Option<Sel>,
-        scroll: bool,
-    },
+    Tap { target: Sel, wait: Option<Sel>, scroll: bool },
     /// Text was typed into a field (its label, else identifier); the text is
     /// never kept.
-    Typed {
-        field: Option<String>,
-    },
-    Unknown {
-        before: String,
-        after: String,
-    },
+    Typed { field: Option<String> },
+    /// The screens' titles (`None`: the phone showed none).
+    Unknown { before: Option<String>, after: Option<String> },
     /// A step whose phone strings showed typed text.
     Hidden,
 }
@@ -98,7 +86,7 @@ impl Step {
                 out
             }
             Step::Typed { field } => field.iter().map(String::as_str).collect(),
-            Step::Unknown { before, after } => vec![before.as_str(), after.as_str()],
+            Step::Unknown { before, after } => [before, after].into_iter().flatten().map(String::as_str).collect(),
             Step::Hidden => Vec::new(),
         }
     }
@@ -147,9 +135,18 @@ fn header_text(s: &Screen) -> Option<String> {
     header(s).and_then(|h| text_of(h.label.as_deref()))
 }
 
-/// How a step names a screen in a comment: its title, else its app.
+/// What a comment shows for a screen with no title: generator text, never
+/// a phone string.
+pub const UNTITLED: &str = "?";
+
+/// A screen's title as the phone shows it: its header, else its app's name.
+pub fn screen_title(s: &Screen) -> Option<String> {
+    header_text(s).or_else(|| front(s).and_then(|a| text_of(a.name.as_deref())))
+}
+
+/// How a step names a screen in a comment: its title, else [`UNTITLED`].
 pub fn screen_name(s: &Screen) -> String {
-    header_text(s).or_else(|| front(s).and_then(|a| text_of(a.name.as_deref()))).unwrap_or_else(|| "?".into())
+    screen_title(s).unwrap_or_else(|| UNTITLED.into())
 }
 
 /// Whether an element is a field a person types into (its value is typed
@@ -264,7 +261,7 @@ pub fn wait_on(s: &Screen) -> Option<Sel> {
 /// different). `seen_apps`: the app names already in front during this
 /// recording (a new one is launched fresh, one seen before is resumed).
 pub fn infer(before: &Screen, after: &Screen, seen_apps: &[String]) -> Step {
-    let unknown = || Step::Unknown { before: screen_name(before), after: screen_name(after) };
+    let unknown = || Step::Unknown { before: screen_title(before), after: screen_title(after) };
     // A new front app wins over anything else that changed with it.
     if !same_app(front(before), front(after)) {
         return match front(after).and_then(|a| text_of(a.name.as_deref())) {
@@ -367,7 +364,8 @@ pub fn script(description: &str, steps: &[Step]) -> String {
             }
             Step::Hidden => out.push_str("// step hidden: it showed typed text\n"),
             Step::Unknown { before, after } => {
-                out.push_str(&format!("// unknown step: {} → {}\n", comment_text(before), comment_text(after)));
+                let shown = |t: &Option<String>| t.as_deref().map_or(UNTITLED.to_string(), comment_text);
+                out.push_str(&format!("// unknown step: {} → {}\n", shown(before), shown(after)));
             }
         }
     }

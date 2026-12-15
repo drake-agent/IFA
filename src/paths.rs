@@ -150,8 +150,10 @@ pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Create `dir` (and its parents) if missing, syncing each parent a new
-/// folder was made in, so the new path survives a power loss.
+/// folder was made in, so the new path survives a power loss. A relative
+/// `dir` is taken against the working directory, which is synced too.
 pub fn create_dir_synced(dir: &Path) -> std::io::Result<()> {
+    let dir = &std::path::absolute(dir)?;
     if dir.is_dir() {
         return Ok(());
     }
@@ -176,7 +178,7 @@ pub fn create_dir_synced(dir: &Path) -> std::io::Result<()> {
 /// Sync `dir`, then its parent and that parent's parent, whoever made
 /// them: the folder chain a new file in `dir` needs to survive a power loss.
 pub fn sync_chain(dir: &Path) -> std::io::Result<()> {
-    for d in dir.ancestors().filter(|p| !p.as_os_str().is_empty()).take(3) {
+    for d in std::path::absolute(dir)?.ancestors().filter(|p| !p.as_os_str().is_empty()).take(3) {
         sync_dir(d)?;
     }
     Ok(())

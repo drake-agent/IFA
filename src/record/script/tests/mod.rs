@@ -18,6 +18,7 @@ use crate::model::tree::{Element, Screen};
 use crate::reply::{Fields, Res};
 
 mod drafts;
+mod ipc;
 
 const SETTINGS: &str = "com.apple.Preferences";
 
@@ -876,7 +877,7 @@ async fn a_short_value_hides_every_step_it_is_in() {
 }
 
 /// A publish whose folder sync fails is still the one published file: the
-/// recording ends, the draft stays until recovery sees the same text.
+/// recording ends, the draft stays until recovery finds that publish.
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn a_publish_that_cannot_sync_is_still_published_once() {

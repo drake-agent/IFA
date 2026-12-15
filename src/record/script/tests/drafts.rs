@@ -19,7 +19,7 @@ fn put(st: &Path, content: &str) -> PathBuf {
 }
 
 /// The general screen with `v` typed into a search field.
-fn typed(v: &str) -> crate::model::tree::Screen {
+pub(super) fn typed(v: &str) -> crate::model::tree::Screen {
     let mut s = general();
     let mut f = el("f", "search_field", Some("검색"), (0.0, 150.0, 400.0, 44.0));
     f.value = Some(v.into());
@@ -40,14 +40,8 @@ fn recovery_cases() {
     let state = tempfile::tempdir().unwrap();
     let (d, st) = (dir.path(), state.path());
 
-    // Published already by this draft (the draft not yet removed): only the draft goes.
+    // The same text under its start name, never published by this recording: a free name.
     std::fs::write(d.join("done.js"), "// x\ntap(1);\n").unwrap();
-    put(st, "done\tpublish\n// x\ntap(1);\n");
-    assert_eq!(rs::recover("FAKE", st, d), [rs::Recovered::published(d.join("done.js"))]);
-    assert_eq!(names(d), ["done.js"]);
-    assert!(names(st).is_empty());
-
-    // The same text under its start name, never published by this draft: a free name.
     put(st, "done\n// x\ntap(1);\n");
     let rec = rs::recover("FAKE", st, d);
     let name = rec[0].path.file_name().unwrap().to_string_lossy().to_string();
@@ -121,41 +115,62 @@ fn recovery_cases() {
     assert!(names(st).is_empty());
 }
 
-/// A recovery cut short after its publish finds the name it chose in the
-/// claim and the same text there: it never publishes a second copy.
+/// R7: a recovery cut short after its publish (under its start name or a
+/// free one) finds that publish: it never publishes a second copy.
 #[test]
 fn a_recovery_cut_short_never_publishes_twice() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir().unwrap();
-    let draft = put(state.path(), "\n// q\n");
-    let claim = draft.with_extension("claim");
-    std::fs::rename(&draft, &claim).unwrap();
-    let first = rs::publish_claim(&claim, dir.path()).unwrap().unwrap();
-    // The daemon dies before the claim is removed; the next start retries.
-    let rec = rs::recover("FAKE", state.path(), dir.path());
-    assert_eq!(rec, [rs::Recovered::published(first.path.clone())]);
-    assert_eq!(names(dir.path()).len(), 1);
-    assert!(names(state.path()).is_empty());
+    // Real case: the daemon is killed right after recovery published a recording, before it removed the claim.
+    for content in ["named\n// q\n", "\n// q\n"] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let draft = put(state.path(), content);
+        let claim = draft.with_extension("claim");
+        std::fs::rename(&draft, &claim).unwrap();
+        let first = rs::publish_claim(&claim, dir.path()).unwrap().unwrap();
+        // The daemon dies before the claim is removed; the next start retries.
+        let rec = rs::recover("FAKE", state.path(), dir.path());
+        assert_eq!(rec, [rs::Recovered::published(first.path.clone())], "{content:?}");
+        assert_eq!(names(dir.path()), [first.path.file_name().unwrap().to_string_lossy()], "{content:?}");
+        assert!(names(state.path()).is_empty());
+    }
 }
 
-/// A target already holding the draft's text removes the claim only once
-/// the scripts folder syncs; until then it stays, and no second copy is made.
+/// A publish whose folder cannot sync keeps the claim and the recording's
+/// link; the next recovery finds that publish, removes both, and makes no
+/// second copy.
 #[test]
 fn an_already_published_draft_stays_until_its_folder_syncs() {
     let dir = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let (d, st) = (dir.path(), state.path());
-    std::fs::write(d.join("same.js"), "// t\n").unwrap();
-    put(st, "same\tpublish\n// t\n");
+    put(st, "same\n// t\n");
     disk::fail_sync(d, true);
     let rec = rs::recover("FAKE", st, d);
     disk::fail_sync(d, false);
     assert_eq!(rec, [rs::Recovered::published(d.join("same.js"))]);
     assert_eq!(names(st).len(), 1, "the claim stays");
-    assert_eq!(names(d), ["same.js"]);
+    assert_eq!(names(d).len(), 2, "the script and the recording's link: {:?}", names(d));
     assert_eq!(rs::recover("FAKE", st, d), [rs::Recovered::published(d.join("same.js"))]);
     assert!(names(st).is_empty(), "removed once the folder synced");
     assert_eq!(names(d), ["same.js"]);
+}
+
+/// R4: a new draft sorts after every pending one of its phone, even when
+/// the clock went back since that one started.
+#[test]
+fn a_clock_set_back_keeps_start_order() {
+    // Real case: `first` is left unpublished at 12:00, the Mac's clock is set back to 11:00, `second` is left unpublished too, then the daemon starts.
+    let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let (d, st) = (dir.path(), state.path());
+    let ahead = crate::clock::unix_now().as_nanos() as u64 + 3_600_000_000_000;
+    let first = st.join(format!("fake.{ahead:020}-{}.draft", crate::paths::hex32()));
+    std::fs::write(&first, "first\n// 1\n").unwrap();
+    put(st, "second\n// 2\n");
+    assert_eq!(
+        rs::recover("FAKE", st, d),
+        [rs::Recovered::published(d.join("first.js")), rs::Recovered::published(d.join("second.js"))]
+    );
 }
 
 /// Making a draft unpublishable counts only once its folder synced: the
@@ -245,55 +260,54 @@ async fn a_value_only_generator_text_shows_keeps_the_last_good_draft() {
     assert_eq!(std::fs::read_to_string(&rec[0].path).unwrap(), rs::draft_text(&good));
 }
 
-/// R13: a dropped draft whose folder sync fails is retried by its own path:
-/// the next recording's draft is never touched, and recovery publishes it.
-#[cfg(unix)]
+/// R2: the `?` a comment shows for a screen with no title is generator
+/// text: a typed `?` hides nothing, and a failed write keeps the last good
+/// draft for recovery.
 #[tokio::test]
-async fn a_dropped_draft_never_touches_the_next_recording() {
-    // Real case: the state disk fails a folder sync just as a typed value must be hidden; the person fixes the folder, records again and runs `ifa stop`.
+async fn a_typed_placeholder_keeps_the_last_good_draft() {
+    // Real case: someone records Settings → Home → Settings, types "?" into search right before `ifa record-script stop` while the disk is full.
     let dir = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let st = state.path();
-    let fake = phone(settings_home(), &[general()]);
+    let fake = phone(general(), &[home_screen(), general()]);
     let mut c = rec_ctx(&fake, st);
-    command(&mut c, dir.path(), json!({"action": "start", "name": "old"})).await.unwrap();
+    command(&mut c, dir.path(), json!({"action": "start", "name": "untitled"})).await.unwrap();
     poll_all(&fake, &mut c).await;
-    let old = draft(st);
-    assert!(draft_text(st).contains("일반"));
-    // `일반` is typed; the write that must hide it cannot sync its folder.
-    fake.with(|s| s.reads.push_back(Ok(typed("일반"))));
-    mode(st, 0o300);
-    disk::fail_sync(st, true);
-    c.script_recorder.poll(&mut c.session, Duration::from_secs(60)).await;
-    mode(st, 0o700);
-    assert!(!c.script_recorder.live());
-    assert!(!old.exists(), "deleted");
-    assert_eq!(c.script_recorder.unpublish, std::slice::from_ref(&old), "not durable yet");
-    let e = command(&mut c, dir.path(), json!({"action": "status"})).await.unwrap_err();
+    let good = draft_text(st);
+    assert!(good.contains("일반 › ? › 일반"), "{good}");
+    fake.with(|s| s.reads.push_back(Ok(typed("?"))));
+    disk::disk_full(true);
+    let e = command(&mut c, dir.path(), json!({"action": "stop"})).await.unwrap_err();
+    disk::disk_full(false);
     assert_eq!(e.code, "write_failed");
-    disk::fail_sync(st, false);
+    assert_eq!(draft_text(st), good, "the last good draft stays");
+    assert_eq!(rs::recover("FAKE", st, dir.path()), [rs::Recovered::published(dir.path().join("untitled.js"))]);
+}
 
-    // A new recording starts and runs; the daemon ticks, then stops.
-    fake.with(|s| {
-        s.reads.push_back(Ok(settings_home()));
-        s.reads.push_back(Ok(general()));
-        s.reads.push_back(Ok(general()));
-    });
-    command(&mut c, dir.path(), json!({"action": "start", "name": "new"})).await.unwrap();
-    poll_all(&fake, &mut c).await;
-    let new = draft(st);
-    assert_ne!(new, old);
-    let text = draft_text(st);
-    for _ in 0..3 {
-        c.tick().await;
+/// R3: a relative state folder is made and synced as an absolute path, so
+/// the working directory holding its new entry is synced too.
+#[test]
+fn a_relative_folder_syncs_the_working_directory() {
+    // Real case: the first `IFA_STATE_DIR=state ifa record-script start`, then a power cut.
+    struct Gone(PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
-    assert!(c.script_recorder.unpublish.is_empty());
-    c.shutdown("stopped").await;
-    assert_eq!(drafts_in(st), std::slice::from_ref(&new));
-    assert_eq!(std::fs::read_to_string(&new).unwrap(), text, "the new draft is intact");
-    let rec = rs::recover("FAKE", st, dir.path());
-    assert_eq!(rec, [rs::Recovered::published(dir.path().join("new.js"))]);
-    assert_eq!(names(dir.path()), ["new.js"]);
+    let top = Gone(PathBuf::from(format!(".r3-{}", crate::paths::hex32())));
+    let rel = top.0.join("record-script");
+    disk::record();
+    crate::paths::create_dir_synced(&rel).unwrap();
+    crate::paths::sync_chain(&rel).unwrap();
+    let synced: Vec<PathBuf> = disk::log()
+        .iter()
+        .filter_map(|l| l.strip_prefix("sync "))
+        .map(|p| Path::new(p).canonicalize().unwrap())
+        .collect();
+    let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+    assert!(synced.contains(&cwd), "the folder holding the new entry: {synced:?}");
+    assert!(synced.contains(&cwd.join(&top.0)), "{synced:?}");
 }
 
 /// Two recordings in a row whose stop could not publish leave two drafts;
