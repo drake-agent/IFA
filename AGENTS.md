@@ -10,7 +10,7 @@
 ## Checks and map
 
 - `scripts/check.sh` is the one check loop for agents, people and CI: `rust` (fmt, clippy, nextest, doctests),
-  `app-api` (`node --check` on every app-api `.mjs` file, then the Node tests), no argument for both. CI's linux,
+  `app-api` (`node --check` on every app-api module file, then the Node tests), no argument for both. CI's linux,
   macos and app-api jobs call it; windows runs its narrower test scope inline.
 - Turn on the pre-push hook, which runs `scripts/check.sh`, once per clone: `git config core.hooksPath .githooks`.
 - `scripts/check.sh app-api` needs `tesseract` (with `tesseract-lang`) and Python Pillow installed locally.
