@@ -21,6 +21,11 @@ const SUPPORTED_APPS = new Set(['coupang', 'toss', 'kakao']);
 const MAX_BODY_BYTES = 64 * 1024;
 const DEFAULT_KAKAO_BUNDLE = 'com.iwilab.KakaoTalk';
 
+/** A Toss Face ID wait the caller named, capped at LIMITS.defaultWaitMs; the recipe applies its own default when none is named. */
+function tossUnlockTimeout(raw) {
+  return raw === undefined || raw === null ? raw : Math.min(LIMITS.defaultWaitMs, Number(raw));
+}
+
 function sendJson(res, status, body) {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
@@ -668,7 +673,7 @@ export function createAppApiServer(options = {}) {
               udid,
               args: {
                 maxScrolls: body.maxScrolls,
-                unlockTimeoutMs: body.unlockTimeoutMs,
+                unlockTimeoutMs: tossUnlockTimeout(body.unlockTimeoutMs),
                 app: body.app,
                 restart: body.restart,
               },
@@ -694,7 +699,7 @@ export function createAppApiServer(options = {}) {
                 account: body.account,
                 limit: body.limit,
                 maxScrolls: body.maxScrolls,
-                unlockTimeoutMs: body.unlockTimeoutMs,
+                unlockTimeoutMs: tossUnlockTimeout(body.unlockTimeoutMs),
                 app: body.app,
                 restart: body.restart,
               },

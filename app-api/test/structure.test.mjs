@@ -11,6 +11,7 @@ import { ENV, LIMITS } from '../lib/settings.mjs';
 import { MCP_TOOLS } from '../lib/mcp.mjs';
 import { CallQueue } from '../lib/queue.mjs';
 import { handleFleetRoute } from '../lib/http-fleet.mjs';
+import { createAppApiServer } from '../lib/http.mjs';
 
 const APP_API = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -275,6 +276,39 @@ test('fleet job waits over HTTP are clamped to LIMITS.maxWaitMs', async () => {
     sendJson: () => {},
   });
   assert.deepEqual(seen, [LIMITS.maxWaitMs]);
+});
+
+test('Toss Face ID waits over HTTP are capped at LIMITS.defaultWaitMs', async () => {
+  const seen = [];
+  const runner = {
+    async runRecipe(recipe, args) {
+      seen.push([recipe, args.unlockTimeoutMs]);
+      return { ok: true, outcome: 'done', outputs: {} };
+    },
+  };
+  const { server } = createAppApiServer({ apiToken: 't1', confirmToken: 't2', aiFallback: null, runner });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  try {
+    const { port } = server.address();
+    for (const path of ['accounts', 'transactions']) {
+      for (const unlockTimeoutMs of [LIMITS.defaultWaitMs * 10, undefined]) {
+        const res = await fetch(`http://127.0.0.1:${port}/v1/apps/toss/${path}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: 'Bearer t1' },
+          body: JSON.stringify({ unlockTimeoutMs }),
+        });
+        await res.arrayBuffer();
+      }
+    }
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+  assert.deepEqual(seen, [
+    ['toss-accounts', LIMITS.defaultWaitMs],
+    ['toss-accounts', undefined],
+    ['toss-transactions', LIMITS.defaultWaitMs],
+    ['toss-transactions', undefined],
+  ]);
 });
 
 /** The README text under the heading that starts with `heading`, up to the next heading of that level or above. */
