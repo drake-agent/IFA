@@ -55,15 +55,11 @@ allow_chat_send_apps = ["com.iwilab.KakaoTalk", "카카오톡"]
 
 ## 3. HTTP App API 서버 실행
 
-두 터미널 모두 비밀값을 화면에 보이지 않는 입력으로 받아, 셸 기록(history)에 남기지 않습니다.
+비밀값은 화면에 보이지 않는 입력으로 받아 셸 기록(history)에 남기지 않습니다. 각 블록은 통째로 붙여 넣으면 됩니다.
 
-**터미널 1 — 서버:**
+**터미널 1 — 서버 (두 비밀값은 서버에만 전달):**
 
 ```bash
-printf '에이전트용 비밀값: '; stty -echo; read -r APP_API_TOKEN; stty echo; echo
-printf '사람 승인용 비밀값: '; stty -echo; read -r APP_API_CONFIRM_TOKEN; stty echo; echo
-export APP_API_TOKEN APP_API_CONFIRM_TOKEN
-node app-api/server.mjs
 # 필수 환경변수 (둘 다 비어 있지 않아야 하고 서로 달라야 함; 아니면 JSON 오류 한 줄을 남기고 exit 1):
 #   APP_API_TOKEN=...                 # 모든 요청(/health 포함)에 Authorization: Bearer <token> 필수
 #   APP_API_CONFIRM_TOKEN=...         # /confirm에는 Bearer에 더해 X-Confirm-Token 필수 (에이전트 자가승인 차단)
@@ -72,15 +68,21 @@ node app-api/server.mjs
 #   APP_API_PORT=8787
 #   IFA_BIN=/path/to/ifa
 #   APP_API_AI_FALLBACK_CMD="..."     # 레시피 실패 또는 /ask용 AI fallback 커맨드
+(
+  printf '에이전트용 비밀값: '; stty -echo; read -r APP_API_TOKEN; stty echo; echo
+  printf '사람 승인용 비밀값: '; stty -echo; read -r APP_API_CONFIRM_TOKEN; stty echo; echo
+  APP_API_TOKEN="$APP_API_TOKEN" APP_API_CONFIRM_TOKEN="$APP_API_CONFIRM_TOKEN" node app-api/server.mjs
+)
 ```
 
-**터미널 2 — 호출 (터미널 1과 같은 두 값을 넣음):**
+**터미널 2 — 호출 (터미널 1과 같은 에이전트용 비밀값만 넣음):**
 
 ```bash
-printf '에이전트용 비밀값: '; stty -echo; read -r APP_API_TOKEN; stty echo; echo
-printf '사람 승인용 비밀값: '; stty -echo; read -r APP_API_CONFIRM_TOKEN; stty echo; echo
-export APP_API_TOKEN APP_API_CONFIRM_TOKEN
-curl -sS http://127.0.0.1:8787/health -H "Authorization: Bearer $APP_API_TOKEN"
+{
+  printf '에이전트용 비밀값: '; stty -echo; read -r APP_API_TOKEN; stty echo; echo
+  export APP_API_TOKEN
+  curl -sS http://127.0.0.1:8787/health -H "Authorization: Bearer $APP_API_TOKEN"
+}
 ```
 
 아래 예제는 모두 터미널 2에서 실행합니다.
@@ -154,12 +156,18 @@ curl -sS -X POST http://127.0.0.1:8787/v1/apps/kakao/send \
 
 ```bash
 # 승인 & 전송 (1회용 토큰, approve: true + 방 이름 + 메시지 정확히 일치해야 실행)
-curl -sS -X POST http://127.0.0.1:8787/v1/apps/kakao/confirmations/<confirmationId>/confirm \
-  -H "Authorization: Bearer $APP_API_TOKEN" \
-  -H "Content-Type: application/json" \
-  -H "X-Confirm-Token: $APP_API_CONFIRM_TOKEN" \
-  -d '{"approve":true,"expectedRoom":"엄마","expectedMessage":"지금 출발해요"}'
+# 사람 승인용 비밀값은 이 요청에만 쓰고 셸 환경에 남기지 않음
+(
+  printf '사람 승인용 비밀값: '; stty -echo; read -r APP_API_CONFIRM_TOKEN; stty echo; echo
+  curl -sS -X POST http://127.0.0.1:8787/v1/apps/kakao/confirmations/<confirmationId>/confirm \
+    -H "Authorization: Bearer $APP_API_TOKEN" \
+    -H "Content-Type: application/json" \
+    -H "X-Confirm-Token: $APP_API_CONFIRM_TOKEN" \
+    -d '{"approve":true,"expectedRoom":"엄마","expectedMessage":"지금 출발해요"}'
+)
+```
 
+```bash
 # 취소 (draft 단계였다면 입력창 초안도 비움)
 curl -sS -X POST http://127.0.0.1:8787/v1/apps/kakao/confirmations/<confirmationId>/cancel \
   -H "Authorization: Bearer $APP_API_TOKEN" \

@@ -539,42 +539,52 @@ test('A11: every curl example in the README sends the Bearer; the confirm exampl
   assert.ok(commands.some((c) => c.includes('/confirm ')));
 });
 
-// Run a README bash block in its own process group (so it can be stopped), typing `input` on its stdin.
+// Paste a README bash block into bash, then type `input`: block and input share one stdin, as in a terminal. Own process
+// group, so it can be stopped.
 function runReadmeBlock(block, input, port, extraEnv = {}) {
   const script = block.replace(/^```bash\n|```$/g, '').replaceAll('8787', String(port));
   const env = { ...process.env, ...extraEnv };
   delete env.APP_API_TOKEN;
   delete env.APP_API_CONFIRM_TOKEN;
   delete env.APP_API_HOST;
-  const child = spawn('/bin/sh', ['-c', script], {
+  const child = spawn('/bin/bash', ['-s'], {
     cwd: resolve(__dirname, '..', '..'),
     env,
     detached: true,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
-  child.stdin.end(input);
+  child.stdin.end(script + input);
   return child;
 }
 
-// Real case: a user types both tokens into README section 3's two terminals; a token on a command line lands in shell history.
+// Real case: a user pastes README section 3's blocks into two terminals and types the tokens; a token on a command line
+// lands in shell history, an exported approval token reaches an agent started from that shell, and a pasted `read` line
+// swallows the next pasted line as the token.
 test('A14: following README section 3 in two fresh terminals gives the caller the server tokens; /health answers 200', async () => {
   const text = readFileSync(README, 'utf8');
   const section = text.slice(text.indexOf('## 3. HTTP App API'), text.indexOf('### 쿠팡'));
   const blocks = section.match(/```bash\n[\s\S]*?```/g) || [];
   const serverBlock = blocks.find((b) => b.includes('node app-api/server.mjs'));
-  const callerBlock = blocks.find((b) => /^curl .*\/health/m.test(b));
+  const callerBlock = blocks.find((b) => /^\s*curl .*\/health/m.test(b));
   assert.ok(serverBlock && callerBlock && serverBlock !== callerBlock, 'separate server and caller blocks');
   const reads = (block) => [...block.matchAll(/\bread -r (\w+)/g)].map((m) => m[1]);
-  for (const block of [serverBlock, callerBlock]) {
-    assert.deepEqual(reads(block), ['APP_API_TOKEN', 'APP_API_CONFIRM_TOKEN'], 'tokens are typed at a prompt, in this order');
-    assert.match(block, /stty -echo/, 'token input is not echoed');
-    assert.doesNotMatch(block, /^[^#\n]*APP_API_(CONFIRM_)?TOKEN=/m, 'no token value on a command line');
+  assert.deepEqual(reads(serverBlock), ['APP_API_TOKEN', 'APP_API_CONFIRM_TOKEN'], 'server: both tokens typed at a prompt');
+  assert.deepEqual(reads(callerBlock), ['APP_API_TOKEN'], 'caller: only the agent token');
+  assert.doesNotMatch(callerBlock, /APP_API_CONFIRM_TOKEN/, 'the approval token stays out of the caller shell');
+  assert.doesNotMatch(text, /^\s*export\b.*APP_API_CONFIRM_TOKEN/m, 'no README block exports the approval token');
+  for (const block of text.match(/```bash\n[\s\S]*?```/g).filter((b) => /\bread -r /.test(b))) {
+    const lines = block.replace(/^```bash\n|```$/g, '').split('\n').filter((l) => l.trim() && !l.trim().startsWith('#'));
+    assert.match(`${lines[0]} ${lines.at(-1)}`, /^[({] [)}]$/, `one compound command, so a pasted read takes typed input:\n${block}`);
   }
-  const tokens = 'readme-api-token\nreadme-confirm-token\n';
+  for (const block of [serverBlock, callerBlock]) {
+    assert.match(block, /stty -echo/, 'token input is not echoed');
+    assert.doesNotMatch(block, /^[^#\n]*APP_API_(CONFIRM_)?TOKEN=(?!"\$)/m, 'no token value on a command line');
+  }
+  const apiToken = 'readme-api-token\n';
 
   const port = await freePort();
   const stateDir = mkdtempSync(join(tmpdir(), 'ifa-auth-readme-'));
-  const server = runReadmeBlock(serverBlock, tokens, port, { APP_API_PORT: String(port), IFA_FLEET_STATE_DIR: stateDir });
+  const server = runReadmeBlock(serverBlock, apiToken + 'readme-confirm-token\n', port, { APP_API_PORT: String(port), IFA_FLEET_STATE_DIR: stateDir });
   try {
     let out = '';
     const ready = await new Promise((r) => {
@@ -593,7 +603,7 @@ test('A14: following README section 3 in two fresh terminals gives the caller th
       });
     });
     assert.equal(ready, true, out);
-    const caller = runReadmeBlock(callerBlock, tokens, port);
+    const caller = runReadmeBlock(callerBlock, apiToken, port);
     let body = '';
     caller.stdout.on('data', (c) => (body += c));
     const code = await new Promise((r) => caller.on('exit', r));
