@@ -63,6 +63,8 @@ export APP_API_CONFIRM_TOKEN='<사람 승인용 비밀값>'
 node app-api/server.mjs
 ```
 
+서버를 멈춘 뒤 이 터미널을 계속 쓰면 먼저 `unset APP_API_TOKEN APP_API_CONFIRM_TOKEN`으로 두 비밀값을 지웁니다.
+
 필수 환경변수 (둘 다 비어 있지 않아야 하고 서로 달라야 합니다. 아니면 JSON 오류 한 줄을 남기고 exit 1):
 
 - `APP_API_TOKEN`: 모든 요청(`/health` 포함)에 `Authorization: Bearer <token>` 필수
@@ -70,7 +72,7 @@ node app-api/server.mjs
 
 옵션 환경변수:
 
-- `APP_API_HOST` (기본 `127.0.0.1`; 다른 기기(LAN, Tailscale)에서 부르려면 `0.0.0.0`)
+- `APP_API_HOST` (기본 `127.0.0.1`; 다른 기기(LAN, Tailscale)에서 부르려면 `0.0.0.0`. 서버는 암호화 없는 HTTP라 토큰이 평문으로 오가므로, 다른 기기에서는 Tailscale처럼 암호화된 경로로 부릅니다)
 - `APP_API_PORT` (기본 `8787`)
 - `IFA_BIN=/path/to/ifa`
 - `APP_API_AI_FALLBACK_CMD="..."`: 레시피 실패 또는 `/ask`용 AI fallback 커맨드
