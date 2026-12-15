@@ -23,7 +23,10 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     steps:
+      # Depth 2: the baselines check compares with HEAD^1, a pull request's target tip.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -32,6 +35,16 @@ jobs:
           cache-on-failure: true
       - uses: taiki-e/install-action@nextest
       - run: scripts/check.sh rust
+      - uses: taiki-e/install-action@cargo-machete
+      - run: scripts/check.sh deps
+      # A push compares with the tip before the push; a pull request with its target tip (HEAD^1, the default).
+      - if: github.event_name == 'push'
+        run: git fetch --no-tags --depth=1 origin "$BEFORE"
+        env:
+          BEFORE: ${{ github.event.before }}
+      - run: scripts/check.sh baselines
+        env:
+          BASELINE_BASE: ${{ github.event.before }}
 
   # windows runs its narrower test scope inline, not through scripts/check.sh.
   windows:

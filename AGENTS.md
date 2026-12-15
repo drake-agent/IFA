@@ -14,5 +14,11 @@
   macos and app-api jobs call it; windows runs its narrower test scope inline.
 - `scripts/check.sh app-api` is a macOS target: its OCR tests need `tesseract` (with `tesseract-lang`) and Python
   Pillow, and CI's macos-latest app-api job runs it. Off macOS, leave it to that job.
+- `scripts/check.sh deps` runs `cargo machete` (unused Cargo dependencies); it needs cargo-machete installed, so the
+  no-argument run leaves it out and only CI's linux job runs it.
+- Dead code is a ratchet: a library `pub` item no other file names (`tests/dead_pub.rs`, `dead-pub-baseline.txt`) and
+  an `app-api/lib` export no module outside `app-api/test/` imports (`app-api/test/structure.test.mjs`,
+  `app-api/test/dead-exports-baseline.txt`) fail, and so does a baseline line whose item is used or gone. The
+  baselines only shrink: `scripts/check.sh baselines` (CI linux job) fails on a line the target branch lacks.
 - Layer map: `LAYERS` in `tests/layers.rs`; architecture: `docs/explanation/architecture.md`; the checks themselves:
   `scripts/check.sh` (tested by `tests/check_script.rs`).
