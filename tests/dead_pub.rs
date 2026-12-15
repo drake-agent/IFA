@@ -1,7 +1,8 @@
 //! Dead-pub ratchet: every `pub fn`, `pub struct`, `pub enum` and `pub const` of the library must be named, as a
 //! whole word in comment-free code, by some other library file, `src/main.rs` or a `tests/**/*.rs` file. An item
 //! nothing else names is dead (or should be private) and fails, unless `dead-pub-baseline.txt` lists it. A baseline
-//! entry that is no longer dead, or whose item is gone, fails too, so the list only shrinks.
+//! entry that is no longer dead, or whose item is gone, fails too. `scripts/check.sh baselines` fails on a baseline
+//! line the target branch lacks, so the list only shrinks.
 
 mod source;
 
@@ -101,8 +102,9 @@ fn failure_message(failures: &[String]) -> String {
         msg.push_str(&format!("  {f}\n"));
     }
     msg.push_str(&format!(
-        "For a dead item: make it private, delete it, or (with a reason in the PR body) add `<path> <name>` to \
-         {BASELINE}."
+        "For a dead item: make it private or delete it; for an item that is used without being named, name it from \
+         the code or test that uses it. {BASELINE} only shrinks (scripts/check.sh baselines): new lines fail in CI. \
+         For a stale line: delete it."
     ));
     msg
 }
@@ -165,7 +167,7 @@ fn self_test_a_new_dead_item_fails_and_names_file_and_item() {
     let failures = check(&srcs, "");
     assert_eq!(failures, vec!["src/clock.rs: pub item `only_here` is named by no other file"]);
     let msg = failure_message(&failures);
-    assert!(msg.contains("make it private, delete it") && msg.contains(BASELINE), "{msg}");
+    assert!(msg.contains("make it private or delete it") && msg.contains("only shrinks"), "{msg}");
 }
 
 #[test]

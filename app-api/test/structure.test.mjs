@@ -404,8 +404,8 @@ test('every lib export is imported outside test/, apart from the frozen dead-exp
   assert.deepEqual(
     deadExports(allModules(), baseline),
     [],
-    'for a dead export: drop `export`, delete it, or (with a reason in the PR body) add `<file> <name>` to ' +
-      'app-api/test/dead-exports-baseline.txt',
+    'for a dead export: drop `export` or delete it; for a stale line: delete it. ' +
+      'app-api/test/dead-exports-baseline.txt only shrinks (scripts/check.sh baselines): new lines fail in CI',
   );
 });
 

@@ -2,7 +2,7 @@
 # A library `pub fn`, `pub struct`, `pub enum` or `pub const` must be named by another library file, src/main.rs or
 # a tests/**/*.rs file. An item listed below was already named by no other file when the ratchet landed and stays
 # allowed until someone makes it private or deletes it; then its line must go too (a stale line fails).
-# Never add a line without a reason in the PR body.
+# The list only shrinks: `scripts/check.sh baselines` (CI linux job) fails on a line the target branch does not have.
 src/addr.rs LINK_LOCAL
 src/addr.rs UNICAST
 src/addr.rs V4_SCOPE
