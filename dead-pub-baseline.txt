@@ -69,7 +69,6 @@ src/client.rs stop_at
 src/client.rs stop_with
 src/clock.rs days_from_date
 src/clock.rs today_from
-src/clock.rs used
 src/config.rs DndConfig
 src/config.rs load_from
 src/connect.rs DirectProbe
