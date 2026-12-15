@@ -3,7 +3,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { isIPv6 } from 'node:net';
 import { networkInterfaces as osNetworkInterfaces } from 'node:os';
 import { CallQueue } from './queue.mjs';
-import { ConfirmationStore } from './confirmations.mjs';
+import { ConfirmationStore, confirmAndSend } from './confirmations.mjs';
 import { createIfaRunner, validateUdid } from './ifa-runner.mjs';
 import { PauseController } from './pause.mjs';
 import { SomController } from './som-controller.mjs';
@@ -883,40 +883,15 @@ export function createAppApiServer(options = {}) {
           return;
         }
 
-        const claimed = confirmations.claimForConfirm(confirmationId, {
-          approve: body.approve,
-          expectedRoom: body.expectedRoom,
-          expectedMessage: body.expectedMessage,
-        });
-        if (!claimed.ok) {
-          sendJson(res, claimed.status, { error: { code: claimed.code, message: claimed.message } });
-          return;
-        }
-
-        const pending = claimed.item;
-        const pauseCheck = pauseController.assertNotPaused(pending.udid);
-        if (!pauseCheck.ok) {
-          confirmations.markFailed(confirmationId, { code: pauseCheck.code, message: pauseCheck.message });
-          sendJson(res, 409, {
-            state: 'needs_user_control',
-            error: { code: pauseCheck.code, message: pauseCheck.message, pause: pauseCheck.pause },
-          });
-          return;
-        }
-        const call = await queue.enqueue(
-          { app: 'kakao', action: 'send_confirm', udid: pending.udid, waitMs: body.waitMs },
-          async () => {
-            const validNow = confirmations.checkValidBeforeSend(confirmationId);
-            if (!validNow.ok) {
-              return {
-                state: 'failed',
-                path: 'confirmation',
-                confirmation: confirmations.get(confirmationId),
-                error: { code: validNow.code, message: validNow.message },
-              };
-            }
-
-            const executed = await runRecipeWithFallback({
+        const confirmed = await confirmAndSend({
+          store: confirmations,
+          queue,
+          pause: pauseController,
+          confirmationId,
+          approval: { approve: body.approve, expectedRoom: body.expectedRoom, expectedMessage: body.expectedMessage },
+          waitMs: body.waitMs,
+          send: (pending) =>
+            runRecipeWithFallback({
               app: 'kakao',
               action: 'send_confirm',
               recipe: 'kakao-send-confirm',
@@ -928,26 +903,19 @@ export function createAppApiServer(options = {}) {
                 message: pending.message,
                 app: pending.appBundle,
               },
-            });
-            if (executed.state === 'succeeded') {
-              const updated = confirmations.markSent(confirmationId, executed.answer);
-              return {
-                state: 'succeeded',
-                path: 'recipe',
-                confirmation: updated,
-                answer: executed.answer,
-              };
-            }
-            const isUnknown = executed.error?.outcome === 'unknown';
-            const updated = isUnknown
-              ? confirmations.markUnknown(confirmationId, executed.error)
-              : confirmations.markFailed(confirmationId, executed.error);
-            return {
-              ...executed,
-              confirmation: updated,
-            };
-          },
-        );
+            }),
+        });
+        if (confirmed.claim) {
+          const { status, code, message } = confirmed.claim;
+          sendJson(res, status, { error: { code, message } });
+          return;
+        }
+        if (confirmed.pause) {
+          const { code, message, pause } = confirmed.pause;
+          sendJson(res, 409, { state: 'needs_user_control', error: { code, message, pause } });
+          return;
+        }
+        const { call } = confirmed;
         respondCall(res, call);
         return;
       }
