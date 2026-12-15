@@ -15,7 +15,7 @@ import {
   validateAnswerAgainstShape,
   validateAnswerShapeSchema,
 } from './fallback.mjs';
-import { env } from './settings.mjs';
+import { env, LIMITS } from './settings.mjs';
 
 const SUPPORTED_APPS = new Set(['coupang', 'toss', 'kakao']);
 const MAX_BODY_BYTES = 64 * 1024;
@@ -557,11 +557,11 @@ export function createAppApiServer(options = {}) {
         const body = await readJsonBody(req);
         const udid = validateUdid(body.udid);
         const call = await queue.enqueue(
-          { app: 'som', action: 'wait_auth', udid, waitMs: body.waitMs ?? 35_000 },
+          { app: 'som', action: 'wait_auth', udid, waitMs: body.waitMs ?? LIMITS.defaultWaitMs + 5_000 },
           () =>
             somController.waitAuth({
               udid,
-              timeoutMs: body.timeoutMs ?? 30_000,
+              timeoutMs: body.timeoutMs ?? LIMITS.defaultWaitMs,
               pollIntervalMs: body.pollIntervalMs ?? 1500,
               som: body.som !== false,
               ocr: body.ocr === true,

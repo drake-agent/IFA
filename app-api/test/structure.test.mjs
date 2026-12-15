@@ -201,6 +201,42 @@ test('MCP wait and timeout schema maximums equal LIMITS.maxWaitMs', () => {
   ]);
 });
 
+/** Modules whose waits, clamps or TTLs are a LIMITS value. */
+const LIMIT_USERS = [
+  'fleet-cli.mjs',
+  'som-cli.mjs',
+  'lib/http.mjs',
+  'lib/mcp.mjs',
+  'lib/http-fleet.mjs',
+  'lib/queue.mjs',
+  'lib/confirmations.mjs',
+  'lib/som-controller.mjs',
+  'lib/fleet-rollout.mjs',
+];
+
+/** Numbers that equal a LIMITS value but are not that limit: `[file, text on the line]`. */
+const NOT_LIMITS = [
+  ['som-cli.mjs', 'new SomStore({ defaultTtlMs: 120_000 })'],
+  ['lib/http.mjs', 'waitMs = 15_000'],
+  ['lib/http.mjs', 'waitMs: body.waitMs ?? 15_000'],
+];
+
+test('modules that use a shared limit take it from LIMITS, not a copied number', () => {
+  const files = sources();
+  const limits = new Set(Object.values(LIMITS));
+  const found = [];
+  for (const rel of LIMIT_USERS) {
+    files[rel].split('\n').forEach((line, i) => {
+      if (/^\s*(\/\/|\*|\/\*)/.test(line) || NOT_LIMITS.some(([f, text]) => f === rel && line.includes(text))) return;
+      for (const m of line.matchAll(/(?<![\w.])\d[\d_]*(?![\w.])/g)) {
+        if (limits.has(Number(m[0].replaceAll('_', '')))) found.push(`${rel}:${i + 1}: ${line.trim()}`);
+      }
+    });
+    assert.match(files[rel], /\bLIMITS\b/, `${rel} should read its limits from settings LIMITS`);
+  }
+  assert.deepEqual(found, [], 'use the settings LIMITS value instead of a copy of its number');
+});
+
 test('the call queue waits at most LIMITS.maxWaitMs and LIMITS.defaultWaitMs by default', async (t) => {
   mock.timers.enable({ apis: ['setTimeout'] });
   t.after(() => mock.timers.reset());

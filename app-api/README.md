@@ -310,6 +310,9 @@ app-api가 읽는 환경변수 전부입니다. 코드에서는 `lib/settings.mj
 | `IFA_SOM_VISION_CMD` | 없음 | 기본 OCR·아이콘 탐지 대신 쓸 셸 명령 |
 | `IFA_APPLE_VISION_TIMEOUT_MS` | `2500` | Apple Vision OCR이 다음 방식으로 넘어가기 전 대기 |
 | `IFA_DISABLE_APPLE_VISION` | 없음 | `1`이면 Apple Vision OCR 건너뜀 |
+| `IFA_PADDLE_OCR_LANG` | `korean` | 비전 사이드카가 PaddleOCR에 요청하는 언어 |
+| `TESSERACT_BIN` | 없음 (`PATH`에서 찾음) | 비전 사이드카가 실행하는 tesseract 경로 |
+| `IFA_CONFIG_DIR` | `~/.config/ifa` | ifa 설정 폴더. `install-recipes.sh`가 그 아래 `scripts`에 레시피를 복사합니다 |
 | `PYTHON_BIN` | `python3` | SoM 렌더러와 비전 사이드카용 Python |
 | `XDG_CACHE_HOME` | `~/.cache` | 캐시 위치. 빌드한 Apple Vision 도우미가 그 아래 `ifa-som`에 들어갑니다 |
 
