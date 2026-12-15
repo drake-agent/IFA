@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import net from 'node:net';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -539,52 +539,47 @@ test('A11: every curl example in the README sends the Bearer; the confirm exampl
   assert.ok(commands.some((c) => c.includes('/confirm ')));
 });
 
-// Paste a README bash block into bash, then type `input`: block and input share one stdin, as in a terminal. Own process
+// Run a README block in a fresh shell, placeholders filled with synthetic tokens and the port swapped. Own process
 // group, so it can be stopped.
-function runReadmeBlock(block, input, port, extraEnv = {}) {
-  const script = block.replace(/^```bash\n|```$/g, '').replaceAll('8787', String(port));
+function runReadmeBlock(shell, block, port, extraEnv = {}) {
+  const script = block
+    .replaceAll('<에이전트용 비밀값>', 'readme-api-token')
+    .replaceAll('<사람 승인용 비밀값>', 'readme-confirm-token')
+    .replaceAll('8787', String(port));
   const env = { ...process.env, ...extraEnv };
   delete env.APP_API_TOKEN;
   delete env.APP_API_CONFIRM_TOKEN;
   delete env.APP_API_HOST;
-  const child = spawn('/bin/bash', ['-s'], {
+  return spawn(shell, ['-c', script], {
     cwd: resolve(__dirname, '..', '..'),
     env,
     detached: true,
-    stdio: ['pipe', 'pipe', 'pipe'],
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
-  child.stdin.end(script + input);
-  return child;
 }
 
-// Real case: a user pastes README section 3's blocks into two terminals and types the tokens; a token on a command line
-// lands in shell history, an exported approval token reaches an agent started from that shell, and a pasted `read` line
-// swallows the next pasted line as the token.
-test('A14: following README section 3 in two fresh terminals gives the caller the server tokens; /health answers 200', async () => {
+// Real case: a user follows README section 3 in two terminals; the caller terminal must hold the same agent token (else
+// curl sends an empty Bearer and gets 401) and never the human approval token.
+test('A14: README section 3 in two fresh terminals: server exports both tokens, caller only the agent token; /health 200', async () => {
   const text = readFileSync(README, 'utf8');
   const section = text.slice(text.indexOf('## 3. HTTP App API'), text.indexOf('### 쿠팡'));
-  const blocks = section.match(/```bash\n[\s\S]*?```/g) || [];
-  const serverBlock = blocks.find((b) => b.includes('node app-api/server.mjs'));
-  const callerBlock = blocks.find((b) => /^\s*curl .*\/health/m.test(b));
-  assert.ok(serverBlock && callerBlock && serverBlock !== callerBlock, 'separate server and caller blocks');
-  const reads = (block) => [...block.matchAll(/\bread -r (\w+)/g)].map((m) => m[1]);
-  assert.deepEqual(reads(serverBlock), ['APP_API_TOKEN', 'APP_API_CONFIRM_TOKEN'], 'server: both tokens typed at a prompt');
-  assert.deepEqual(reads(callerBlock), ['APP_API_TOKEN'], 'caller: only the agent token');
-  assert.doesNotMatch(callerBlock, /APP_API_CONFIRM_TOKEN/, 'the approval token stays out of the caller shell');
-  assert.doesNotMatch(text, /^\s*export\b.*APP_API_CONFIRM_TOKEN/m, 'no README block exports the approval token');
-  for (const block of text.match(/```bash\n[\s\S]*?```/g).filter((b) => /\bread -r /.test(b))) {
-    const lines = block.replace(/^```bash\n|```$/g, '').split('\n').filter((l) => l.trim() && !l.trim().startsWith('#'));
-    assert.match(`${lines[0]} ${lines.at(-1)}`, /^[({] [)}]$/, `one compound command, so a pasted read takes typed input:\n${block}`);
-  }
-  for (const block of [serverBlock, callerBlock]) {
-    assert.match(block, /stty -echo/, 'token input is not echoed');
-    assert.doesNotMatch(block, /^[^#\n]*APP_API_(CONFIRM_)?TOKEN=(?!"\$)/m, 'no token value on a command line');
-  }
-  const apiToken = 'readme-api-token\n';
+  const blocks = (section.match(/```bash\n[\s\S]*?```/g) || []).map((b) => b.replace(/^```bash\n|```$/g, '').trim());
+  assert.equal(blocks.length, 2, 'one server block and one caller block');
+  const [serverBlock, callerBlock] = blocks;
+  assert.deepEqual(serverBlock.split('\n'), [
+    "export APP_API_TOKEN='<에이전트용 비밀값>'",
+    "export APP_API_CONFIRM_TOKEN='<사람 승인용 비밀값>'",
+    'node app-api/server.mjs',
+  ]);
+  assert.equal(callerBlock.split('\n')[0], "export APP_API_TOKEN='<에이전트용 비밀값>'");
+  assert.match(callerBlock, /^curl .*\/health -H "Authorization: Bearer \$APP_API_TOKEN"$/m);
+  assert.doesNotMatch(callerBlock, /APP_API_CONFIRM_TOKEN/, 'the approval token stays out of the caller terminal');
+  assert.match(section, /같은 값으로 `APP_API_TOKEN`을 export/, 'one sentence tells the caller to export the same token');
 
+  const shells = ['/bin/bash', '/bin/zsh'].filter((s) => existsSync(s));
   const port = await freePort();
   const stateDir = mkdtempSync(join(tmpdir(), 'ifa-auth-readme-'));
-  const server = runReadmeBlock(serverBlock, apiToken + 'readme-confirm-token\n', port, { APP_API_PORT: String(port), IFA_FLEET_STATE_DIR: stateDir });
+  const server = runReadmeBlock('/bin/bash', serverBlock, port, { APP_API_PORT: String(port), IFA_FLEET_STATE_DIR: stateDir });
   try {
     let out = '';
     const ready = await new Promise((r) => {
@@ -603,12 +598,14 @@ test('A14: following README section 3 in two fresh terminals gives the caller th
       });
     });
     assert.equal(ready, true, out);
-    const caller = runReadmeBlock(callerBlock, apiToken, port);
-    let body = '';
-    caller.stdout.on('data', (c) => (body += c));
-    const code = await new Promise((r) => caller.on('exit', r));
-    assert.equal(code, 0);
-    assert.equal(JSON.parse(body.trim().split('\n').pop()).ok, true, body);
+    for (const shell of shells) {
+      const caller = runReadmeBlock(shell, callerBlock, port);
+      let body = '';
+      caller.stdout.on('data', (c) => (body += c));
+      const code = await new Promise((r) => caller.on('exit', r));
+      assert.equal(code, 0, shell);
+      assert.equal(JSON.parse(body.trim().split('\n').pop()).ok, true, `${shell}: ${body}`);
+    }
   } finally {
     if (server.exitCode === null && server.signalCode === null) {
       const exited = new Promise((r) => server.once('exit', r));

@@ -55,41 +55,36 @@ allow_chat_send_apps = ["com.iwilab.KakaoTalk", "카카오톡"]
 
 ## 3. HTTP App API 서버 실행
 
-비밀값은 화면에 보이지 않는 입력으로 받아 셸 기록(history)에 남기지 않습니다. 각 블록은 통째로 붙여 넣으면 됩니다.
-
-**터미널 1 — 서버 (두 비밀값은 서버에만 전달):**
+터미널 1 — 서버:
 
 ```bash
-# 필수 환경변수 (둘 다 비어 있지 않아야 하고 서로 달라야 함; 아니면 JSON 오류 한 줄을 남기고 exit 1):
-#   APP_API_TOKEN=...                 # 모든 요청(/health 포함)에 Authorization: Bearer <token> 필수
-#   APP_API_CONFIRM_TOKEN=...         # /confirm에는 Bearer에 더해 X-Confirm-Token 필수 (에이전트 자가승인 차단)
-# 옵션 환경변수:
-#   APP_API_HOST=127.0.0.1            # 다른 기기(LAN, Tailscale)에서 부르려면 0.0.0.0
-#   APP_API_PORT=8787
-#   IFA_BIN=/path/to/ifa
-#   APP_API_AI_FALLBACK_CMD="..."     # 레시피 실패 또는 /ask용 AI fallback 커맨드
-(
-  printf '에이전트용 비밀값: '; stty -echo; read -r APP_API_TOKEN; stty echo; echo
-  printf '사람 승인용 비밀값: '; stty -echo; read -r APP_API_CONFIRM_TOKEN; stty echo; echo
-  APP_API_TOKEN="$APP_API_TOKEN" APP_API_CONFIRM_TOKEN="$APP_API_CONFIRM_TOKEN" node app-api/server.mjs
-)
+export APP_API_TOKEN='<에이전트용 비밀값>'
+export APP_API_CONFIRM_TOKEN='<사람 승인용 비밀값>'
+node app-api/server.mjs
 ```
 
-**터미널 2 — 호출 (터미널 1과 같은 에이전트용 비밀값만 넣음):**
+필수 환경변수 (둘 다 비어 있지 않아야 하고 서로 달라야 합니다. 아니면 JSON 오류 한 줄을 남기고 exit 1):
+
+- `APP_API_TOKEN`: 모든 요청(`/health` 포함)에 `Authorization: Bearer <token>` 필수
+- `APP_API_CONFIRM_TOKEN`: `/confirm`에는 Bearer에 더해 `X-Confirm-Token` 필수 (에이전트 자가승인 차단)
+
+옵션 환경변수:
+
+- `APP_API_HOST` (기본 `127.0.0.1`; 다른 기기(LAN, Tailscale)에서 부르려면 `0.0.0.0`)
+- `APP_API_PORT` (기본 `8787`)
+- `IFA_BIN=/path/to/ifa`
+- `APP_API_AI_FALLBACK_CMD="..."`: 레시피 실패 또는 `/ask`용 AI fallback 커맨드
+
+터미널 2 — 호출: 아래 curl 예제를 실행하기 전에 이 터미널에서도 터미널 1과 같은 값으로 `APP_API_TOKEN`을 export합니다. 사람 승인용 비밀값은 이 터미널에 export하지 않습니다.
 
 ```bash
-{
-  printf '에이전트용 비밀값: '; stty -echo; read -r APP_API_TOKEN; stty echo; echo
-  export APP_API_TOKEN
-  curl -sS http://127.0.0.1:8787/health -H "Authorization: Bearer $APP_API_TOKEN"
-}
+export APP_API_TOKEN='<에이전트용 비밀값>'
+curl -sS http://127.0.0.1:8787/health -H "Authorization: Bearer $APP_API_TOKEN"
 ```
-
-아래 예제는 모두 터미널 2에서 실행합니다.
 
 - 토큰이 없거나 틀리면 401입니다.
 - `Host` 헤더는 `127.0.0.1`, `localhost`, `[::1]` 또는 설정한 `APP_API_HOST`에 서버가 실제로 듣는 포트를 붙인 값이어야 합니다. 그 밖의 값이나 빠진 `Host`는 403입니다.
-- `APP_API_HOST`가 `0.0.0.0` 또는 `::`이면 그 값 대신 이 컴퓨터의 네트워크 인터페이스가 요청 시점에 가진 IP 주소(IPv6는 `[...]`)를 허용합니다. `0.0.0.0`·`[::]` 자체와 `localhost` 밖의 도메인 이름은 계속 403입니다.
+- `APP_API_HOST`가 `0.0.0.0` 또는 `::`이면 그 값 대신 이 컴퓨터의 네트워크 인터페이스가 요청 시점에 가진 IP 주소(IPv6는 `[...]`)에 포트를 붙인 값을 허용합니다. `0.0.0.0`·`[::]` 자체와 `localhost` 밖의 도메인 이름은 계속 403입니다.
 - `Origin` 헤더를 보내는 요청(브라우저)은 `http://` + 위 허용 Host와 정확히 같을 때만 통과하고, 아니면 403입니다. `Origin`이 없는 요청(curl, `fleet-cli.mjs`)은 이 검사를 통과합니다.
 
 ### 쿠팡 (읽기 전용)
@@ -156,18 +151,12 @@ curl -sS -X POST http://127.0.0.1:8787/v1/apps/kakao/send \
 
 ```bash
 # 승인 & 전송 (1회용 토큰, approve: true + 방 이름 + 메시지 정확히 일치해야 실행)
-# 사람 승인용 비밀값은 이 요청에만 쓰고 셸 환경에 남기지 않음
-(
-  printf '사람 승인용 비밀값: '; stty -echo; read -r APP_API_CONFIRM_TOKEN; stty echo; echo
-  curl -sS -X POST http://127.0.0.1:8787/v1/apps/kakao/confirmations/<confirmationId>/confirm \
-    -H "Authorization: Bearer $APP_API_TOKEN" \
-    -H "Content-Type: application/json" \
-    -H "X-Confirm-Token: $APP_API_CONFIRM_TOKEN" \
-    -d '{"approve":true,"expectedRoom":"엄마","expectedMessage":"지금 출발해요"}'
-)
-```
+curl -sS -X POST http://127.0.0.1:8787/v1/apps/kakao/confirmations/<confirmationId>/confirm \
+  -H "Authorization: Bearer $APP_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "X-Confirm-Token: $APP_API_CONFIRM_TOKEN" \
+  -d '{"approve":true,"expectedRoom":"엄마","expectedMessage":"지금 출발해요"}'
 
-```bash
 # 취소 (draft 단계였다면 입력창 초안도 비움)
 curl -sS -X POST http://127.0.0.1:8787/v1/apps/kakao/confirmations/<confirmationId>/cancel \
   -H "Authorization: Bearer $APP_API_TOKEN" \
