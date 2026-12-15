@@ -116,6 +116,8 @@ fn local_date() -> Date {
     date_from_days(unix_now().as_secs() as i64 / 86_400)
 }
 
+pub fn zz_unused_probe() {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,5 +135,3 @@ mod tests {
         assert_eq!(stamp_utc(Duration::from_secs(86_400 + 61)), "19700102T000101Z");
     }
 }
-
-pub fn zz_unused_probe() {}
