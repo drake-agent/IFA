@@ -539,22 +539,24 @@ test('A11: every curl example in the README sends the Bearer; the confirm exampl
   assert.ok(commands.some((c) => c.includes('/confirm ')));
 });
 
-// Run a README bash block with placeholders filled in, in its own process group so it can be stopped.
-function runReadmeBlock(block, values, port, extraEnv = {}) {
-  let script = block.replace(/^```bash\n|```$/g, '').replaceAll('8787', String(port));
-  for (const [placeholder, value] of Object.entries(values)) script = script.replaceAll(placeholder, value);
+// Run a README bash block in its own process group (so it can be stopped), typing `input` on its stdin.
+function runReadmeBlock(block, input, port, extraEnv = {}) {
+  const script = block.replace(/^```bash\n|```$/g, '').replaceAll('8787', String(port));
   const env = { ...process.env, ...extraEnv };
   delete env.APP_API_TOKEN;
   delete env.APP_API_CONFIRM_TOKEN;
   delete env.APP_API_HOST;
-  return spawn('/bin/sh', ['-c', script], {
+  const child = spawn('/bin/sh', ['-c', script], {
     cwd: resolve(__dirname, '..', '..'),
     env,
     detached: true,
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ['pipe', 'pipe', 'pipe'],
   });
+  child.stdin.end(input);
+  return child;
 }
 
+// Real case: a user types both tokens into README section 3's two terminals; a token on a command line lands in shell history.
 test('A14: following README section 3 in two fresh terminals gives the caller the server tokens; /health answers 200', async () => {
   const text = readFileSync(README, 'utf8');
   const section = text.slice(text.indexOf('## 3. HTTP App API'), text.indexOf('### 쿠팡'));
@@ -562,24 +564,24 @@ test('A14: following README section 3 in two fresh terminals gives the caller th
   const serverBlock = blocks.find((b) => b.includes('node app-api/server.mjs'));
   const callerBlock = blocks.find((b) => /^curl .*\/health/m.test(b));
   assert.ok(serverBlock && callerBlock && serverBlock !== callerBlock, 'separate server and caller blocks');
-  const values = {};
-  for (const [name, synthetic] of [['APP_API_TOKEN', 'readme-api-token'], ['APP_API_CONFIRM_TOKEN', 'readme-confirm-token']]) {
-    const exported = (block) => block.match(new RegExp(`^export ${name}='(<[^>\\n]+>)'$`, 'm'))?.[1];
-    assert.ok(exported(serverBlock), `server block exports ${name}`);
-    assert.equal(exported(callerBlock), exported(serverBlock), `caller block exports the same ${name}`);
-    values[exported(serverBlock)] = synthetic;
+  const reads = (block) => [...block.matchAll(/\bread -r (\w+)/g)].map((m) => m[1]);
+  for (const block of [serverBlock, callerBlock]) {
+    assert.deepEqual(reads(block), ['APP_API_TOKEN', 'APP_API_CONFIRM_TOKEN'], 'tokens are typed at a prompt, in this order');
+    assert.match(block, /stty -echo/, 'token input is not echoed');
+    assert.doesNotMatch(block, /^[^#\n]*APP_API_(CONFIRM_)?TOKEN=/m, 'no token value on a command line');
   }
+  const tokens = 'readme-api-token\nreadme-confirm-token\n';
 
   const port = await freePort();
   const stateDir = mkdtempSync(join(tmpdir(), 'ifa-auth-readme-'));
-  const server = runReadmeBlock(serverBlock, values, port, { APP_API_PORT: String(port), IFA_FLEET_STATE_DIR: stateDir });
+  const server = runReadmeBlock(serverBlock, tokens, port, { APP_API_PORT: String(port), IFA_FLEET_STATE_DIR: stateDir });
   try {
     let out = '';
     const ready = await new Promise((r) => {
       const timer = setTimeout(() => r(false), 10_000);
       server.stdout.on('data', (c) => {
         out += c;
-        if (out.includes('\n')) {
+        if (out.includes('"service":"ifa-app-api"')) {
           clearTimeout(timer);
           r(true);
         }
@@ -591,12 +593,12 @@ test('A14: following README section 3 in two fresh terminals gives the caller th
       });
     });
     assert.equal(ready, true, out);
-    const caller = runReadmeBlock(callerBlock, values, port);
+    const caller = runReadmeBlock(callerBlock, tokens, port);
     let body = '';
     caller.stdout.on('data', (c) => (body += c));
     const code = await new Promise((r) => caller.on('exit', r));
     assert.equal(code, 0);
-    assert.equal(JSON.parse(body).ok, true, body);
+    assert.equal(JSON.parse(body.trim().split('\n').pop()).ok, true, body);
   } finally {
     if (server.exitCode === null && server.signalCode === null) {
       const exited = new Promise((r) => server.once('exit', r));

@@ -55,11 +55,14 @@ allow_chat_send_apps = ["com.iwilab.KakaoTalk", "카카오톡"]
 
 ## 3. HTTP App API 서버 실행
 
+두 터미널 모두 비밀값을 화면에 보이지 않는 입력으로 받아, 셸 기록(history)에 남기지 않습니다.
+
 **터미널 1 — 서버:**
 
 ```bash
-export APP_API_TOKEN='<에이전트용 비밀값>'
-export APP_API_CONFIRM_TOKEN='<사람 승인용 비밀값>'
+printf '에이전트용 비밀값: '; stty -echo; read -r APP_API_TOKEN; stty echo; echo
+printf '사람 승인용 비밀값: '; stty -echo; read -r APP_API_CONFIRM_TOKEN; stty echo; echo
+export APP_API_TOKEN APP_API_CONFIRM_TOKEN
 node app-api/server.mjs
 # 필수 환경변수 (둘 다 비어 있지 않아야 하고 서로 달라야 함; 아니면 JSON 오류 한 줄을 남기고 exit 1):
 #   APP_API_TOKEN=...                 # 모든 요청(/health 포함)에 Authorization: Bearer <token> 필수
@@ -74,8 +77,9 @@ node app-api/server.mjs
 **터미널 2 — 호출 (터미널 1과 같은 두 값을 넣음):**
 
 ```bash
-export APP_API_TOKEN='<에이전트용 비밀값>'
-export APP_API_CONFIRM_TOKEN='<사람 승인용 비밀값>'
+printf '에이전트용 비밀값: '; stty -echo; read -r APP_API_TOKEN; stty echo; echo
+printf '사람 승인용 비밀값: '; stty -echo; read -r APP_API_CONFIRM_TOKEN; stty echo; echo
+export APP_API_TOKEN APP_API_CONFIRM_TOKEN
 curl -sS http://127.0.0.1:8787/health -H "Authorization: Bearer $APP_API_TOKEN"
 ```
 
