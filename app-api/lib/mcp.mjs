@@ -1,5 +1,5 @@
 import { CallQueue } from './queue.mjs';
-import { ConfirmationStore } from './confirmations.mjs';
+import { ConfirmationStore, confirmAndSend } from './confirmations.mjs';
 import { createIfaRunner, validateUdid } from './ifa-runner.mjs';
 import { PauseController } from './pause.mjs';
 import { SomController } from './som-controller.mjs';
@@ -626,42 +626,30 @@ export function createAppApiMcpHandler(options = {}) {
         );
       }
 
-      const claimed = confirmations.claimForConfirm(args.confirmation_id, {
-        approve: args.approve,
-        expectedRoom: args.expected_room,
-        expectedMessage: args.expected_message,
+      const confirmed = await confirmAndSend({
+        store: confirmations,
+        queue,
+        pause: pauseController,
+        confirmationId: args.confirmation_id,
+        approval: { approve: args.approve, expectedRoom: args.expected_room, expectedMessage: args.expected_message },
+        send: async (pending) => {
+          const out = await runner.runRecipe(
+            'kakao-send-confirm',
+            { confirmed: true, room: pending.room, message: pending.message, app: pending.appBundle },
+            { udid: pending.udid },
+          );
+          return out.ok
+            ? { state: 'succeeded', path: 'recipe', answer: out.outputs }
+            : { state: 'failed', path: 'recipe', error: out.error, outcome: out.outcome };
+        },
       });
-      if (!claimed.ok) {
-        return stripImageAndFormatToolResult({ ok: false, error: claimed }, true);
+      if (confirmed.claim) {
+        return stripImageAndFormatToolResult({ ok: false, error: confirmed.claim }, true);
       }
-
-      const pending = claimed.item;
-      const pauseCheck = pauseController.assertNotPaused(pending.udid);
-      if (!pauseCheck.ok) {
-        confirmations.markFailed(pending.confirmationId, { code: pauseCheck.code, message: pauseCheck.message });
-        return stripImageAndFormatToolResult({ ok: false, state: 'needs_user_control', error: pauseCheck }, true);
+      if (confirmed.pause) {
+        return stripImageAndFormatToolResult({ ok: false, state: 'needs_user_control', error: confirmed.pause }, true);
       }
-
-      const res = await queue.enqueue({ app: 'kakao', action: 'send_confirm', udid: pending.udid }, async () => {
-        const validNow = confirmations.checkValidBeforeSend(pending.confirmationId);
-        if (!validNow.ok) {
-          return { state: 'failed', path: 'confirmation', error: validNow };
-        }
-        const out = await runner.runRecipe(
-          'kakao-send-confirm',
-          { confirmed: true, room: pending.room, message: pending.message, app: pending.appBundle },
-          { udid: pending.udid },
-        );
-        if (out.ok) {
-          const updated = confirmations.markSent(pending.confirmationId, out.outputs);
-          return { state: 'succeeded', path: 'recipe', confirmation: updated, answer: out.outputs };
-        }
-        const isUnknown = out.outcome === 'unknown';
-        const updated = isUnknown
-          ? confirmations.markUnknown(pending.confirmationId, out.error)
-          : confirmations.markFailed(pending.confirmationId, out.error);
-        return { state: 'failed', path: 'recipe', confirmation: updated, error: out.error };
-      });
+      const res = confirmed.call;
       return stripImageAndFormatToolResult(res, res.state !== 'succeeded');
     }
 
