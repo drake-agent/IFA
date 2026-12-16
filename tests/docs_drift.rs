@@ -245,7 +245,11 @@ const LLMS_FULL_SOURCES: [&str; 8] = [
     "docs/explanation/architecture.md",
 ];
 
-const REGENERATE_LLMS_FULL: &str = "cargo test --locked --test docs_drift -- --ignored regenerate_llms_full";
+/// Set to `1` to let `regenerate_llms_full` write; a plain `cargo test -- --ignored` leaves the file alone.
+const REGENERATE_OPT_IN: &str = "REGENERATE_LLMS_FULL";
+
+const REGENERATE_LLMS_FULL: &str =
+    "REGENERATE_LLMS_FULL=1 cargo test --locked --test docs_drift -- --ignored regenerate_llms_full";
 
 /// One `# === <path> ===` section per source: the header, a blank line, then the page.
 fn llms_full_sections() -> Vec<(&'static str, String)> {
@@ -288,6 +292,10 @@ fn llms_full_is_the_bundled_docs() {
 #[test]
 #[ignore = "writes llms-full.txt; run to regenerate it"]
 fn regenerate_llms_full() {
+    if std::env::var(REGENERATE_OPT_IN).as_deref() != Ok("1") {
+        eprintln!("llms-full.txt left as is; regenerate it with `{REGENERATE_LLMS_FULL}`");
+        return;
+    }
     std::fs::write(Path::new(ROOT).join("llms-full.txt"), build_llms_full()).expect("cannot write llms-full.txt");
 }
 
