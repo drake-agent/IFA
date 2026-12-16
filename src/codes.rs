@@ -47,6 +47,7 @@ codes! {
     LAUNCH_FAILED = "launch_failed",
     LAUNCH_NOT_VERIFIED = "launch_not_verified",
     LIST_UNCERTAIN = "list_uncertain",
+    LISTEN_FAILED = "listen_failed",
     MEDIA_FAILED = "media_failed",
     MULTIPLE_DEVICES = "multiple_devices",
     NO_CAPTURE = "no_capture",
@@ -100,6 +101,6 @@ mod tests {
         for (name, text) in NAMES.iter().zip(ALL) {
             assert_eq!(name.to_lowercase(), *text, "a constant is named after its code");
         }
-        assert_eq!(ALL.len(), 72);
+        assert_eq!(ALL.len(), 73);
     }
 }

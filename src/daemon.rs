@@ -3,6 +3,7 @@
 //! after its idle time.
 
 mod calls;
+mod view;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -263,6 +264,10 @@ async fn serve(daemon: Arc<Daemon>, conn: Conn) {
         reply(&mut conn, &v).await;
         return;
     };
+    if matches!(command.run, Run::View) {
+        view::serve(daemon, conn, req.args, received).await;
+        return;
+    }
 
     daemon.touch();
     let mut state = daemon.state.lock().await;
@@ -353,7 +358,7 @@ async fn dispatch(daemon: &Daemon, state: &mut State, run: Run, args: Value) -> 
             crate::script::run(args, limits, &mut c).await
         }
         // Answered before a command is queued.
-        Run::Ping | Run::Shutdown => Ok(Fields::new()),
+        Run::Ping | Run::Shutdown | Run::View => Ok(Fields::new()),
     }
 }
 
@@ -373,6 +378,7 @@ async fn status(daemon: &Daemon, state: &mut State) -> Fields {
             };
             out.insert("capture".into(), capture);
             out.insert("recording".into(), recording);
+            out.insert("views".into(), json!(ctx.viewers.count()));
         }
         None => {
             out.insert("udid".into(), json!(daemon.udid));
@@ -384,6 +390,7 @@ async fn status(daemon: &Daemon, state: &mut State) -> Fields {
             out.insert("ax_restarts".into(), json!(0));
             out.insert("capture".into(), json!({"state": "none"}));
             out.insert("recording".into(), Value::Null);
+            out.insert("views".into(), json!(0));
         }
     }
     out.insert("udid".into(), json!(daemon.udid));

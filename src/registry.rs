@@ -38,6 +38,8 @@ pub enum Run {
     Script,
     DropTunnel,
     MediaStatus,
+    /// The live view: a reply line, then frames on the same connection.
+    View,
 }
 
 /// Who may call a command.
@@ -268,6 +270,7 @@ pub const COMMANDS: &[Command] = &[
         .args(&["action", "path", "display"])
         .global("record", Shape::First("action"))
         .tool(),
+    cmd("view", Run::View).args(&["display"]),
     cmd("status", Run::Status),
     cmd("debug_drop_tunnel", Run::DropTunnel).reach(Reach::Debug),
     cmd("debug_media_status", Run::MediaStatus).reach(Reach::Debug),
@@ -449,7 +452,7 @@ mod tests {
     fn budgets_match_the_acceptance_list() {
         let text = include_str!("../spec/acceptance-data/daemon_budget.txt");
         let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-        assert_eq!(lines.len(), 24);
+        assert_eq!(lines.len(), 25);
         for line in &lines {
             let (name, secs) = line.split_once(' ').unwrap();
             assert_eq!(format!("{}s", budget_secs(name)), secs, "{name}");

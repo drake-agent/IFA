@@ -3,11 +3,12 @@
 //! Layers, top to bottom. A module uses the layers below its own and, with
 //! no cycle, modules of its own layer; never one above (`tests/layers.rs`
 //! checks both):
-//! surfaces (main, cli, client, daemon, mcp, script, batch, human) →
+//! surfaces (main, cli, client, daemon, mcp, script, batch, human,
+//! viewer) →
 //! commands (registry: the command table and dispatch) →
 //! handlers (actions, typing, dnd, listread, doctor, diagnose, devices,
 //! connect, scripts) → context (ctx: what a daemon holds for its phone) →
-//! streams (syslog, record) → device (device: the session, the input gate
+//! streams (syslog, record, view) → device (device: the session, the input gate
 //! and the phones; video, ddi) → reading (ax, selector, geometry, guard,
 //! keys) → model (display, gesture, link, tree) → transport (usbmux, route,
 //! addr, wireless) → base (reply, codes, config, env, log, paths, i18n,
@@ -53,6 +54,7 @@ pub mod video;
 // streams
 pub mod record;
 pub mod syslog;
+pub mod view;
 
 // context
 pub mod ctx;
@@ -79,3 +81,4 @@ pub mod daemon;
 pub mod human;
 pub mod mcp;
 pub mod script;
+pub mod viewer;

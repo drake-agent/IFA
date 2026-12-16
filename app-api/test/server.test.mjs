@@ -2,8 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createAppApiServer } from '../lib/http.mjs';
 
+const TEST_TOKEN = 'test-api-token';
+const TEST_CONFIRM_TOKEN = 'test-confirm-token';
+
 async function startTestServer(options = {}) {
-  const ctx = createAppApiServer({ apiToken: null, confirmToken: null, aiFallback: null, ...options });
+  const ctx = createAppApiServer({ apiToken: TEST_TOKEN, confirmToken: TEST_CONFIRM_TOKEN, aiFallback: null, ...options });
   await new Promise((resolve) => ctx.server.listen(0, '127.0.0.1', resolve));
   const { port } = ctx.server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
@@ -17,7 +20,7 @@ async function startTestServer(options = {}) {
 async function postJson(url, body, headers = {}) {
   const res = await fetch(url, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', ...headers },
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${TEST_TOKEN}`, ...headers },
     body: JSON.stringify(body),
   });
   return { status: res.status, body: await res.json() };
@@ -216,6 +219,37 @@ test('read-only AI fallback recovers from real IFA outcome=unknown script_failed
     // Oversized body returns clean HTTP 413 instead of resetting the socket.
     const huge = await postJson(`${srv.baseUrl}/v1/apps/coupang/search`, { query: 'a'.repeat(70_000) });
     assert.equal(huge.status, 413);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('KakaoTalk /confirm leaves the confirmation in state unknown when kakao-send-confirm outcome is unknown', async () => {
+  const runner = {
+    async runRecipe(recipe, args) {
+      if (recipe === 'kakao-send-prepare') {
+        return { ok: true, outcome: 'done', outputs: { prepared: true, sent: false, room: args.room, message: args.message } };
+      }
+      if (recipe === 'kakao-send-confirm') {
+        return { ok: false, outcome: 'unknown', error: { code: 'script_failed', message: '보내기 후 화면 확인 실패' } };
+      }
+      throw new Error(`Unexpected recipe ${recipe}`);
+    },
+  };
+  const srv = await startTestServer({ runner });
+  const humanAuth = { 'x-confirm-token': TEST_CONFIRM_TOKEN };
+  try {
+    const prep = await postJson(`${srv.baseUrl}/v1/apps/kakao/send`, { room: '엄마', message: '도착했어요' });
+    assert.equal(prep.status, 202);
+    const { confirmationId } = prep.body.confirmation;
+
+    const confirm = await postJson(
+      `${srv.baseUrl}/v1/apps/kakao/confirmations/${confirmationId}/confirm`,
+      { approve: true, expectedRoom: '엄마', expectedMessage: '도착했어요' },
+      humanAuth,
+    );
+    assert.equal(confirm.body.confirmation.state, 'unknown');
+    assert.equal(srv.confirmations.get(confirmationId).state, 'unknown');
   } finally {
     await srv.close();
   }

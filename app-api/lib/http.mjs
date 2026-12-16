@@ -1,6 +1,9 @@
 import http from 'node:http';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { isIPv6 } from 'node:net';
+import { networkInterfaces as osNetworkInterfaces } from 'node:os';
 import { CallQueue } from './queue.mjs';
-import { ConfirmationStore } from './confirmations.mjs';
+import { ConfirmationStore, confirmAndSend } from './confirmations.mjs';
 import { createIfaRunner, validateUdid } from './ifa-runner.mjs';
 import { PauseController } from './pause.mjs';
 import { SomController } from './som-controller.mjs';
@@ -12,6 +15,7 @@ import {
   validateAnswerAgainstShape,
   validateAnswerShapeSchema,
 } from './fallback.mjs';
+import { env, LIMITS } from './settings.mjs';
 
 const SUPPORTED_APPS = new Set(['coupang', 'toss', 'kakao']);
 const MAX_BODY_BYTES = 64 * 1024;
@@ -118,26 +122,86 @@ export function createAppApiServer(options = {}) {
       visionHandler: defaultVisionHandler,
       ...(options.fleetOptions || {}),
     });
-  const apiToken = options.apiToken !== undefined ? options.apiToken : process.env.APP_API_TOKEN || null;
+  const apiToken = options.apiToken !== undefined ? options.apiToken : env('APP_API_TOKEN');
   // Separate human-approval secret for /confirm so an agent holding only APP_API_TOKEN cannot self-approve sends.
   const confirmToken =
-    options.confirmToken !== undefined ? options.confirmToken : process.env.APP_API_CONFIRM_TOKEN || null;
+    options.confirmToken !== undefined ? options.confirmToken : env('APP_API_CONFIRM_TOKEN');
+  const bindHost = String(options.host !== undefined ? options.host : env('APP_API_HOST', '')).toLowerCase();
+  const bareBind = bindHost.replace(/^\[(.*)\]$/, '$1');
+  // Any spelling of the all-zero address (0.0.0.0, ::, 0:0:0:0:0:0:0:0, [::]) is a wildcard bind.
+  const wildcardBind = bareBind === '0.0.0.0' || (isIPv6(bareBind) && /^[0:]+$/.test(bareBind));
+  const networkInterfaces = options.networkInterfaces || osNetworkInterfaces;
 
+  // Constant-time; an unset expected token or a non-string credential never matches.
+  function tokenMatches(given, expected) {
+    if (typeof expected !== 'string' || !expected || typeof given !== 'string') return false;
+    const digest = (v) => createHash('sha256').update(v, 'utf8').digest();
+    return timingSafeEqual(digest(given), digest(expected));
+  }
+
+  // Canonical `host[:port]` (lowercase, compressed IPv6, default port dropped), or null for anything
+  // that is not a bare authority.
+  function normalizeHost(value) {
+    if (typeof value !== 'string' || !value || /[\s/?#@\\]/.test(value)) return null;
+    try {
+      return new URL(`http://${value}`).host;
+    } catch {
+      return null;
+    }
+  }
+
+  const bracketV6 = (h) => (h.includes(':') && !h.startsWith('[') ? `[${h}]` : h);
+
+  // Addresses this machine's interfaces own right now; an unreadable list yields none (fail closed).
+  function interfaceAddresses() {
+    try {
+      return Object.values(networkInterfaces() || {})
+        .flat()
+        .map((i) => (i && typeof i.address === 'string' ? i.address.split('%')[0] : ''))
+        .filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  // A wildcard bind admits the machine's own interface addresses, never the wildcard literal itself.
+  function allowedHosts() {
+    const { port } = server.address();
+    const names = ['127.0.0.1', 'localhost', '[::1]'];
+    if (wildcardBind) names.push(...interfaceAddresses().map(bracketV6));
+    else if (bindHost) names.push(bracketV6(bindHost));
+    const allowed = new Set(names.map((n) => normalizeHost(`${n}:${port}`)).filter(Boolean));
+    allowed.delete(normalizeHost(`0.0.0.0:${port}`));
+    allowed.delete(normalizeHost(`[::]:${port}`));
+    return allowed;
+  }
+
+  // Bearer on every request (401), then Host and Origin allowlist (403).
   function checkAuth(req, res) {
-    if (!apiToken) return true;
-    const header = req.headers.authorization || '';
-    if (header === `Bearer ${apiToken}`) return true;
-    sendJson(res, 401, {
-      error: { code: 'unauthorized', message: 'Missing or invalid Bearer token' },
-    });
-    return false;
+    const header = req.headers.authorization;
+    const given = typeof header === 'string' && header.startsWith('Bearer ') ? header.slice(7) : null;
+    if (!tokenMatches(given, apiToken)) {
+      sendJson(res, 401, {
+        error: { code: 'unauthorized', message: 'Missing or invalid Bearer token' },
+      });
+      return false;
+    }
+    const allowed = allowedHosts();
+    const origin = req.headers.origin;
+    const originOk =
+      origin === undefined ||
+      (typeof origin === 'string' && origin.toLowerCase().startsWith('http://') && allowed.has(normalizeHost(origin.slice(7))));
+    if (!allowed.has(normalizeHost(req.headers.host)) || !originOk) {
+      sendJson(res, 403, {
+        error: { code: 'forbidden_origin', message: 'Host or Origin is not an allowed local address of this server' },
+      });
+      return false;
+    }
+    return true;
   }
 
   function checkConfirmAuth(req, res) {
-    if (!confirmToken) return true;
-    const confirmHeader = req.headers['x-confirm-token'] || '';
-    const authHeader = req.headers.authorization || '';
-    if (confirmHeader === confirmToken || authHeader === `Bearer ${confirmToken}`) return true;
+    if (tokenMatches(req.headers['x-confirm-token'], confirmToken)) return true;
     sendJson(res, 403, {
       error: {
         code: 'confirm_token_required',
@@ -259,8 +323,10 @@ export function createAppApiServer(options = {}) {
     sendJson(res, status, call);
   }
 
-  const server = http.createServer(async (req, res) => {
+  // requireHostHeader: false lets checkAuth answer a missing Host with 403 instead of Node's bare 400.
+  const server = http.createServer({ requireHostHeader: false }, async (req, res) => {
     try {
+      if (!checkAuth(req, res)) return;
       const url = new URL(req.url || '/', 'http://localhost');
       const pathname = url.pathname.replace(/\/+$/, '') || '/';
       const method = (req.method || 'GET').toUpperCase();
@@ -269,8 +335,6 @@ export function createAppApiServer(options = {}) {
         sendJson(res, 200, { ok: true, service: 'ifa-app-api', apps: Array.from(SUPPORTED_APPS) });
         return;
       }
-
-      if (!checkAuth(req, res)) return;
 
       if (method === 'GET' && pathname === '/v1/apps') {
         sendJson(res, 200, {
@@ -497,7 +561,7 @@ export function createAppApiServer(options = {}) {
           () =>
             somController.waitAuth({
               udid,
-              timeoutMs: body.timeoutMs ?? 30_000,
+              timeoutMs: body.timeoutMs ?? LIMITS.defaultWaitMs,
               pollIntervalMs: body.pollIntervalMs ?? 1500,
               som: body.som !== false,
               ocr: body.ocr === true,
@@ -819,40 +883,15 @@ export function createAppApiServer(options = {}) {
           return;
         }
 
-        const claimed = confirmations.claimForConfirm(confirmationId, {
-          approve: body.approve,
-          expectedRoom: body.expectedRoom,
-          expectedMessage: body.expectedMessage,
-        });
-        if (!claimed.ok) {
-          sendJson(res, claimed.status, { error: { code: claimed.code, message: claimed.message } });
-          return;
-        }
-
-        const pending = claimed.item;
-        const pauseCheck = pauseController.assertNotPaused(pending.udid);
-        if (!pauseCheck.ok) {
-          confirmations.markFailed(confirmationId, { code: pauseCheck.code, message: pauseCheck.message });
-          sendJson(res, 409, {
-            state: 'needs_user_control',
-            error: { code: pauseCheck.code, message: pauseCheck.message, pause: pauseCheck.pause },
-          });
-          return;
-        }
-        const call = await queue.enqueue(
-          { app: 'kakao', action: 'send_confirm', udid: pending.udid, waitMs: body.waitMs },
-          async () => {
-            const validNow = confirmations.checkValidBeforeSend(confirmationId);
-            if (!validNow.ok) {
-              return {
-                state: 'failed',
-                path: 'confirmation',
-                confirmation: confirmations.get(confirmationId),
-                error: { code: validNow.code, message: validNow.message },
-              };
-            }
-
-            const executed = await runRecipeWithFallback({
+        const confirmed = await confirmAndSend({
+          store: confirmations,
+          queue,
+          pause: pauseController,
+          confirmationId,
+          approval: { approve: body.approve, expectedRoom: body.expectedRoom, expectedMessage: body.expectedMessage },
+          waitMs: body.waitMs,
+          send: (pending) =>
+            runRecipeWithFallback({
               app: 'kakao',
               action: 'send_confirm',
               recipe: 'kakao-send-confirm',
@@ -864,26 +903,19 @@ export function createAppApiServer(options = {}) {
                 message: pending.message,
                 app: pending.appBundle,
               },
-            });
-            if (executed.state === 'succeeded') {
-              const updated = confirmations.markSent(confirmationId, executed.answer);
-              return {
-                state: 'succeeded',
-                path: 'recipe',
-                confirmation: updated,
-                answer: executed.answer,
-              };
-            }
-            const isUnknown = executed.error?.outcome === 'unknown';
-            const updated = isUnknown
-              ? confirmations.markUnknown(confirmationId, executed.error)
-              : confirmations.markFailed(confirmationId, executed.error);
-            return {
-              ...executed,
-              confirmation: updated,
-            };
-          },
-        );
+            }),
+        });
+        if (confirmed.claim) {
+          const { status, code, message } = confirmed.claim;
+          sendJson(res, status, { error: { code, message } });
+          return;
+        }
+        if (confirmed.pause) {
+          const { code, message, pause } = confirmed.pause;
+          sendJson(res, 409, { state: 'needs_user_control', error: { code, message, pause } });
+          return;
+        }
+        const { call } = confirmed;
         respondCall(res, call);
         return;
       }

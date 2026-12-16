@@ -201,3 +201,32 @@ test('stdio mcp-server.mjs process answers initialize and tools/list cleanly', a
   assert.equal(lines[0].result.serverInfo.name, 'ifa-app-api');
   assert.equal(lines[1].result.tools.length, 25);
 });
+
+test('MCP kakao_send_confirm leaves the confirmation in state unknown when kakao-send-confirm outcome is unknown', async () => {
+  const runner = {
+    async runRecipe(recipe, args) {
+      if (recipe === 'kakao-send-prepare') {
+        return { ok: true, outcome: 'done', outputs: { prepared: true, sent: false, room: args.room, message: args.message } };
+      }
+      if (recipe === 'kakao-send-confirm') {
+        return { ok: false, outcome: 'unknown', error: { code: 'script_failed', message: '보내기 후 화면 확인 실패' } };
+      }
+      return { ok: true, outcome: 'done', outputs: {} };
+    },
+  };
+  const mcp = createAppApiMcpHandler({ runner, confirmToken: 'human-secret-42' });
+  const call = (id, name, args) => mcp.handleMessage({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } });
+
+  const prep = await call(1, 'kakao_send_prepare', { room: '엄마', message: '도착!' });
+  const cfmId = JSON.parse(prep.result.content[0].text).confirmation.confirmationId;
+  const confirm = await call(2, 'kakao_send_confirm', {
+    confirmation_id: cfmId,
+    approve: true,
+    expected_room: '엄마',
+    expected_message: '도착!',
+    confirm_token: 'human-secret-42',
+  });
+  assert.equal(confirm.result.isError, true);
+  assert.equal(JSON.parse(confirm.result.content[0].text).confirmation.state, 'unknown');
+  assert.equal(mcp.confirmations.get(cfmId).state, 'unknown');
+});

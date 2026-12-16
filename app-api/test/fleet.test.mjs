@@ -1,16 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { FleetManager } from '../lib/fleet.mjs';
+import { JOB_TRANSITIONS, TERMINAL, setJobState } from '../lib/fleet-job-state.mjs';
 import { createAppApiServer } from '../lib/http.mjs';
 import { createAppApiMcpHandler } from '../lib/mcp.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const FLEET_CLI = resolve(__dirname, '..', 'fleet-cli.mjs');
+const TEST_AUTH = { apiToken: 'test-api-token', confirmToken: 'test-confirm-token' };
+const AUTH_HEADER = { authorization: `Bearer ${TEST_AUTH.apiToken}` };
 
 function makeTempDir() {
   return mkdtempSync(join(tmpdir(), 'ifa-fleet-test-'));
@@ -356,6 +359,7 @@ test('HTTP /v1/fleet/*, MCP fleet_* tools, and fleet-cli.mjs --server work end-t
 
   const { server, fleet } = createAppApiServer({
     runner,
+    ...TEST_AUTH,
     fleetOptions: { stateDir: dir, captureScreenshotOnStuck: false },
   });
 
@@ -365,7 +369,7 @@ test('HTTP /v1/fleet/*, MCP fleet_* tools, and fleet-cli.mjs --server work end-t
 
   try {
     // 1) Sync devices via HTTP
-    const syncRes = await fetch(`${baseUrl}/v1/fleet/devices/sync`, { method: 'POST' });
+    const syncRes = await fetch(`${baseUrl}/v1/fleet/devices/sync`, { method: 'POST', headers: AUTH_HEADER });
     assert.equal(syncRes.status, 200);
     const syncBody = await syncRes.json();
     assert.equal(syncBody.count, 2);
@@ -373,7 +377,7 @@ test('HTTP /v1/fleet/*, MCP fleet_* tools, and fleet-cli.mjs --server work end-t
     // 2) Enqueue job via HTTP & wait
     const jobRes = await fetch(`${baseUrl}/v1/fleet/jobs`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...AUTH_HEADER },
       body: JSON.stringify({ device: 'any_free', workflow: { name: 'ping-job', recipe: 'demo' }, waitMs: 5000 }),
     });
     assert.equal(jobRes.status, 200);
@@ -382,7 +386,7 @@ test('HTTP /v1/fleet/*, MCP fleet_* tools, and fleet-cli.mjs --server work end-t
 
     // 3) Run fleet-cli.mjs status --server
     const cliOut = await new Promise((resolveCli, rejectCli) => {
-      const child = spawn(process.execPath, [FLEET_CLI, 'status', '--server', baseUrl], { stdio: ['ignore', 'pipe', 'pipe'] });
+      const child = spawn(process.execPath, [FLEET_CLI, 'status', '--server', baseUrl, '--token', TEST_AUTH.apiToken], { stdio: ['ignore', 'pipe', 'pipe'] });
       let out = '';
       let err = '';
       child.stdout.on('data', (c) => (out += c.toString('utf8')));
@@ -664,6 +668,7 @@ test('worker exceptions pause cleanly without hanging waiters, recovered queued 
 
     const { server, fleet, queue } = createAppApiServer({
       runner,
+      ...TEST_AUTH,
       fleetOptions: { stateDir: dir, captureScreenshotOnStuck: false },
     });
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
@@ -682,14 +687,14 @@ test('worker exceptions pause cleanly without hanging waiters, recovered queued 
       // 2) Legacy POST /v1/devices/:udid/resume delegates cleanly to Fleet (requires confirmUnknown for exception)
       const legacyRefused = await fetch(`${baseUrl}/v1/devices/IPHONE-EXC/resume`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', ...AUTH_HEADER },
         body: JSON.stringify({}),
       });
       assert.equal(legacyRefused.status, 409);
 
       const legacyOk = await fetch(`${baseUrl}/v1/devices/IPHONE-EXC/resume`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', ...AUTH_HEADER },
         body: JSON.stringify({ action: 'retry', confirmUnknown: true }),
       });
       assert.equal(legacyOk.status, 200);
@@ -801,5 +806,43 @@ test('canary hash binds checkNetwork policy, rollout deduplicates alias/UDID and
     assert.equal(rVis.error.code, 'vision_handler_not_configured');
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('fleet job moves follow JOB_TRANSITIONS: every row succeeds, every other move throws', () => {
+  for (const { from, to, why } of JOB_TRANSITIONS) {
+    const job = { state: from };
+    setJobState(job, to, why);
+    assert.equal(job.state, to, `${from} -> ${to} (${why})`);
+  }
+  const states = new Set(JOB_TRANSITIONS.flatMap(({ from, to }) => [from, to]));
+  for (const from of [...states, 'cancelled']) {
+    for (const to of [...states, 'cancelled']) {
+      if (JOB_TRANSITIONS.some((r) => r.from === from && r.to === to)) continue;
+      const job = { state: from };
+      assert.throws(() => setJobState(job, to, 'test'), (err) => err.message.includes(`${from} -> ${to}`));
+      assert.equal(job.state, from);
+    }
+  }
+  for (const [from, to] of [['done', 'running'], ['failed', 'queued'], ['queued', 'done']]) {
+    assert.throws(() => setJobState({ state: from }, to, 'test'));
+  }
+});
+
+test('fleet job lifecycle: every state is reachable from queued and TERMINAL is {done, failed}', () => {
+  for (const { from } of JOB_TRANSITIONS) {
+    assert.ok(from === 'queued' || JOB_TRANSITIONS.some((r) => r.to === from), `${from} has no inbound row`);
+  }
+  assert.deepEqual([...TERMINAL].sort(), ['done', 'failed']);
+  assert.ok(Object.isFrozen(TERMINAL));
+});
+
+test('fleet job state is only written by setJobState and no cancelled state remains', () => {
+  for (const name of ['fleet.mjs', 'fleet-job-state.mjs']) {
+    const src = readFileSync(resolve(__dirname, '..', 'lib', name), 'utf8');
+    assert.doesNotMatch(src, /cancelled/, `${name} mentions cancelled`);
+    const writes = src.split('\n').filter((line) => /\.state\s*=[^=]/.test(line));
+    const allowed = name === 'fleet-job-state.mjs' ? ['  job.state = next;'] : [];
+    assert.deepEqual(writes, allowed, `${name} writes job state outside setJobState`);
   }
 });

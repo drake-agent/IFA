@@ -15,11 +15,11 @@ use source::{File, library, paths};
 /// Top to bottom. A top-level module (a file in src/ or a folder) sits in
 /// exactly one layer.
 const LAYERS: &[(&str, &[&str])] = &[
-    ("surfaces", &["main", "cli", "client", "daemon", "mcp", "script", "batch", "human"]),
+    ("surfaces", &["main", "cli", "client", "daemon", "mcp", "script", "batch", "human", "viewer"]),
     ("commands", &["registry"]),
     ("handlers", &["actions", "typing", "dnd", "listread", "doctor", "diagnose", "devices", "connect", "scripts"]),
     ("context", &["ctx"]),
-    ("streams", &["syslog", "record"]),
+    ("streams", &["syslog", "record", "view"]),
     ("device", &["device", "video", "ddi"]),
     ("reading", &["ax", "selector", "geometry", "guard", "keys"]),
     ("model", &["model"]),
@@ -259,5 +259,34 @@ fn print_the_graph() {
     for (from, tos) in edges(&library()) {
         let at = LAYERS.iter().find(|(_, mods)| mods.contains(&from.as_str())).map_or("?", |l| l.0);
         println!("{from} ({at}) -> {tos:?}");
+    }
+}
+
+/// The numbered layer list of architecture.md §1 and the "N-layer" figures
+/// of the docs follow `LAYERS`.
+#[test]
+fn architecture_doc_lists_the_layers() {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let read = |rel: &str| std::fs::read_to_string(format!("{root}/{rel}")).unwrap_or_else(|e| panic!("{rel}: {e}"));
+    let page = read("docs/explanation/architecture.md");
+    let item = regex::Regex::new(r"^(\d+)\. \*\*([a-z]+)\*\* — (.*)$").unwrap();
+    let tick = regex::Regex::new(r"`([^`]+)`").unwrap();
+    let documented: Vec<(String, BTreeSet<String>)> = page
+        .lines()
+        .skip_while(|l| !l.starts_with("### Strict one-way module layers"))
+        .skip(1)
+        .take_while(|l| !l.starts_with("## "))
+        .filter_map(|l| item.captures(l))
+        .map(|c| (c[2].to_string(), tick.captures_iter(&c[3]).map(|m| m[1].to_string()).collect()))
+        .collect();
+    let real: Vec<(String, BTreeSet<String>)> =
+        LAYERS.iter().map(|(n, mods)| (n.to_string(), mods.iter().map(|m| m.to_string()).collect())).collect();
+    assert_eq!(documented, real, "architecture.md §1 layer list drifted from LAYERS");
+
+    let figure = regex::Regex::new(r"(\d+)-layer").unwrap();
+    for (rel, text) in [("docs/explanation/architecture.md", page.clone()), ("llms.txt", read("llms.txt"))] {
+        let n: usize =
+            figure.captures(&text).unwrap_or_else(|| panic!("{rel}: `N-layer` figure not found"))[1].parse().unwrap();
+        assert_eq!(n, LAYERS.len(), "{rel}: `{n}-layer` but LAYERS has {} layers", LAYERS.len());
     }
 }

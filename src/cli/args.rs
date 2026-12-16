@@ -250,6 +250,14 @@ commands! {
             display: Option<i64> => (long),
         },
 
+        /// Watch the screen live in a browser (serves a page on 127.0.0.1)
+        View => "view" {
+            /// Port on 127.0.0.1 (default: any free port)
+            port: u16 => (long, default_value_t = 0),
+            /// Which display to watch
+            display: Option<i64> => (long),
+        },
+
         /// Run a JSON list of steps
         Batch => "batch" {
             /// A JSON file, or - for stdin

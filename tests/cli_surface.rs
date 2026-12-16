@@ -9,36 +9,6 @@ use std::time::Duration;
 use common::*;
 use serde_json::{Value, json};
 
-const ORDER: &[&str] = &[
-    "devices",
-    "connect",
-    "diagnose",
-    "setup",
-    "doctor",
-    "read",
-    "find",
-    "tap",
-    "swipe",
-    "pinch",
-    "scroll",
-    "type",
-    "key",
-    "button",
-    "launch",
-    "apps",
-    "screenshot",
-    "record",
-    "batch",
-    "script",
-    "run",
-    "scripts",
-    "mcp",
-    "dnd",
-    "syslog",
-    "stop",
-    "help",
-];
-
 #[test]
 fn cli1_help_lists_commands_in_order() {
     let sb = Sandbox::new();
@@ -47,7 +17,7 @@ fn cli1_help_lists_commands_in_order() {
     let text = String::from_utf8_lossy(&o.stdout).to_string();
     let section = text.split("Commands:").nth(1).unwrap().split("Options:").next().unwrap();
     let names: Vec<&str> = section.lines().filter_map(|l| l.split_whitespace().next()).collect();
-    assert_eq!(names, ORDER);
+    assert_eq!(names, COMMAND_ORDER);
     assert!(!names.contains(&"daemon") && !names.contains(&"debug"));
     assert!(text.contains("JSON") && text.contains("--human"));
     for c in ["0", "1", "2"] {
@@ -95,6 +65,7 @@ fn cli2_every_command_shows_its_flags() {
         ("apps", "ifa apps [OPTIONS]", &[]),
         ("screenshot", "ifa screenshot [OPTIONS]", &["-o, --output <OUTPUT>"]),
         ("record", "ifa record [OPTIONS] <ACTION>", &["-o, --output <OUTPUT>", "--display <DISPLAY>"]),
+        ("view", "ifa view [OPTIONS]", &["--port <PORT>", "--display <DISPLAY>"]),
         ("batch", "ifa batch [OPTIONS] <FILE>", &[]),
         ("script", "ifa script [OPTIONS] <FILE>", &["--arg <K=V>"]),
         ("run", "ifa run [OPTIONS] <NAME>", &["--arg <K=V>"]),
