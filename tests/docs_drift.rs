@@ -232,3 +232,74 @@ fn cited_paths_exist() {
     }
     assert!(missing.is_empty(), "paths that do not exist: {missing:#?}");
 }
+
+/// The pages llms-full.txt bundles, in order.
+const LLMS_FULL_SOURCES: [&str; 8] = [
+    "README.md",
+    "docs/README.md",
+    "docs/tutorials/getting-started.md",
+    "docs/how-to/connect-mcp-agents.md",
+    "docs/how-to/write-automation-scripts.md",
+    "docs/how-to/configure-safety-guard.md",
+    "docs/reference/index.md",
+    "docs/explanation/architecture.md",
+];
+
+const REGENERATE_LLMS_FULL: &str = "cargo test --locked --test docs_drift -- --ignored regenerate_llms_full";
+
+/// One `# === <path> ===` section per source: the header, a blank line, then the page.
+fn llms_full_sections() -> Vec<(&'static str, String)> {
+    LLMS_FULL_SOURCES.iter().map(|p| (*p, format!("# === {p} ===\n\n{}", read(p)))).collect()
+}
+
+/// The llms-full.txt text: the sections joined by one blank line.
+fn build_llms_full() -> String {
+    llms_full_sections().into_iter().map(|(_, s)| s).collect::<Vec<_>>().join("\n")
+}
+
+/// The section of `text` that starts with the header of `path`, up to the next header.
+fn bundled_section<'a>(text: &'a str, path: &str) -> Option<&'a str> {
+    let header = format!("# === {path} ===\n");
+    let start = if text.starts_with(&header) { 0 } else { text.find(&format!("\n{header}"))? + 1 };
+    let rest = &text[start..];
+    let end = rest[header.len()..].find("\n\n# === ").map_or(rest.len(), |i| header.len() + i + 1);
+    Some(&rest[..end])
+}
+
+#[test]
+fn llms_full_is_the_bundled_docs() {
+    let built = build_llms_full();
+    let current = read("llms-full.txt");
+    if current == built {
+        return;
+    }
+    let drifted: Vec<&str> = llms_full_sections()
+        .iter()
+        .filter(|(p, s)| bundled_section(&current, p) != Some(s.as_str()))
+        .map(|(p, _)| *p)
+        .collect();
+    panic!(
+        "llms-full.txt is not README.md plus the docs pages it bundles; drifted sections: {drifted:?} \
+         (an empty list means the section order or the text between sections differs). \
+         Regenerate it with `{REGENERATE_LLMS_FULL}`"
+    );
+}
+
+#[test]
+#[ignore = "writes llms-full.txt; run to regenerate it"]
+fn regenerate_llms_full() {
+    std::fs::write(Path::new(ROOT).join("llms-full.txt"), build_llms_full()).expect("cannot write llms-full.txt");
+}
+
+#[test]
+fn llms_txt_core_links_are_bundled() {
+    let link = Regex::new(r#"\]\(([^)\s]+)(?:\s+"[^"]*")?\)"#).unwrap();
+    let text = read("llms.txt");
+    let left_out: BTreeSet<String> = link
+        .captures_iter(&text)
+        .map(|c| c[1].split('#').next().unwrap().to_string())
+        .filter(|t| t == "README.md" || t.starts_with("docs/"))
+        .filter(|t| !LLMS_FULL_SOURCES.contains(&t.as_str()))
+        .collect();
+    assert!(left_out.is_empty(), "llms.txt links core pages llms-full.txt leaves out: {left_out:?}");
+}
