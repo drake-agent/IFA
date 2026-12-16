@@ -248,7 +248,7 @@ async fn replaying_the_recording_ends_on_about() {
         [(SETTINGS.to_string(), true)]
     );
     let now = replay.with(|s| s.current.clone()).unwrap();
-    assert_eq!(infer::screen_name(&now), "정보");
+    assert_eq!(infer::screen_title(&now).as_deref(), Some("정보"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -549,7 +549,7 @@ async fn replaying_a_scroll_to_a_row_below_the_fold() {
     let out =
         crate::script::run_with(json!({"code": script.code}), Duration::from_secs(60), 64, &mut OnCtx(&mut c)).await;
     out.unwrap_or_else(|f| panic!("replay failed: {}", f.to_json(0)));
-    assert_eq!(infer::screen_name(&replay.with(|s| s.current.clone()).unwrap()), "정보");
+    assert_eq!(infer::screen_title(&replay.with(|s| s.current.clone()).unwrap()).as_deref(), Some("정보"));
 }
 
 #[tokio::test]
@@ -614,7 +614,7 @@ async fn every_settled_step_is_in_the_draft_and_recovered_after_a_kill() {
     let out =
         crate::script::run_with(json!({"code": script.code}), Duration::from_secs(60), 64, &mut OnCtx(&mut c)).await;
     out.unwrap_or_else(|f| panic!("replay failed: {}", f.to_json(0)));
-    assert_eq!(infer::screen_name(&replay.with(|s| s.current.clone()).unwrap()), "정보");
+    assert_eq!(infer::screen_title(&replay.with(|s| s.current.clone()).unwrap()).as_deref(), Some("정보"));
 }
 
 /// Make `dir` read-only; false when this user can still write it (root).

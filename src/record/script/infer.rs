@@ -144,14 +144,9 @@ pub fn screen_title(s: &Screen) -> Option<String> {
     header_text(s).or_else(|| front(s).and_then(|a| text_of(a.name.as_deref())))
 }
 
-/// How a step names a screen in a comment: its title, else [`UNTITLED`].
-pub fn screen_name(s: &Screen) -> String {
-    screen_title(s).unwrap_or_else(|| UNTITLED.into())
-}
-
 /// Whether an element is a field a person types into (its value is typed
 /// text, never written).
-pub fn is_field(e: &Element) -> bool {
+fn is_field(e: &Element) -> bool {
     e.role == SECURE_ROLE || FIELD_ROLES.contains(&e.role.as_str())
 }
 
@@ -324,7 +319,7 @@ fn js(v: &Value) -> String {
 }
 
 /// Phone text for a `//` comment: one line, no control characters.
-pub fn comment_text(s: &str) -> String {
+fn comment_text(s: &str) -> String {
     let one: String = s
         .chars()
         .map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{85}') { ' ' } else { c })

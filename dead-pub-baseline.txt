@@ -131,7 +131,6 @@ src/diagnose/probe.rs plist_json
 src/env.rs RECORDED
 src/events.rs KEEP_FILES
 src/events.rs ROTATE_BYTES
-src/events.rs record_in
 src/geometry.rs PinchArgs
 src/geometry.rs check_motion
 src/geometry.rs report_to_points
@@ -166,7 +165,6 @@ src/record/mod.rs set_limits
 src/record/start.rs Started
 src/record/start.rs check_shape
 src/record/task.rs max_reason
-src/registry.rs DEFAULT_BUDGET_SECS
 src/registry.rs Global
 src/registry.rs Reach
 src/registry.rs script_handler
@@ -181,7 +179,6 @@ src/route.rs try_candidates
 src/script/mod.rs clamped
 src/script/mod.rs from_config
 src/scripts.rs BUILTINS
-src/scripts.rs Saved
 src/scripts.rs list_in
 src/scripts.rs listing_of
 src/scripts.rs load_in
@@ -204,7 +201,6 @@ src/syslog/mod.rs FLUSH_PERIOD
 src/syslog/mod.rs RESET_WAIT
 src/syslog/mod.rs SILENT_AFTER
 src/syslog/mod.rs begin
-src/syslog/mod.rs check_free
 src/syslog/ring.rs evicted
 src/usbmux.rs chosen
 src/usbmux.rs multiple_devices_hint
@@ -214,7 +210,6 @@ src/video/marker.rs mark_in
 src/video/marker.rs next_leftover_in
 src/video/mp4.rs committed_ticks
 src/video/mp4.rs discard
-src/video/mp4.rs publish
 src/video/recorder.rs PARAMS_CHANGED
 src/video/recorder.rs TOO_LONG
 src/video/rtp.rs AUD

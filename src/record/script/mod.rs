@@ -127,8 +127,9 @@ impl Live {
         let mut step = infer::infer(&self.settled, &now, &self.seen_apps);
         // A target that was not on screen when its screen came up is
         // scrolled to first; so is any target right after a fresh launch.
-        if let Step::Tap { target: sel, scroll, .. } = &mut step {
-            *scroll = self.fresh || !infer::visible(sel, &self.entered);
+        if let Step::Tap { target, scroll, .. } = &mut step {
+            let target: &infer::Sel = target;
+            *scroll = self.fresh || !infer::visible(target, &self.entered);
         }
         let launched_fresh = matches!(step, Step::Launch { restart: true, .. });
         if let Step::Launch { app, .. } = &step
@@ -200,7 +201,7 @@ pub struct Recovered {
 }
 
 impl Recovered {
-    pub fn published(path: PathBuf) -> Recovered {
+    fn published(path: PathBuf) -> Recovered {
         Recovered { path, removed: false, error: None }
     }
     pub fn removed(path: PathBuf) -> Recovered {
