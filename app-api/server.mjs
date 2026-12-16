@@ -1,13 +1,11 @@
 #!/usr/bin/env node
 import { createAppApiServer } from './lib/http.mjs';
+import { env, takeServerTokens } from './lib/settings.mjs';
 
-const host = process.env.APP_API_HOST || '127.0.0.1';
-const port = Number(process.env.APP_API_PORT || 8787);
-const apiToken = process.env.APP_API_TOKEN || '';
-const confirmToken = process.env.APP_API_CONFIRM_TOKEN || '';
-// The ifa runner and the AI fallback agent inherit process.env; neither may see either token.
-delete process.env.APP_API_TOKEN;
-delete process.env.APP_API_CONFIRM_TOKEN;
+const host = env('APP_API_HOST');
+const port = Number(env('APP_API_PORT'));
+// Before any child starts: the ifa runner and the AI fallback agent must see neither token.
+const { apiToken, confirmToken } = takeServerTokens();
 
 const missing = [!apiToken && 'APP_API_TOKEN', !confirmToken && 'APP_API_CONFIRM_TOKEN'].filter(Boolean);
 if (missing.length || apiToken === confirmToken) {
@@ -39,7 +37,7 @@ server.listen(port, host, () => {
       service: 'ifa-app-api',
       url: `http://${host}:${port}`,
       apps: ['coupang', 'toss', 'kakao'],
-      aiFallback: Boolean(process.env.APP_API_AI_FALLBACK_CMD),
+      aiFallback: Boolean(env('APP_API_AI_FALLBACK_CMD')),
     }),
   );
 });

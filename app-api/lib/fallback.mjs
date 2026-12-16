@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { childEnv, env } from './settings.mjs';
 
 /**
  * Words that indicate a money/purchase/send mutation in free-form `/ask` instructions.
@@ -190,13 +191,13 @@ export function validateAnswerAgainstShape(value, schema, path = '$') {
  * Enforces a hard timeout and output buffer limit so a hung/noisy child cannot deadlock a phone queue.
  */
 export function createCommandFallback(
-  cmd = process.env.APP_API_AI_FALLBACK_CMD,
+  cmd = env('APP_API_AI_FALLBACK_CMD'),
   { timeoutMs = 120_000, maxOutputBytes = 256 * 1024 } = {},
 ) {
   if (!cmd) return null;
   return async function runAiFallback(payload) {
     return new Promise((resolve) => {
-      const child = spawn(cmd, { shell: true, stdio: ['pipe', 'pipe', 'pipe'] });
+      const child = spawn(cmd, { shell: true, stdio: ['pipe', 'pipe', 'pipe'], env: childEnv() });
       let out = '';
       let err = '';
       let settled = false;
