@@ -32,7 +32,9 @@ dirs under `/tmp`).
 **UDID key.** `<key>` is the ASCII-lowercased UDID. It names the socket or pipe, the pid file, the log, the lock file,
 the script-recording drafts (`scripting.md` §1.7) and the daemon log `ifa diagnose` reads, so every spelling of one
 UDID reaches one daemon. Other state files (`.addr`, media, DND, touchscreens) keep the UDID as given, and the UDID
-sent to the phone keeps its spelling.
+sent to the phone keeps its spelling. At upgrade, on a case-sensitive state dir only, a daemon an older build started
+under a mixed-case name keeps running until its idle exit while the new build starts the lowercase one; macOS's default
+case-insensitive APFS and Windows pipe names give one name anyway.
 
 Also at start the daemon writes its pid as decimal text to `<state dir>/<key>.pid` (used to kill a stuck daemon).
 
