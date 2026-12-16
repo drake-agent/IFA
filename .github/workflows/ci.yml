@@ -44,7 +44,7 @@ jobs:
           BEFORE: ${{ github.event.before }}
       - run: scripts/check.sh baselines
         env:
-          BASELINE_BASE: ${{ github.event.before }}
+          BASELINE_BASE: ${{ github.event_name == 'push' && github.event.before || '' }}
 
   # windows runs its narrower test scope inline, not through scripts/check.sh.
   windows:
