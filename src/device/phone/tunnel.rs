@@ -31,7 +31,7 @@ pub enum ServiceError {
 /// It never touches an existing file: a name already taken, a phone id that
 /// is not a plain file-name part, or any other failure is a warning and the
 /// tunnel runs without a capture. Returns the file it writes to.
-pub async fn start_capture(
+async fn start_capture(
     adapter: &mut idevice::tcp::adapter::Adapter,
     dir: &std::path::Path,
     udid: &str,
