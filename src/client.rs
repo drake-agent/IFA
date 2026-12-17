@@ -16,6 +16,8 @@ pub const PATIENCE_EXTRA_SECS: u64 = 100;
 /// How often a starting daemon is polled, and for how long.
 const POLL_EVERY: Duration = Duration::from_millis(40);
 const POLL_FOR: Duration = Duration::from_secs(8);
+/// How long a client whose patience ran out waits for the daemon's `ping`.
+const PING_WAIT: Duration = Duration::from_secs(5);
 /// Attempts when the daemon keeps answering `daemon_outdated`.
 const BUILD_ATTEMPTS: usize = 3;
 
@@ -80,7 +82,8 @@ pub async fn connect(ep: &Endpoint) -> std::io::Result<Conn> {
     }
 }
 
-/// How long a client waits for a reply to `cmd`.
+/// How long a client waits for a reply to `cmd` before it checks, with `ping`,
+/// that the daemon is still alive.
 pub fn patience(cmd: &str) -> Duration {
     Duration::from_secs(crate::registry::budget_secs(cmd) + PATIENCE_EXTRA_SECS)
 }
@@ -164,21 +167,28 @@ pub async fn request_at(ep: &Endpoint, cmd: &str, args: Value, opts: &Opts) -> R
         };
         conn.write_all(line.as_bytes()).await.map_err(|e| unreachable(format!("write: {e}")))?;
         let _ = conn.flush().await;
-        let reply = match tokio::time::timeout(opts.patience, read_reply(conn)).await {
-            Err(_) => {
-                kill_stuck(ep);
-                return Err(Fail::unknown(
-                    crate::codes::DAEMON_TIMEOUT,
-                    format!("the daemon did not answer within {} s and was stopped", opts.patience.as_secs()),
-                )
-                .hint(t(
-                    "입력이 이미 폰에 닿았을 수 있습니다. 다시 보내지 말고 `ifa read`로 화면을 확인하세요.",
-                    "The input may have gone out. Do not send it again; check the screen with `ifa read`.",
-                )));
+        // A daemon that still answers `ping` (served before the session
+        // lock) is busy, not hung: the command waits in its queue and ends
+        // with a reply under its own budget, so keep waiting.
+        let mut read = Box::pin(read_reply(conn));
+        let reply = loop {
+            match tokio::time::timeout(opts.patience, &mut read).await {
+                Ok(r) => break r,
+                Err(_) if answers_ping(ep, &opts.stamp).await => {}
+                Err(_) => {
+                    kill_stuck(ep);
+                    return Err(Fail::unknown(
+                        crate::codes::DAEMON_TIMEOUT,
+                        format!("the daemon did not answer within {} s and was stopped", opts.patience.as_secs()),
+                    )
+                    .hint(t(
+                        "입력이 이미 폰에 닿았을 수 있습니다. 다시 보내지 말고 `ifa read`로 화면을 확인하세요.",
+                        "The input may have gone out. Do not send it again; check the screen with `ifa read`.",
+                    )));
+                }
             }
-            Ok(None) => return Err(connection_lost()),
-            Ok(Some(v)) => v,
         };
+        let Some(reply) = reply else { return Err(connection_lost()) };
         let outdated = reply.get("ok") != Some(&Value::Bool(true))
             && reply.pointer("/error/code").and_then(Value::as_str) == Some(crate::codes::DAEMON_OUTDATED);
         if !outdated {
@@ -189,6 +199,16 @@ pub async fn request_at(ep: &Endpoint, cmd: &str, args: Value, opts: &Opts) -> R
         }
     }
     Err(unreachable("the daemon keeps reporting an older build"))
+}
+
+/// Whether the daemon answers a `ping` on a new connection within [`PING_WAIT`].
+async fn answers_ping(ep: &Endpoint, stamp: &str) -> bool {
+    let ask = async {
+        let mut conn = connect(ep).await.ok()?;
+        conn.write_all(request_line(stamp, "ping", &Value::Null).as_bytes()).await.ok()?;
+        read_reply(conn).await
+    };
+    matches!(tokio::time::timeout(PING_WAIT, ask).await, Ok(Some(_)))
 }
 
 /// Open a long-lived request (`view`): send it like any other (starting the
