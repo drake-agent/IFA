@@ -63,7 +63,7 @@ fn config_env_t15_prefer_wifi() {
 }
 
 #[test]
-#[ignore = "REAL-PHONE: config-env.md 16 — IFA_PCAP writes a tunnel-*.pcap Wireshark opens"]
+#[ignore = "REAL-PHONE: config-env.md 16 — IFA_PCAP writes a <udid>-tunnel-*.pcap Wireshark opens"]
 fn config_env_t16_pcap() {
     // Real case: IFA_PCAP=<dir> for a daemon that opens one tunnel and reads once.
     let dir = tempfile::tempdir().unwrap();
@@ -72,11 +72,13 @@ fn config_env_t16_pcap() {
     p.stop();
     p.ok(&["read"]);
     p.stop();
+    // A fresh folder: any capture in it is this run's.
+    let prefix = format!("{}-tunnel-", p.udid);
     let pcap = std::fs::read_dir(dir.path())
         .unwrap()
         .filter_map(Result::ok)
-        .find(|e| e.file_name().to_string_lossy().starts_with("tunnel-"))
-        .expect("no tunnel-*.pcap written");
+        .find(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .expect("no <udid>-tunnel-*.pcap written");
     let bytes = std::fs::read(pcap.path()).unwrap();
     let magic = bytes.get(..4).map(|m| u32::from_le_bytes([m[0], m[1], m[2], m[3]]));
     assert!(

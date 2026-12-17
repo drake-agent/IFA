@@ -256,7 +256,7 @@ impl Phone {
             self.ensure_tunnel().await?;
             match within(AX_OPEN, axwire::DtxWire::connect(self.tunnel())).await {
                 Ok(wire) => {
-                    self.ax = Some(AxConn::new(Box::new(wire)));
+                    self.ax = Some(AxConn::new(Box::new(wire), &self.udid));
                     return Ok(());
                 }
                 Err(e) => {
@@ -415,7 +415,7 @@ impl Link for Phone {
         }
         if !self.ax.as_ref().is_some_and(|a| !a.is_closed()) {
             match within(AX_OPEN, axwire::DtxWire::connect(self.tunnel())).await {
-                Ok(wire) => self.ax = Some(AxConn::new(Box::new(wire))),
+                Ok(wire) => self.ax = Some(AxConn::new(Box::new(wire), &self.udid)),
                 Err(_) => return AxProbe::NotStarted,
             }
         }
