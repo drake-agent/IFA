@@ -67,6 +67,7 @@ fn cli2_every_command_shows_its_flags() {
         ("screenshot", "ifa screenshot [OPTIONS]", &["-o, --output <OUTPUT>"]),
         ("record", "ifa record [OPTIONS] <ACTION>", &["-o, --output <OUTPUT>", "--display <DISPLAY>"]),
         ("view", "ifa view [OPTIONS]", &["--port <PORT>", "--display <DISPLAY>"]),
+        ("record-script", "ifa record-script [OPTIONS] <ACTION>", &["--name <NAME>"]),
         ("batch", "ifa batch [OPTIONS] <FILE>", &["--check-ready"]),
         ("script", "ifa script [OPTIONS] <FILE>", &["--arg <K=V>", "--check-ready"]),
         ("run", "ifa run [OPTIONS] <NAME>", &["--arg <K=V>", "--check-ready"]),

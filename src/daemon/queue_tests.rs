@@ -51,7 +51,13 @@ fn daemon_at(
 fn daemon_with(dir: &Path, fake: &Fake, tune: impl FnOnce(&mut Daemon)) -> Arc<Daemon> {
     let config = Arc::new(Config::default());
     let ctx = Ctx::new("FAKE".into(), config.clone(), Session::new(fake.link(), config.clone()));
-    let mut d = Daemon::new("FAKE", "s".into(), config, Endpoint::in_dir(dir, "FAKE"), State { ctx: Some(ctx) });
+    let mut d = Daemon::new(
+        "FAKE",
+        "s".into(),
+        config,
+        Endpoint::in_dir(dir, "FAKE"),
+        State { ctx: Some(ctx), recovered: Vec::new() },
+    );
     d.extra = EXTRA;
     tune(&mut d);
     let d = Arc::new(d);

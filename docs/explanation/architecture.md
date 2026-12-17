@@ -77,7 +77,7 @@ The moment any gesture, button press, or app launch passes the gate, IFA invalid
 
 Opening a CoreDevice tunnel, mounting the Developer Disk Image (DDI), and subscribing to the accessibility service take several seconds. The resident daemon keeps those links warm across CLI and MCP calls.
 
-- **One daemon per UDID:** macOS binds `<state dir>/<udid>.sock` (`0600`); Windows creates named pipe `\\.\pipe\ifa-<udid>` (first-instance only, remote clients rejected).
+- **One daemon per UDID:** macOS binds `<state dir>/<key>.sock` (`0600`, `<key>` = the lower-case UDID); Windows creates named pipe `\\.\pipe\ifa-<key>` (first-instance only, remote clients rejected).
 - **Auto-start and build-stamp replacement:** Clients spawn `ifa daemon --udid <udid>` detached on demand. Every request carries `<crate version>-<exe bytes>-<mtime>`. On mismatch, the daemon returns `daemon_outdated` (`not_sent`) before doing work, and the client transparently stops it and starts the new binary.
 - **Fair serial lock per phone:** Commands to the same phone execute one at a time in arrival order (`ping` bypasses the lock). Background `syslog` captures and MP4 `record` sessions run in separate tasks without blocking interactive commands.
 - **Idle cleanup:** Every 5 seconds (when no command holds the lock), the daemon closes idle touch sessions (`input_idle_secs`, default `120 s`), checks active recordings, and exits cleanly after `max(idle_exit_secs, 30)` seconds (default `1800 s`, paused while a recording is active).

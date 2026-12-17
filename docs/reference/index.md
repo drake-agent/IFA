@@ -55,6 +55,7 @@ Commands appear in canonical `ifa --help` order.
 | `screenshot` | — | `-o/--output <PATH>` | daemon |
 | `record` | `<start\|stop\|status>` | `-o/--output <PATH>`, `--display <0..15>` | daemon |
 | `view` | — | `--port <PORT>` (default `0` = any free port), `--display <DISPLAY>` | CLI (serves a page on 127.0.0.1 until Ctrl-C) |
+| `record-script` | `<start\|stop\|status>` | `--name <NAME>` | daemon |
 | `batch` | `<FILE>` (path or `-`) | `--check-ready` | daemon |
 | `script` | `<FILE>` (path or `-`) | `--arg <K=V>` (repeatable), `--check-ready` | daemon |
 | `run` | `<NAME>` | `--arg <K=V>` (repeatable), `--check-ready` | daemon |
@@ -70,7 +71,7 @@ Full CLI specification: [`spec/cli.md`](../../spec/cli.md).
 
 ## MCP Tools
 
-`ifa mcp` serves 23 tools in canonical `tools/list` order. Every tool except `ifa_devices` and `ifa_scripts` accepts an optional `udid` string.
+`ifa mcp` serves 24 tools in canonical `tools/list` order. Every tool except `ifa_devices` and `ifa_scripts` accepts an optional `udid` string.
 
 | Tool | Required Args | Optional Args (besides `udid`) | Purpose |
 |---|---|---|---|
@@ -91,6 +92,7 @@ Full CLI specification: [`spec/cli.md`](../../spec/cli.md).
 | `ifa_syslog` | `action` | `app`, `process`, `pid`, `level`, `buffer_entries`, `buffer_mb`, `output`, `max_mb`, `after`, `grep`, `max` | Start, read, stop, or inspect background syslog capture. |
 | `ifa_screenshot` | `path` | — | Save a PNG screenshot (relative paths resolved from server CWD). |
 | `ifa_record` | `action` | `path`, `display` | Start, stop, or inspect MP4 screen recording. |
+| `ifa_record_script` | `action` | `name` | Watch a person use the phone and save what they did as a saved script (`start`/`stop`/`status`). |
 | `ifa_batch` | `steps` | `check_ready` | Run an ordered JSON array of batch steps. |
 | `ifa_script` | `code` | `args`, `check_ready` | Run QuickJS code (`script` alias accepted if `code` is absent). |
 | `ifa_run` | `name` | `args`, `check_ready` | Run a personal or built-in saved script by name. |
@@ -169,7 +171,7 @@ Authoritative list: [`spec/acceptance-data/daemon_budget.txt`](../../spec/accept
 | `900 s` | `script` |
 | `600 s` | `batch` |
 | `120 s` | `doctor` |
-| `90 s` | All other daemon commands (`read`, `find`, `tap`, `swipe`, `pinch`, `scroll`, `type`, `key`, `button`, `launch`, `apps`, `screenshot`, `ready`, `dnd`, `syslog`, `record`, `view`, `status`, `ping`, `shutdown`, debug commands, unknown names) |
+| `90 s` | All other daemon commands (`read`, `find`, `tap`, `swipe`, `pinch`, `scroll`, `type`, `key`, `button`, `launch`, `apps`, `screenshot`, `ready`, `dnd`, `syslog`, `record`, `view`, `record_script`, `status`, `ping`, `shutdown`, debug commands, unknown names) |
 
 ## Canonical Behavior Specs
 
@@ -177,7 +179,7 @@ Authoritative list: [`spec/acceptance-data/daemon_budget.txt`](../../spec/accept
 |---|---|
 | [`spec/README.md`](../../spec/README.md) | Spec overview, contracts, dependencies, and vendored `jktcp` rationale |
 | [`spec/cli.md`](../../spec/cli.md) | CLI commands, flags, envelope, exit codes, i18n, and `--human` output |
-| [`spec/mcp.md`](../../spec/mcp.md) | MCP stdio transport, 23 tools, multi-phone lanes, `ifa_launch`, and `ifa_dnd` |
+| [`spec/mcp.md`](../../spec/mcp.md) | MCP stdio transport, 24 tools, multi-phone lanes, `ifa_launch`, and `ifa_dnd` |
 | [`spec/daemon.md`](../../spec/daemon.md) | Resident daemon lifecycle, IPC framing, build-stamp replacement, and budgets |
 | [`spec/config-env.md`](../../spec/config-env.md) | `config.toml`, env vars, state files, and `events/<pid>.jsonl` records |
 | [`spec/scripting.md`](../../spec/scripting.md) | QuickJS runtime, globals, saved scripts, batch steps, selectors, and typing |

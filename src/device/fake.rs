@@ -117,6 +117,8 @@ pub struct FakeState {
     pub app_lists: usize,
     /// Fail the next `list_apps` call with this error (counted, then cleared).
     pub fail_app_list: Option<Fail>,
+    /// How long each `list_apps` call takes.
+    pub app_list_delay: Duration,
     pub launches: Vec<LaunchRequest>,
     pub launch_result: Res<i64>,
     pub launch_delay: Duration,
@@ -194,6 +196,7 @@ impl Default for FakeState {
             apps: Vec::new(),
             app_lists: 0,
             fail_app_list: None,
+            app_list_delay: Duration::ZERO,
             launches: Vec::new(),
             launch_result: Ok(100),
             launch_delay: Duration::from_millis(50),
@@ -492,6 +495,8 @@ impl Link for Fake {
     }
 
     async fn list_apps(&mut self, _refresh: bool) -> Res<Vec<AppEntry>> {
+        let delay = self.with(|s| s.app_list_delay);
+        tokio::time::sleep(delay).await;
         self.with(|s| {
             s.app_lists += 1;
             match s.fail_app_list.take() {

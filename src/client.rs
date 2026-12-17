@@ -45,19 +45,19 @@ impl Endpoint {
         Endpoint::in_dir(&crate::paths::state_dir(), udid)
     }
 
+    /// The files are named by the UDID's path key (any spelling of one UDID
+    /// gives the same ones); `udid` keeps the spelling given.
     pub fn in_dir(dir: &Path, udid: &str) -> Endpoint {
-        let sock = if cfg!(windows) {
-            PathBuf::from(format!(r"\\.\pipe\ifa-{udid}"))
-        } else {
-            dir.join(format!("{udid}.sock"))
-        };
+        let key = crate::paths::udid_key(udid);
+        let sock =
+            if cfg!(windows) { PathBuf::from(format!(r"\\.\pipe\ifa-{key}")) } else { dir.join(format!("{key}.sock")) };
         Endpoint {
             udid: udid.to_string(),
             dir: dir.to_path_buf(),
             sock,
-            pid: dir.join(format!("{udid}.pid")),
-            log: dir.join(format!("{udid}.log")),
-            lock: dir.join(format!("{udid}.lock")),
+            pid: dir.join(format!("{key}.pid")),
+            log: dir.join(format!("{key}.log")),
+            lock: dir.join(format!("{key}.lock")),
         }
     }
 }
@@ -287,6 +287,7 @@ async fn connect_or_start(ep: &Endpoint) -> Res<Conn> {
 /// Start `<this exe> daemon --udid <udid>` detached, output to its log.
 fn spawn_daemon(ep: &Endpoint) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
+    crate::paths::create_dir_synced(&ep.dir)?;
     crate::paths::private_dir(&ep.dir)?;
     let log = crate::paths::open_private_append(&ep.log)?;
     let exe = std::env::current_exe()?;
@@ -377,7 +378,10 @@ async fn shutdown_replied(ep: &Endpoint, wait: Duration) -> bool {
     if conn.write_all(line.as_bytes()).await.is_err() {
         return false;
     }
-    matches!(tokio::time::timeout(wait, read_reply(conn)).await, Ok(Some(_)))
+    // A refusal (an unreleased build that kept its script recording in
+    // memory) is no stop either.
+    let reply = tokio::time::timeout(wait, read_reply(conn)).await.ok().flatten();
+    reply.is_some_and(|r| r.get("ok") == Some(&Value::Bool(true)))
 }
 
 /// Take the phone's ownership lock if it is free: `None` when another
@@ -547,7 +551,8 @@ fn windows_command(pid: u32) -> Option<Option<(String, String)>> {
 /// (which value won cannot be told from here) or leave its phone open. A
 /// daemon with no `--udid`, or with any empty value (typed empty, or dropped
 /// by `ps` so the next word is a flag, `daemon` or nothing), may have chosen
-/// its phone by `IFA_UDID` or the config: fail closed.
+/// its phone by `IFA_UDID` or the config: fail closed. The UDID matches in
+/// any ASCII case (one daemon per phone, whatever spelling started it).
 pub fn daemon_args_match(rest: &str, udid: &str) -> bool {
     let words: Vec<&str> = rest.split_whitespace().collect();
     let values: Vec<Option<&str>> = words
@@ -559,7 +564,8 @@ pub fn daemon_args_match(rest: &str, udid: &str) -> bool {
         })
         .map(|u| u.filter(|u| !u.is_empty() && *u != "daemon" && !u.starts_with('-')))
         .collect();
-    words.contains(&"daemon") && (values.is_empty() || values.iter().any(|u| u.is_none_or(|u| u == udid)))
+    words.contains(&"daemon")
+        && (values.is_empty() || values.iter().any(|u| u.is_none_or(|u| u.eq_ignore_ascii_case(udid))))
 }
 
 #[cfg(test)]
@@ -572,6 +578,8 @@ mod tests {
             " daemon --udid 0000-AB",
             " --udid 0000-AB daemon",
             " --human daemon --udid=0000-AB",
+            " daemon --udid 0000-ab",
+            " daemon --udid=0000-aB",
             " daemon",
             " daemon --udid=",
             " daemon --udid",
