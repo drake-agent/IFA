@@ -481,7 +481,46 @@ mod tests {
         assert_eq!(e.message, "the daemon did not answer within 1 s and was stopped");
         assert!(other.try_wait().unwrap().is_none(), "an unrelated process was killed");
         assert!(!ep.pid.exists());
+        assert!(!ep.sock.exists());
         let _ = other.kill();
+        server.abort();
+    }
+
+    /// A daemon busy with another client's long script: it answers `ping` at
+    /// once, but the queued command only after the client's patience ran out.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn busy_daemon_that_answers_ping_is_waited_for_not_killed() {
+        let dir = short_dir();
+        let ep = Endpoint::in_dir(dir.path(), "FAKE");
+        let listener = tokio::net::UnixListener::bind(&ep.sock).unwrap();
+        let mut daemon = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        std::fs::write(&ep.pid, daemon.id().to_string()).unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let (s, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut r = BufReader::new(s);
+                    let mut line = String::new();
+                    r.read_line(&mut line).await.unwrap();
+                    let v: Value = serde_json::from_str(&line).unwrap();
+                    if v["cmd"] != "ping" {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    let reply = json!({"ok": true, "cmd": v["cmd"]});
+                    let mut s = r.into_inner();
+                    s.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+            }
+        });
+        let opts = Opts { stamp: "s".into(), patience: Duration::from_secs(1), spawn: false };
+        let v = request_at(&ep, "read", json!({}), &opts).await.unwrap();
+        assert_eq!(v, json!({"ok": true, "cmd": "read"}));
+        assert!(daemon.try_wait().unwrap().is_none(), "the busy daemon was killed");
+        assert!(ep.sock.exists(), "the busy daemon's socket was removed");
+        assert!(ep.pid.exists(), "the busy daemon's pid file was removed");
+        let _ = daemon.kill();
         server.abort();
     }
 
