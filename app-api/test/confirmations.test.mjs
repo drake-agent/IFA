@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ConfirmationStore } from '../lib/confirmations.mjs';
+import { readFileSync } from 'node:fs';
+import { ConfirmationStore, TRANSITIONS, confirmAndSend } from '../lib/confirmations.mjs';
 
 test('confirmation store enforces explicit approve, exact match, single-use, queue-time expiry, and safe cancel', () => {
   let now = 1_700_000_000_000;
@@ -56,4 +57,139 @@ test('confirmation store enforces explicit approve, exact match, single-use, que
   const cancel2 = store.cancel(c3.confirmationId);
   assert.equal(cancel2.ok, true);
   assert.equal(cancel2.alreadyCancelled, true);
+});
+
+const STATES = ['pending', 'confirming', 'sent', 'unknown', 'failed', 'expired', 'cancelled'];
+const EXPECTED_TRANSITIONS = {
+  pending: ['confirming', 'expired', 'cancelled', 'failed'],
+  confirming: ['sent', 'unknown', 'failed', 'expired'],
+  sent: [],
+  unknown: [],
+  failed: [],
+  expired: [],
+  cancelled: [],
+};
+
+test('TRANSITIONS is the frozen confirmation state table', () => {
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(TRANSITIONS).map(([from, tos]) => [from, [...tos]])),
+    EXPECTED_TRANSITIONS,
+  );
+  assert.equal(Object.isFrozen(TRANSITIONS), true);
+  for (const tos of Object.values(TRANSITIONS)) assert.equal(Object.isFrozen(tos), true);
+});
+
+test('_to allows exactly the table pairs and leaves the state alone on every other pair', () => {
+  for (const from of STATES) {
+    for (const to of STATES) {
+      const store = new ConfirmationStore();
+      const { confirmationId } = store.createPending({ room: '방', message: '글' });
+      const item = store.items.get(confirmationId);
+      item.state = from;
+      if (EXPECTED_TRANSITIONS[from].includes(to)) {
+        store._to(item, to);
+        assert.equal(item.state, to, `${from} -> ${to} should be allowed`);
+      } else {
+        assert.throws(() => store._to(item, to), /confirmation state/, `${from} -> ${to} should throw`);
+        assert.equal(item.state, from, `${from} -> ${to} must leave the state as it was`);
+      }
+    }
+  }
+});
+
+/** Body of the `_to(item, next) { ... }` method in confirmations.mjs, braces balanced. */
+function methodBody(src, signature) {
+  const start = src.indexOf(signature);
+  assert.notEqual(start, -1, `${signature} not found`);
+  let depth = 0;
+  for (let i = src.indexOf('{', start); i < src.length; i += 1) {
+    if (src[i] === '{') depth += 1;
+    if (src[i] === '}') depth -= 1;
+    if (depth === 0) return { start, end: i + 1 };
+  }
+  throw new Error(`unbalanced braces after ${signature}`);
+}
+
+test('confirmations.mjs assigns `.state =` only inside _to', () => {
+  const src = readFileSync(new URL('../lib/confirmations.mjs', import.meta.url), 'utf8');
+  const body = methodBody(src, '_to(item, next) {');
+  const writes = [...src.matchAll(/\.state\s*=(?!=)/g)].map((m) => m.index);
+  assert.ok(writes.length >= 1, 'expected the state write inside _to');
+  const outside = writes.filter((i) => i < body.start || i >= body.end);
+  assert.deepEqual(outside, [], 'a `.state =` write outside _to');
+});
+
+test('HTTP and MCP confirm surfaces call confirmAndSend, never the store send steps', () => {
+  for (const file of ['http.mjs', 'mcp.mjs']) {
+    const src = readFileSync(new URL(`../lib/${file}`, import.meta.url), 'utf8');
+    assert.doesNotMatch(src, /claimForConfirm|checkValidBeforeSend|markSent|markUnknown|markFailed/, file);
+    assert.match(src, /confirmAndSend\(/, file);
+  }
+});
+
+function harness({ paused = false, queueDelayMs = 0, sendResult }) {
+  let now = 1_700_000_000_000;
+  const store = new ConfirmationStore({ defaultTtlMs: 60_000, now: () => now });
+  const { confirmationId } = store.createPending({ room: '엄마', message: '도착했어요' });
+  const pause = { assertNotPaused: () => (paused ? { ok: false, code: 'paused_for_human', message: 'OTP' } : { ok: true }) };
+  const queue = {
+    enqueue: async (_meta, worker) => {
+      now += queueDelayMs;
+      return worker();
+    },
+  };
+  const sends = [];
+  const send = async (pending) => {
+    sends.push(pending);
+    return sendResult;
+  };
+  const run = (approval = { approve: true, expectedRoom: '엄마', expectedMessage: '도착했어요' }) =>
+    confirmAndSend({ store, queue, pause, confirmationId, approval, send });
+  return { store, confirmationId, run, sends };
+}
+
+test('confirmAndSend marks sent, unknown (top level or in error) and failed once per send result', async () => {
+  const ok = harness({ sendResult: { state: 'succeeded', path: 'recipe', answer: { sent: true } } });
+  const okRes = await ok.run();
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.call.confirmation.state, 'sent');
+  assert.deepEqual(ok.store.get(ok.confirmationId).result, { sent: true });
+
+  for (const sendResult of [
+    { state: 'failed', path: 'recipe', outcome: 'unknown', error: { code: 'script_failed' } },
+    { state: 'failed', path: 'recipe', error: { code: 'script_failed', outcome: 'unknown' } },
+  ]) {
+    const h = harness({ sendResult });
+    const res = await h.run();
+    assert.equal(res.call.confirmation.state, 'unknown');
+    assert.equal(h.store.get(h.confirmationId).state, 'unknown');
+    assert.equal('outcome' in res.call, false, 'outcome is read, not echoed at the top level');
+  }
+
+  const failed = harness({ sendResult: { state: 'failed', path: 'recipe', outcome: 'not_sent', error: { code: 'x' } } });
+  assert.equal((await failed.run()).call.confirmation.state, 'failed');
+});
+
+test('confirmAndSend stops before sending on a bad claim, a pause or an expiry in the queue', async () => {
+  const bad = harness({ sendResult: null });
+  const rejected = await bad.run({ approve: true, expectedRoom: '다른방', expectedMessage: '도착했어요' });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.claim.code, 'confirmation_mismatch');
+  assert.equal(bad.store.get(bad.confirmationId).state, 'pending');
+
+  const paused = harness({ paused: true, sendResult: null });
+  const p = await paused.run();
+  assert.equal(p.ok, false);
+  assert.equal(p.pause.code, 'paused_for_human');
+  assert.equal(paused.store.get(paused.confirmationId).state, 'failed');
+
+  const late = harness({ queueDelayMs: 120_000, sendResult: null });
+  const l = await late.run();
+  assert.equal(l.ok, true);
+  assert.equal(l.call.state, 'failed');
+  assert.equal(l.call.path, 'confirmation');
+  assert.equal(l.call.error.code, 'confirmation_expired');
+  assert.equal(l.call.confirmation.state, 'expired');
+
+  for (const h of [bad, paused, late]) assert.equal(h.sends.length, 0);
 });

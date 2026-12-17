@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { LIMITS } from './settings.mjs';
 
 /**
  * Per-phone FIFO serialization queue + async call store (PhoneUse style).
@@ -53,7 +54,7 @@ export class CallQueue {
    * Enqueue a job on a specific phone queue and optionally wait up to `waitMs`.
    * The worker returns `{ state?, path?, answer?, confirmation?, error? }`.
    */
-  async enqueue({ app, action, udid = null, waitMs = 30_000 }, worker) {
+  async enqueue({ app, action, udid = null, waitMs = LIMITS.defaultWaitMs }, worker) {
     const callId = `call_${randomUUID()}`;
     const key = (udid || 'default').toLowerCase();
     const record = {
@@ -112,7 +113,10 @@ export class CallQueue {
       }
     });
 
-    const clampedWait = Math.max(0, Math.min(120_000, Number.isFinite(Number(waitMs)) ? Number(waitMs) : 30_000));
+    const clampedWait = Math.max(
+      0,
+      Math.min(LIMITS.maxWaitMs, Number.isFinite(Number(waitMs)) ? Number(waitMs) : LIMITS.defaultWaitMs),
+    );
     if (clampedWait === 0) {
       return { ...record };
     }

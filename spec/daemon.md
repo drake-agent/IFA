@@ -337,6 +337,8 @@ Request payloads, screen contents and pairing records are never written to the l
 10d. Two clients clean up after a daemon that never answered `shutdown`, and a new daemon starts; two late cleanups
     of the old one, racing, remove neither the new daemon's socket nor its pid file, and it answers from the same pid.
     `ifa stop` with no reply removes the files when nobody holds the lock and nothing while a daemon holds it.
+    A live older daemon started as `ifa --udid A daemon --udid B` (or `--udid=B`) is possibly B's: `ifa --udid B stop`
+    with B's lock free and no reply → `stopped: false`, `still_running: true`, both files kept and the process alive.
 11. `ifa stop` with a daemon running → `stopped: true`; socket and pid files are gone within 5 s.
 12. `ping` sent while a long `script` runs is answered at once; `read` sent at the same time is answered after the
     script ends.

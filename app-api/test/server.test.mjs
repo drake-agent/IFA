@@ -223,3 +223,34 @@ test('read-only AI fallback recovers from real IFA outcome=unknown script_failed
     await srv.close();
   }
 });
+
+test('KakaoTalk /confirm leaves the confirmation in state unknown when kakao-send-confirm outcome is unknown', async () => {
+  const runner = {
+    async runRecipe(recipe, args) {
+      if (recipe === 'kakao-send-prepare') {
+        return { ok: true, outcome: 'done', outputs: { prepared: true, sent: false, room: args.room, message: args.message } };
+      }
+      if (recipe === 'kakao-send-confirm') {
+        return { ok: false, outcome: 'unknown', error: { code: 'script_failed', message: '보내기 후 화면 확인 실패' } };
+      }
+      throw new Error(`Unexpected recipe ${recipe}`);
+    },
+  };
+  const srv = await startTestServer({ runner });
+  const humanAuth = { 'x-confirm-token': TEST_CONFIRM_TOKEN };
+  try {
+    const prep = await postJson(`${srv.baseUrl}/v1/apps/kakao/send`, { room: '엄마', message: '도착했어요' });
+    assert.equal(prep.status, 202);
+    const { confirmationId } = prep.body.confirmation;
+
+    const confirm = await postJson(
+      `${srv.baseUrl}/v1/apps/kakao/confirmations/${confirmationId}/confirm`,
+      { approve: true, expectedRoom: '엄마', expectedMessage: '도착했어요' },
+      humanAuth,
+    );
+    assert.equal(confirm.body.confirmation.state, 'unknown');
+    assert.equal(srv.confirmations.get(confirmationId).state, 'unknown');
+  } finally {
+    await srv.close();
+  }
+});

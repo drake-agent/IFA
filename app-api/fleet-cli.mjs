@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { createIfaRunner } from './lib/ifa-runner.mjs';
 import { FleetManager } from './lib/fleet.mjs';
 import { SomController } from './lib/som-controller.mjs';
+import { env, LIMITS } from './lib/settings.mjs';
 
 function parseArgs(argv) {
   const args = [];
@@ -123,8 +124,8 @@ Global options:
 async function main() {
   const { cmd, rest, flags } = parseArgs(process.argv.slice(2));
   const asJson = Boolean(flags.json);
-  const serverUrl = typeof flags.server === 'string' ? flags.server : process.env.APP_API_SERVER || null;
-  const token = typeof flags.token === 'string' ? flags.token : process.env.APP_API_TOKEN || null;
+  const serverUrl = typeof flags.server === 'string' ? flags.server : env('APP_API_SERVER');
+  const token = typeof flags.token === 'string' ? flags.token : env('APP_API_TOKEN');
 
   if (cmd === 'help' || cmd === '--help' || cmd === '-h') {
     printHelp();
@@ -289,7 +290,7 @@ async function main() {
         tag: flags.tag || null,
         workflow,
       });
-      const finalJob = await fleet.waitForJob(job.jobId, { timeoutMs: Number(flags['wait-ms'] || 120_000) });
+      const finalJob = await fleet.waitForJob(job.jobId, { timeoutMs: Number(flags['wait-ms'] || LIMITS.fleetRunTimeoutMs) });
       console.log(JSON.stringify({ ok: finalJob.state === 'done', job: finalJob }, null, 2));
       if (finalJob.state !== 'done') process.exit(1);
       return;
@@ -316,7 +317,7 @@ async function main() {
         skipCanaryDevice: Boolean(flags['skip-canary']),
       });
       const settled = await Promise.all(
-        out.jobs.map((j) => fleet.waitForJob(j.jobId, { timeoutMs: Number(flags['wait-ms'] || 120_000) })),
+        out.jobs.map((j) => fleet.waitForJob(j.jobId, { timeoutMs: Number(flags['wait-ms'] || LIMITS.fleetRunTimeoutMs) })),
       );
       const allOk = settled.every((j) => j.state === 'done');
       console.log(JSON.stringify({ ...out, ok: allOk, results: settled }, null, 2));

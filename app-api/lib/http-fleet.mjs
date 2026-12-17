@@ -1,3 +1,5 @@
+import { LIMITS } from './settings.mjs';
+
 /**
  * Multi-iPhone Fleet HTTP route dispatcher (`/v1/fleet/*`).
  * Returns `true` if the request was handled, `false` otherwise.
@@ -88,7 +90,7 @@ export async function handleFleetRoute({ method, pathname, url, req, res, fleet,
       metadata: body.metadata || null,
     });
     const waitMs = Number(body.waitMs ?? 0);
-    const finalJob = waitMs > 0 ? await fleet.waitForJob(job.jobId, { timeoutMs: Math.min(120_000, waitMs) }) : job;
+    const finalJob = waitMs > 0 ? await fleet.waitForJob(job.jobId, { timeoutMs: Math.min(LIMITS.maxWaitMs, waitMs) }) : job;
     const status =
       finalJob.state === 'done'
         ? 200
@@ -115,7 +117,7 @@ export async function handleFleetRoute({ method, pathname, url, req, res, fleet,
       workflow: body.workflow || body,
       runDoctor: body.runDoctor !== false,
       requireVerify: body.requireVerify === true,
-      timeoutMs: body.timeoutMs ?? 120_000,
+      timeoutMs: body.timeoutMs ?? LIMITS.fleetRunTimeoutMs,
     });
     sendJson(res, out.ok ? 200 : 409, out);
     return true;
@@ -145,7 +147,7 @@ export async function handleFleetRoute({ method, pathname, url, req, res, fleet,
       workflow: body.workflow,
       changes: Array.isArray(body.changes) ? body.changes : [],
       stopOnFail: body.stopOnFail !== false,
-      timeoutMs: body.timeoutMs ?? 120_000,
+      timeoutMs: body.timeoutMs ?? LIMITS.fleetRunTimeoutMs,
     });
     sendJson(res, out.ok ? 200 : 409, out);
     return true;
