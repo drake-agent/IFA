@@ -34,6 +34,7 @@ Loading rules:
 | `[daemon] record_max_secs` | integer ≥ 0 | 1800 | A recording ends after this many seconds (`media.md`). |
 | `[script] timeout_secs` | integer ≥ 0 | 300 | A script is stopped after this many seconds; values above 840 act as 840 (`scripting.md`). |
 | `[script] memory_mb` | integer ≥ 0 | 64 | A script is stopped when it holds more than this many MB. |
+| `[script] check_ready` | bool | false | Check the phone with `ifa ready` before every script and batch and send nothing if a check fails; a request's `check_ready: false` still turns it off (`scripting.md` §1.7). |
 | `[guard] …` | table | guard on | The money guard. Its keys, defaults and rules are in `guard.md`; it is on unless the file says `enabled = false`. |
 
 Example (all defaults spelled out):
@@ -55,6 +56,7 @@ record_max_secs = 1800
 [script]
 timeout_secs = 300
 memory_mb = 64
+check_ready = false
 ```
 
 For `record_max_secs`, `timeout_secs` and `memory_mb`, `0` means "the limit is zero" (ends at once / refuses), not

@@ -42,6 +42,10 @@ impl crate::script::Calls for DaemonCalls<'_> {
         envelope(r, started.elapsed().as_millis() as u64)
     }
 
+    async fn ready(&mut self, deadline: tokio::time::Instant) -> crate::reply::Fields {
+        crate::ready::check(ctx_of(self.daemon, self.state), deadline).await
+    }
+
     async fn reset(&mut self, reason: &str) {
         if let Some(ctx) = self.state.ctx.as_mut() {
             ctx.session.reset(reason).await;

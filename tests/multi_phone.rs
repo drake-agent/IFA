@@ -189,6 +189,22 @@ fn mcp_default_phone_and_per_call_udid() {
     assert_eq!(inner(&r, 4)["phone"], B);
 }
 
+/// A4: `ifa_ready` and a gated script go to the phone the call names, not
+/// the session's default.
+#[test]
+fn ready_and_the_gate_follow_the_call_udid() {
+    let p = two_phones();
+    let (r, _, _) = p.mcp(
+        &["--udid", B],
+        &[
+            call(1, "ifa_ready", json!({"udid": A})),
+            call(2, "ifa_script", json!({"code": "return 1", "check_ready": true, "udid": A})),
+        ],
+    );
+    assert_eq!(inner(&r, 1)["phone"], A);
+    assert_eq!(inner(&r, 2)["phone"], A);
+}
+
 /// A malformed `udid` is refused before any daemon is contacted.
 #[test]
 fn mcp_malformed_udid_is_refused() {

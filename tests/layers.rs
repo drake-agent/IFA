@@ -17,7 +17,10 @@ use source::{File, library, paths};
 const LAYERS: &[(&str, &[&str])] = &[
     ("surfaces", &["main", "cli", "client", "daemon", "mcp", "script", "batch", "human", "viewer"]),
     ("commands", &["registry"]),
-    ("handlers", &["actions", "typing", "dnd", "listread", "doctor", "diagnose", "devices", "connect", "scripts"]),
+    (
+        "handlers",
+        &["actions", "typing", "dnd", "listread", "doctor", "diagnose", "devices", "connect", "scripts", "ready"],
+    ),
     ("context", &["ctx"]),
     ("streams", &["syslog", "record", "view"]),
     ("device", &["device", "video", "ddi"]),
