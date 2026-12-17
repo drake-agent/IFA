@@ -406,7 +406,9 @@ async fn a_view_queued_behind_a_healthy_long_request_replies_and_streams() {
     let dir = short_dir();
     let fake = recordable();
     let secs = Duration::from_secs;
-    let d = daemon_at(dir.path(), &fake, &[("script", secs(8)), ("view", secs(1))], None);
+    let script = ("script", secs(8));
+    let view = ("view", secs(1));
+    let d = daemon_at(dir.path(), &fake, &[script, view], None);
     let ep = d.ep.clone();
 
     let long_ep = ep.clone();
