@@ -237,8 +237,8 @@ under the user profile are already private). Directories are created with all pa
 | What | Where | Mode / rule |
 |---|---|---|
 | State folder | `~/Library/Application Support/ifa` (macOS), `%LOCALAPPDATA%\ifa` (Windows); `IFA_STATE_DIR` overrides | 0700, made private every time the daemon starts or the CLI spawns one |
-| Daemon socket | `<state>/<udid>.sock` | 0600 after bind |
-| Daemon log | `<state>/<udid>.log` | 0600, appended |
+| Daemon socket | `<state>/<key>.sock` | 0600 after bind |
+| Daemon log | `<state>/<key>.log` | 0600, appended |
 | Event logs (operation record) | `<state>/events/<pid>.jsonl`, rotated to `<pid>.previous.jsonl` at 512 KiB; the 32 most recent files kept | dir 0700, files 0600 |
 | Do Not Disturb record | `<state>/<udid>.dnd.json` | 0600, rewritten in place |
 | Saved Wi-Fi address | `<state>/<udid>.addr` | 0600, written to a new temp file in the state folder then renamed over |
@@ -248,7 +248,7 @@ under the user profile are already private). Directories are created with all pa
 | Syslog output file | the `output` path (must be absolute) | 0600 **even over an existing file** (mode reset after opening); truncated at start; rotated to `<file>.1` (see `syslog.md`) |
 | Diagnostics report | `--output`, else `./ifa-diagnostics-<time>-<pid>.txt` | 0600, new file only (§3.2) |
 
-`<state>/<udid>.touchscreens`, `<state>/<udid>.pid` and `<state>/<udid>.media` are written without an
+`<state>/<udid>.touchscreens`, `<state>/<key>.pid` and `<state>/<udid>.media` are written without an
 explicit 0600 mode (they hold no phone content); they live in the 0700 state folder.
 
 Output paths that the daemon writes (screenshot, recording, syslog output) are resolved to absolute by the CLI against

@@ -472,6 +472,32 @@
     }
   },
   {
+    "name": "ifa_record_script",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "start",
+            "stop",
+            "status"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "udid": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
     "name": "ifa_batch",
     "inputSchema": {
       "type": "object",

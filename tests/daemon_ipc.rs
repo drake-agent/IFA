@@ -53,9 +53,9 @@ fn d1_started_once_then_reused() {
     assert!(a.get("outcome").is_none());
     let b = ping(&sb);
     assert_eq!(a["pid"], b["pid"]);
-    let pid_file = std::fs::read_to_string(sb.state().join(format!("{UDID}.pid"))).unwrap();
+    let pid_file = std::fs::read_to_string(sb.file(UDID, "pid")).unwrap();
     assert_eq!(pid_file.trim(), a["pid"].to_string());
-    let log = std::fs::read_to_string(sb.state().join(format!("{UDID}.log"))).unwrap();
+    let log = std::fs::read_to_string(sb.file(UDID, "log")).unwrap();
     assert!(log.contains(&format!("daemon for {UDID} listening, build ")), "{log}");
     assert!(log.starts_with("[20"), "{log}");
     sb.stop();
@@ -144,10 +144,8 @@ fn d11_stop_removes_files() {
     let o = sb.run(&["stop"]);
     let v = json_out(&o);
     assert_eq!(v["stopped"], true);
-    assert!(wait_until(Duration::from_secs(5), || {
-        !sb.sock(UDID).exists() && !sb.state().join(format!("{UDID}.pid")).exists()
-    }));
-    let log = std::fs::read_to_string(sb.state().join(format!("{UDID}.log"))).unwrap();
+    assert!(wait_until(Duration::from_secs(5), || { !sb.sock(UDID).exists() && !sb.file(UDID, "pid").exists() }));
+    let log = std::fs::read_to_string(sb.file(UDID, "log")).unwrap();
     assert!(log.contains("shutdown requested"));
     assert_eq!(json_out(&sb.run(&["stop"]))["stopped"], false);
 }
@@ -204,9 +202,9 @@ fn d13_idle_exit_has_a_30_s_floor() {
     assert!(wait_until(Duration::from_secs(25), || !sb.sock(UDID).exists()));
     let gone = t.elapsed();
     assert!(gone >= Duration::from_secs(29), "{gone:?}");
-    let log = std::fs::read_to_string(sb.state().join(format!("{UDID}.log"))).unwrap();
+    let log = std::fs::read_to_string(sb.file(UDID, "log")).unwrap();
     assert!(log.contains("idle, exiting"), "{log}");
-    assert!(!sb.state().join(format!("{UDID}.pid")).exists());
+    assert!(!sb.file(UDID, "pid").exists());
 }
 
 #[test]
@@ -215,7 +213,7 @@ fn d15_guard27_private_files() {
     ping(&sb);
     assert_eq!(mode(&sb.state()), 0o700);
     assert_eq!(mode(&sb.sock(UDID)), 0o600);
-    assert_eq!(mode(&sb.state().join(format!("{UDID}.log"))), 0o600);
+    assert_eq!(mode(&sb.file(UDID, "log")), 0o600);
     let ev = sb.state().join("events");
     assert_eq!(mode(&ev), 0o700);
     for f in std::fs::read_dir(&ev).unwrap().filter_map(Result::ok) {
@@ -232,7 +230,7 @@ fn config_invalid_daemon_never_comes_up() {
     let o = sb.run(&["--udid", "X", "apps"]);
     let v = json_out(&o);
     assert_eq!(v["error"]["code"], "daemon_unreachable");
-    let log = sb.state().join("X.log");
+    let log = sb.state().join("x.log");
     assert_eq!(v["error"]["message"], format!("the daemon did not come up; see {}", log.display()));
     assert_eq!(code(&o), 1);
     let text = std::fs::read_to_string(&log).unwrap();
@@ -246,6 +244,58 @@ fn state_and_config_dirs_are_honoured() {
     ping(&sb);
     assert!(sb.sock(UDID).exists());
     assert!(sb.state().join("events").is_dir());
+    sb.stop();
+}
+
+/// One `tools/call` line for `ifa mcp`.
+fn mcp_call(id: i64, name: &str, args: Value) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}}).to_string()
+}
+
+/// Run `ifa mcp` with `lines` on stdin; the command result of each reply.
+fn mcp(sb: &Sandbox, lines: &[String]) -> Vec<Value> {
+    let mut child =
+        sb.cmd().arg("mcp").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        for l in lines {
+            stdin.write_all(l.as_bytes()).unwrap();
+            stdin.write_all(b"\n").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .map(|r| serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap())
+        .collect()
+}
+
+/// R5: the daemon's files are named by the ASCII-lowercased UDID, so the
+/// CLI and MCP reach one daemon however the UDID is spelled.
+#[test]
+fn udid_spellings_reach_one_daemon() {
+    // Real case: a person runs `ifa --udid FAKE-0001 record-script start` and an agent then calls `ifa_record_script` with `udid: fake-0001`.
+    let sb = Sandbox::new();
+    let o = sb.run(&["--udid", "FAKE-0001", "debug", "ping"]);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stdout));
+    let pid = json_out(&o)["pid"].clone();
+    let r = mcp(&sb, &[mcp_call(1, "ifa_record_script", json!({"udid": "fake-0001", "action": "status"}))]);
+    assert_eq!((&r[0]["ok"], &r[0]["state"]), (&json!(true), &json!("idle")), "{r:?}");
+    assert_eq!(json_out(&sb.run(&["--udid", "fake-0001", "debug", "ping"]))["pid"], pid);
+    assert_eq!(std::fs::read_to_string(sb.file("fake-0001", "pid")).unwrap().trim(), pid.to_string());
+    let log = std::fs::read_to_string(sb.file(UDID, "log")).unwrap();
+    assert_eq!(log.matches(" listening, build ").count(), 1, "{log}");
+    let on_disk: Vec<String> = std::fs::read_dir(sb.state())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.to_ascii_lowercase().starts_with("fake-0001."))
+        .collect();
+    for ext in ["sock", "pid", "log", "lock"] {
+        assert!(on_disk.contains(&format!("fake-0001.{ext}")), "{on_disk:?}");
+    }
+    assert!(on_disk.iter().all(|n| n.starts_with("fake-0001.")), "{on_disk:?}");
     sb.stop();
 }
 
@@ -264,7 +314,7 @@ fn d16_a_frozen_daemon_is_waited_for_and_never_killed() {
     let mut status = sb.cmd().args(["debug", "status"]).stdout(std::process::Stdio::piped()).spawn().unwrap();
     std::thread::sleep(Duration::from_secs(3));
     assert!(status.try_wait().unwrap().is_none(), "the client gave up on a frozen daemon");
-    assert!(sb.sock(UDID).exists() && sb.state().join(format!("{UDID}.pid")).exists());
+    assert!(sb.sock(UDID).exists() && sb.file(UDID, "pid").exists());
     signal(&p["pid"], "-CONT");
     let out = read_all(status.stdout.take().unwrap());
     assert!(status.wait().unwrap().success(), "{out}");
@@ -284,7 +334,7 @@ async fn d17_a_late_cleanup_never_touches_the_replacement_daemon() {
     let sb = Sandbox::new();
     std::fs::create_dir_all(sb.state()).unwrap();
     let ep = ifa::client::Endpoint::in_dir(&sb.state(), UDID);
-    let pid_file = sb.state().join(format!("{UDID}.pid"));
+    let pid_file = sb.file(UDID, "pid");
 
     // The old daemon: takes connections and never answers; its pid file names
     // a process that is not a daemon.
@@ -343,7 +393,7 @@ fn dead_pid() -> u32 {
 fn crashed_files(sb: &Sandbox, pid: u32) -> std::path::PathBuf {
     std::fs::create_dir_all(sb.state()).unwrap();
     drop(std::os::unix::net::UnixListener::bind(sb.sock(UDID)).unwrap());
-    let pid_file = sb.state().join(format!("{UDID}.pid"));
+    let pid_file = sb.file(UDID, "pid");
     std::fs::write(&pid_file, pid.to_string()).unwrap();
     pid_file
 }
@@ -355,7 +405,7 @@ fn crashed_files(sb: &Sandbox, pid: u32) -> std::path::PathBuf {
 fn r4_stop_clears_a_crashed_daemons_files_only_when_nobody_owns_the_phone() {
     let sb = Sandbox::new();
     let pid_file = crashed_files(&sb, dead_pid());
-    let lock = sb.state().join(format!("{UDID}.lock"));
+    let lock = sb.file(UDID, "lock");
     let held = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock).unwrap();
     held.try_lock().unwrap();
     let v = json_out(&sb.run(&["stop"]));
@@ -412,7 +462,9 @@ fn stop_keeps_live_legacy_daemon_with_repeated_udid() {
         args.extend(trailing);
         let mut legacy = sb.cmd().env("IFA_STATE_DIR", &elsewhere).args(&args).spawn().unwrap();
         assert!(
-            wait_until(Duration::from_secs(10), || elsewhere.join(format!("{UDID}.sock")).exists()),
+            wait_until(Duration::from_secs(10), || elsewhere
+                .join(format!("{}.sock", UDID.to_ascii_lowercase()))
+                .exists()),
             "{args:?}: the legacy daemon never came up"
         );
         let pid_file = crashed_files(&sb, legacy.id());

@@ -8,6 +8,7 @@ mod calls;
 mod hold;
 mod view;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -81,6 +82,25 @@ pub fn known_command(name: &str, debug: bool) -> bool {
 
 struct State {
     ctx: Option<Ctx>,
+    /// Script recordings recovered at start, told by the first
+    /// `record_script` call.
+    recovered: Vec<crate::record::script::Recovered>,
+}
+
+/// Makes the phone link of a daemon's context.
+pub(crate) type LinkMaker = Box<dyn Fn(&str, Arc<Config>) -> Box<dyn crate::model::link::Link> + Send + Sync>;
+
+/// What one daemon runs with (tests pass a fake phone and their own folders).
+pub(crate) struct Setup {
+    pub udid: String,
+    /// Holds the lock, socket and pid files.
+    pub state: PathBuf,
+    /// Script-recording drafts.
+    pub drafts: PathBuf,
+    /// Where `record_script` publishes.
+    pub scripts: PathBuf,
+    pub config: Arc<Config>,
+    pub link: LinkMaker,
 }
 
 /// A second handle on a client's connection that a plain thread can write,
@@ -126,6 +146,9 @@ struct Daemon {
     config: Arc<Config>,
     debug: bool,
     ep: Endpoint,
+    drafts: PathBuf,
+    scripts: PathBuf,
+    link: LinkMaker,
     /// The session state; taking it is what the watchdog watches.
     session: Watched,
     last: std::sync::Mutex<Instant>,
@@ -162,6 +185,9 @@ impl Daemon {
             config,
             debug: crate::env::debug(),
             ep,
+            drafts: crate::paths::record_script_dir(),
+            scripts: crate::paths::scripts_dir(),
+            link: Box::new(real_link),
             session: Watched::new(state),
             last: std::sync::Mutex::new(Instant::now()),
             exit: Notify::new(),
@@ -308,33 +334,56 @@ async fn run(udid: &str) -> Result<(), String> {
     });
     let _ = tracing_subscriber::fmt().with_env_filter(filter).with_ansi(false).with_writer(log::writer).try_init();
 
-    let dir = crate::paths::ensure_state_dir().map_err(|e| format!("{}: {e}", crate::paths::state_dir().display()))?;
+    let state =
+        crate::paths::ensure_state_dir().map_err(|e| format!("{}: {e}", crate::paths::state_dir().display()))?;
+    let config = Arc::new(Config::load()?);
+    serve_phone(Setup {
+        udid: udid.to_string(),
+        state,
+        drafts: crate::paths::record_script_dir(),
+        scripts: crate::paths::scripts_dir(),
+        config,
+        link: Box::new(real_link),
+    })
+    .await
+}
+
+/// Serve one phone until the daemon is stopped or idle.
+pub(crate) async fn serve_phone(setup: Setup) -> Result<(), String> {
+    let Setup { udid, state: dir, drafts, scripts, config, link } = setup;
+    let udid = udid.as_str();
     let ep = Endpoint::in_dir(&dir, udid);
     let running = || format!("a daemon for {udid} is already running");
-    // Held until the process ends: the lock is the phone's ownership.
-    let Some(lock) = take_lock(&ep).await? else { return Err(running()) };
-    std::mem::forget(lock);
+    // Held until this daemon is done (its files removed): the lock is the
+    // phone's ownership, of its socket and of its script-recording draft.
+    let Some(_lock) = take_lock(&ep).await? else { return Err(running()) };
     // An older build takes no lock: one that answers, or that the pid file
     // names (or may name: fail closed), still owns the phone.
     if crate::client::connect(&ep).await.is_ok() || crate::client::older_daemon_alive(&ep) {
         return Err(running());
     }
-    let config = Arc::new(Config::load()?);
     let listener = bind(&ep)?;
     let _ = std::fs::write(&ep.pid, std::process::id().to_string());
     let stamp = crate::build::stamp();
     log::line(&format!("daemon for {udid} listening, build {stamp}"));
+    // A script recording an earlier daemon left behind is published before
+    // any command is taken (scripting.md §1.7).
+    let recovered = crate::record::script::recover(udid, &drafts, &scripts);
 
-    let daemon = Arc::new(Daemon::new(udid, stamp, config, ep, State { ctx: None }));
+    let mut daemon = Daemon::new(udid, stamp, config, ep, State { ctx: None, recovered });
+    (daemon.drafts, daemon.scripts, daemon.link) = (drafts, scripts, link);
+    let daemon = Arc::new(daemon);
     start_watchdog(&daemon);
 
     let housekeeping = tokio::spawn(housekeeping(daemon.clone()));
+    let watching = tokio::spawn(watch_script_recording(daemon.clone()));
     let accept = accept_loop(listener, daemon.clone());
     tokio::select! {
         _ = accept => {}
         _ = daemon.exit.notified() => {}
     }
     housekeeping.abort();
+    watching.abort();
     daemon.cleanup_files();
     Ok(())
 }
@@ -608,10 +657,15 @@ fn ms(since: Instant) -> u64 {
 
 /// Make the phone context on first use (the phone is not contacted here).
 fn ctx_of<'a>(daemon: &Daemon, state: &'a mut State) -> &'a mut Ctx {
+    let recovered = &mut state.recovered;
     state.ctx.get_or_insert_with(|| {
-        let link = real_link(&daemon.udid, daemon.config.clone());
+        let link = (daemon.link)(&daemon.udid, daemon.config.clone());
         let session = crate::device::session::Session::new(link, daemon.config.clone());
-        Ctx::new(daemon.udid.clone(), daemon.config.clone(), session)
+        let mut ctx = Ctx::new(daemon.udid.clone(), daemon.config.clone(), session);
+        ctx.script_recorder = crate::record::script::Slot::new(&daemon.udid, daemon.drafts.clone());
+        ctx.scripts = daemon.scripts.clone();
+        ctx.script_recorder.add_recovered(std::mem::take(recovered));
+        ctx
     })
 }
 
@@ -743,6 +797,25 @@ async fn housekeeping(daemon: Arc<Daemon>) {
             daemon.exit.notify_one();
             std::mem::forget(state);
             return;
+        }
+    }
+}
+
+/// While a script recording runs, read the phone every poll period between
+/// commands (a command in flight is never waited for).
+async fn watch_script_recording(daemon: Arc<Daemon>) {
+    let mut every = tokio::time::interval(crate::record::script::POLL);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        let budget = Duration::from_secs(crate::registry::DEFAULT_BUDGET_SECS);
+        let Some(mut state) = daemon.session.try_take(budget) else { continue };
+        if let Some(ctx) = state.ctx.as_mut()
+            && ctx.script_recording()
+            && tokio::time::timeout(budget, ctx.poll_script_recording()).await.is_err()
+        {
+            ctx.session.reset("a script recording read did not finish in time").await;
+            ctx.after_reset().await;
         }
     }
 }

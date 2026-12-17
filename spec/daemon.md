@@ -8,7 +8,7 @@ first one does not pay for connecting. The CLI (`cli.md`) and the MCP server (`m
 
 - A daemon serves exactly one UDID. Several daemons for different phones may run at once on one computer.
 - A daemon owns its phone through the **ownership lock** (section 7.1), an exclusive OS lock on
-  `<state dir>/<udid>.lock` that it takes before it binds the endpoint or writes the pid file and holds until the
+  `<state dir>/<key>.lock` that it takes before it binds the endpoint or writes the pid file and holds until the
   process ends. A second daemon for the same UDID refuses to start: when the lock stays taken for 0.5 s, or a daemon
   of an older build (one that takes no lock) answers on the endpoint or is named by the pid file, it exits 1 with
   `ifa daemon: a daemon for <udid> is already running` on stderr. So two daemons started in the same instant never
@@ -25,16 +25,23 @@ first one does not pay for connecting. The CLI (`cli.md`) and the MCP server (`m
 
 | OS | Endpoint | Notes |
 |---|---|---|
-| macOS (Unix) | Unix stream socket at `<state dir>/<udid>.sock` | Any stale file at the path is removed before binding, with the ownership lock held. Mode 0600. The state dir is 0700. |
-| Windows | Named pipe `\\.\pipe\ifa-<udid>` | Created as first instance only; remote clients rejected. A client that gets "pipe busy" retries every 20 ms, up to 100 times, then fails with `the daemon's pipe stayed busy`. |
+| macOS (Unix) | Unix stream socket at `<state dir>/<key>.sock` | Any stale file at the path is removed before binding, with the ownership lock held. Mode 0600. The state dir is 0700. |
+| Windows | Named pipe `\\.\pipe\ifa-<key>` | Created as first instance only; remote clients rejected. A client that gets "pipe busy" retries every 20 ms, up to 100 times, then fails with `the daemon's pipe stayed busy`. |
 
 Unix socket paths are limited to about 104 bytes on macOS; a long `IFA_STATE_DIR` makes binding fail (tests use short
 dirs under `/tmp`).
 
-The `<udid>` in every file and pipe name is the UDID as given; a UDID that is not 1 to 128 ASCII letters, digits or
-`-` is refused with `invalid_argument` before any file name is built from it (7.1).
+**UDID key.** `<key>` is the ASCII-lowercased UDID. It names the socket or pipe, the pid file, the log, the lock file,
+the script-recording drafts (`scripting.md` §1.7) and the daemon log `ifa diagnose` reads, so every spelling of one
+UDID reaches one daemon. Other state files (`.addr`, media, DND, touchscreens) keep the UDID as given, and the UDID
+sent to the phone keeps its spelling. At upgrade, on a case-sensitive state dir only, a daemon an older build started
+under a mixed-case name keeps running until its idle exit while the new build starts the lowercase one; macOS's default
+case-insensitive APFS and Windows pipe names give one name anyway.
 
-Also at start the daemon writes its pid as decimal text to `<state dir>/<udid>.pid` (for people and tools; no client
+A UDID that is not 1 to 128 ASCII letters, digits or `-` is refused with `invalid_argument` before any file name is
+built from it (7.1).
+
+Also at start the daemon writes its pid as decimal text to `<state dir>/<key>.pid` (for people and tools; no client
 signals the pid it names).
 
 ## 3. How the CLI finds or starts the daemon
@@ -42,7 +49,7 @@ signals the pid it names).
 For each request:
 
 1. Connect to the endpoint. On success go to step 4.
-2. Otherwise start one: ensure the state dir exists (0700); open `<state dir>/<udid>.log` for append (created 0600);
+2. Otherwise start one: ensure the state dir exists (0700); open `<state dir>/<key>.log` for append (created 0600);
    spawn the same executable (`current exe`) with arguments `daemon --udid <udid>`, stdin from null, stdout and stderr
    both appended to that log, detached from the terminal (macOS: a new session; Windows: detached, new process group,
    no console window, and the CLI's own std handles must not be inherited so a caller reading the CLI through a pipe
@@ -198,7 +205,7 @@ when it cannot be (the client stopped reading, or Windows), that client sees the
 ### 7.1 Ownership lock and self-stop
 
 - Each phone has one ownership lock: an exclusive OS lock (`flock` on macOS, `LockFileEx` on Windows) on
-  `<state dir>/<udid>.lock` (created 0600, never removed). A daemon takes it before it binds or writes its pid file and
+  `<state dir>/<key>.lock` (created 0600, never removed). A daemon takes it before it binds or writes its pid file and
   holds it until its process ends; the OS lets go of it however the process ends.
 - Only the daemon that holds the lock removes its own socket and pid files: on `shutdown`, at idle exit and from its
   watchdog (it removes the pid file only when it names its own pid).
@@ -211,7 +218,7 @@ when it cannot be (the client stopped reading, or Windows), that client sees the
   - not running: the lock is free and there is neither a socket nor a pid file.
 - "A possibly-live daemon of this phone": the pid is > 1 and not this process, and that process is this same program
   (its executable file name equals this executable's file name, case-insensitive) whose arguments after the program
-  include the `daemon` word and whose `--udid <u>` / `--udid=<u>` values name this one or leave the phone open (which
+  include the `daemon` word and whose `--udid <u>` / `--udid=<u>` values name this one (ignoring ASCII case) or leave the phone open (which
   one won cannot be told from outside; a value that is empty, `daemon`, starts with `-` or is missing leaves it open:
   `ps` drops an empty value, so what follows may be the next argument, and an empty value falls back to `IFA_UDID` or
   the config). Anything else is possibly this phone's: with no `--udid` the daemon chose
@@ -241,7 +248,7 @@ when it cannot be (the client stopped reading, or Windows), that client sees the
      name is built from it (section 2).
 
 Examples of the argument rule: ` daemon --udid 0000-AB` ✓; ` --udid 0000-AB daemon` ✓;
-` --human daemon --udid=0000-AB` ✓; ` daemon` ✓ (no `--udid`: possibly this phone's); ` daemon --udid=` ✓ (empty);
+` --human daemon --udid=0000-AB` ✓; ` daemon --udid 0000-ab` ✓; ` daemon` ✓ (no `--udid`: possibly this phone's); ` daemon --udid=` ✓ (empty);
 ` daemon --udid --json` ✓ (an empty value `ps` dropped); ` daemon --` ✓; ` daemon --udid 0000-CD` ✗;
 ` --udid 0000-CD daemon --udid 0000-AB` ✓; ` --udid 0000-CD daemon --udid=` ✓ (one value empty); ` --udid=0000-CD daemon` ✗; ` read --udid 0000-AB` ✗ (no `daemon` word).
 
@@ -303,10 +310,10 @@ re-sent by the daemon.
 
 | Path (under the state dir, `config-env.md` §3) | Written by | Content |
 |---|---|---|
-| `<udid>.sock` | daemon | the endpoint (macOS) |
-| `<udid>.pid` | daemon | its pid, decimal |
-| `<udid>.lock` | daemon (and `ifa stop`, for an instant) | empty; the ownership lock (7.1) |
-| `<udid>.log` | daemon stdout/stderr (append) | lines `[<YYYY-MM-DDTHH:MM:SSZ>] <message>`: `daemon for <udid> listening, build <stamp>` at start; `<cmd> -> <outcome> <code>` for each failed command; `shutdown requested`; `idle, exiting`; `hung for <N> s, stopping`; `connection error: …`. Also library warnings (filter `IFA_LOG`, default `warn`, no colors) and, with `IFA_TRACE=1`, timing lines `[trace <ms since first trace, right-aligned 8>] <text>`. |
+| `<key>.sock` | daemon | the endpoint (macOS) |
+| `<key>.pid` | daemon | its pid, decimal |
+| `<key>.lock` | daemon (and `ifa stop`, for an instant) | empty; the ownership lock (7.1) |
+| `<key>.log` | daemon stdout/stderr (append) | lines `[<YYYY-MM-DDTHH:MM:SSZ>] <message>`: `daemon for <udid> listening, build <stamp>` at start; `<cmd> -> <outcome> <code>` for each failed command; `shutdown requested`; `idle, exiting`; `hung for <N> s, stopping`; `connection error: …`. Also library warnings (filter `IFA_LOG`, default `warn`, no colors) and, with `IFA_TRACE=1`, timing lines `[trace <ms since first trace, right-aligned 8>] <text>`. |
 | `events/<pid>.jsonl` | CLI and daemon | event records (`config-env.md` §4) |
 
 Request payloads, screen contents and pairing records are never written to the log or events.
@@ -314,14 +321,14 @@ Request payloads, screen contents and pairing records are never written to the l
 ## Acceptance tests
 
 1. With no daemon running, `ifa read` starts `ifa daemon --udid <udid>` detached; a second `ifa read` reuses it (one
-   pid in `<udid>.pid`, same `pid` from `ifa debug ping`).
+   pid in `<key>.pid`, same `pid` from `ifa debug ping`).
 2. `ifa daemon --udid X` while a daemon for X runs → stderr `ifa daemon: a daemon for X is already running`, exit 1.
 3. A request line `{"cmd":"read"}` (no build) → `invalid_argument` starting `bad request: `.
 4. A request with a wrong `build` for `read` → `daemon_outdated`, `not_sent`; the same for `ping` → `ping` reply.
 5. After replacing the `ifa` binary, `ifa read` stops the old daemon and the reply comes from a new pid.
 6. `{"build":<ok>,"cmd":"no_such_command"}` → `invalid_argument`, ``unknown command `no_such_command` ``.
 7. `debug_drop_tunnel` without `IFA_DEBUG=1` in the daemon's env → unknown command.
-8. The budget of each name equals `acceptance-data/daemon_budget.txt` line by line (25 lines, `no_such_command 90s`).
+8. The budget of each name equals `acceptance-data/daemon_budget.txt` line by line (27 lines, `no_such_command 90s`).
 9. A fake daemon that reads one request and closes: the CLI prints `daemon_connection_lost`, `unknown`, exit 2, and no
    second connection arrives within 100 ms.
 10. A fake daemon that writes nothing for 2 s, then replies: the client waits and gets the reply; a pid file naming
