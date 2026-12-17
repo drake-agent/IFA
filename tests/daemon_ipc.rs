@@ -395,6 +395,40 @@ fn r4_stop_leaves_a_live_daemon_started_without_udid() {
     let _ = other.wait();
 }
 
+// Real case (review pass 5 R1): an older IFA started as `ifa --udid A daemon
+// --udid B` serves the trailing phone B and takes no lock. With B's lock
+// free and no shutdown reply, `ifa --udid B stop` keeps B's files and says
+// it still runs, for both the `--udid B` and `--udid=B` spellings.
+#[test]
+fn stop_keeps_live_legacy_daemon_with_repeated_udid() {
+    const OTHER: &str = "FAKE-0002";
+    let joined = format!("--udid={UDID}");
+    for trailing in [vec!["--udid", UDID], vec![joined.as_str()]] {
+        let sb = Sandbox::new();
+        // Its own state folder: it holds no lock on, and answers nothing
+        // from, the endpoint checked here, like a build without the lock.
+        let elsewhere = sb.dir.path().join("o");
+        let mut args = vec!["--udid", OTHER, "daemon"];
+        args.extend(trailing);
+        let mut legacy = sb.cmd().env("IFA_STATE_DIR", &elsewhere).args(&args).spawn().unwrap();
+        assert!(
+            wait_until(Duration::from_secs(10), || elsewhere.join(format!("{UDID}.sock")).exists()),
+            "{args:?}: the legacy daemon never came up"
+        );
+        let pid_file = crashed_files(&sb, legacy.id());
+
+        let v = json_out(&sb.run(&["--udid", UDID, "stop"]));
+        assert_eq!(v["stopped"], false, "{args:?} {v}");
+        assert_eq!(v["still_running"], true, "{args:?} {v}");
+        assert!(sb.sock(UDID).exists() && pid_file.exists(), "{args:?}: a live daemon's files were removed");
+        assert!(legacy.try_wait().unwrap().is_none(), "{args:?}: the live daemon was stopped");
+
+        std::fs::remove_file(&pid_file).unwrap();
+        let _ = sb.cmd().env("IFA_STATE_DIR", &elsewhere).args(["--udid", UDID, "stop"]).output();
+        let _ = legacy.wait();
+    }
+}
+
 // Real case (R5): a UDID with a path in it is refused before any daemon file
 // is named after it.
 #[test]
