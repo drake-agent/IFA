@@ -29,7 +29,7 @@ flowchart TD
 
 1. **surfaces** — `main`, `cli`, `client`, `daemon`, `mcp`, `script`, `batch`, `human`, `viewer`
 2. **commands** — `registry`
-3. **handlers** — `actions`, `typing`, `dnd`, `listread`, `doctor`, `diagnose`, `devices`, `connect`, `scripts`
+3. **handlers** — `actions`, `typing`, `dnd`, `listread`, `doctor`, `ready`, `diagnose`, `devices`, `connect`, `scripts`
 4. **context** — `ctx`
 5. **streams** — `syslog`, `record`, `view`
 6. **device** — `device`, `video`, `ddi`

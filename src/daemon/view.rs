@@ -1,22 +1,30 @@
-//! A `view` request (view.md §4): open the video under the session lock,
-//! reply with the decoder setup, then pump frames on the same connection
-//! with the lock released, so every other command keeps running.
+//! A `view` request (view.md §4): open the video holding the session, reply
+//! with the decoder setup, then pump frames on the same connection with the
+//! session let go, so every other command keeps running. Opening, and the
+//! phone cleanup at the end, each hold the session for the `view` budget and
+//! are watched; the frame stream is not a hold.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{Daemon, ctx_of, ms, reply};
+use super::{Back, Daemon, ctx_of, final_reply, ms, take_turn};
 use crate::client::Conn;
 use crate::i18n::t;
 use crate::reply::{Fail, envelope};
 
-pub(super) async fn serve(daemon: Arc<Daemon>, mut conn: Conn, args: Value, received: Instant) {
+pub(super) async fn serve(
+    daemon: Arc<Daemon>,
+    mut conn: Conn,
+    back: Option<Arc<Back>>,
+    args: Value,
+    budget: Duration,
+    received: Instant,
+) {
     daemon.touch();
-    let mut state = daemon.state.lock().await;
+    let Some(mut state) = take_turn(&daemon, &mut conn, budget, back.clone()).await else { return };
     daemon.touch();
-    let budget = Duration::from_secs(crate::registry::budget_secs("view"));
     let opened = tokio::time::timeout(budget, async {
         let ctx = ctx_of(&daemon, &mut state);
         let limits = crate::record::Limits::default();
@@ -38,22 +46,26 @@ pub(super) async fn serve(daemon: Arc<Daemon>, mut conn: Conn, args: Value, rece
         ctx.session.after_command().await;
         ctx.after_reset().await;
     }
-    drop(state);
-    daemon.touch();
+    // The hold lasts until the first reply is written; the frame stream is
+    // not a hold.
     let open = match opened {
         Ok(o) => o,
         Err(f) => {
             log_line(&daemon, &f, received);
-            reply(&mut conn, &f.to_json(ms(received))).await;
+            final_reply(&mut conn, back.as_deref(), &f.to_json(ms(received))).await;
+            drop(state);
+            daemon.touch();
             return;
         }
     };
     crate::events::record("daemon.command", "ok", ms(received), json!({"udid": daemon.udid, "command": "view"}));
-    reply(&mut conn, &envelope(Ok(open.fields.clone()), ms(received))).await;
+    final_reply(&mut conn, back.as_deref(), &envelope(Ok(open.fields.clone()), ms(received))).await;
+    drop(state);
+    daemon.touch();
     let ended = crate::view::stream::pump(conn, open).await;
     daemon.touch();
     if ended.stop_phone {
-        let mut state = daemon.state.lock().await;
+        let mut state = daemon.session.take(budget, None).await;
         if let Some(ctx) = state.ctx.as_mut() {
             crate::record::start::stop_on_phone(&mut ctx.session, &ended.session_id).await;
         }

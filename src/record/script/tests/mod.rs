@@ -218,6 +218,9 @@ impl crate::script::Calls for OnCtx<'_> {
     async fn reset(&mut self, reason: &str) {
         self.0.session.reset(reason).await;
     }
+    async fn ready(&mut self, _deadline: tokio::time::Instant) -> crate::reply::Fields {
+        unreachable!("a replay never asks for the readiness check")
+    }
 }
 
 #[tokio::test]

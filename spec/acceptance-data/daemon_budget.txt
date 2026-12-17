@@ -15,6 +15,7 @@ screenshot 90s
 batch 600s
 script 900s
 doctor 120s
+ready 90s
 dnd 90s
 syslog 90s
 record 90s

@@ -330,7 +330,8 @@ fn only_the_linux_job_runs_the_deps_and_baselines_targets() {
     assert!(before(&j, "run: git fetch --no-tags --depth=1 origin \"$BEFORE\"", "run: scripts/check.sh baselines"));
     assert!(j.contains("BEFORE: ${{ github.event.before }}"));
     assert!(j.contains(
-        "run: scripts/check.sh baselines\n        env:\n          BASELINE_BASE: ${{ github.event_name == 'push' && github.event.before || '' }}"
+        "run: scripts/check.sh baselines\n        env:\n          \
+         BASELINE_BASE: ${{ github.event_name == 'push' && github.event.before || '' }}"
     ));
     for name in ["windows", "macos", "app-api"] {
         assert!(!job(name).contains("scripts/check.sh deps"), "{name}");

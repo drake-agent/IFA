@@ -31,7 +31,9 @@ use crate::i18n::t;
 use crate::log::line as log_line;
 use crate::model::display::ActiveDisplay;
 use crate::model::gesture::{Gesture, KeyCombo};
-use crate::model::link::{AppEntry, Clip, Fresh, LaunchRequest, Link, Reading, Reset, SyslogFeed, VideoFeed};
+use crate::model::link::{
+    AppEntry, AxProbe, Battery, Clip, Fresh, LaunchRequest, Link, Reading, Reset, SyslogFeed, VideoFeed,
+};
 use crate::model::tree::BuildOptions;
 use crate::reply::{Fail, Res};
 use crate::route::Route;
@@ -82,17 +84,22 @@ fn service_unavailable(e: String) -> Fail {
     Fail::not_sent(codes::SERVICE_UNAVAILABLE, e)
 }
 
-/// lockdown `PasswordProtected` over a route; any failure is "not known".
-pub async fn lock_state(route: &Route) -> Option<bool> {
+/// lockdown values over a route in one paired session (paired when the
+/// pairing record is at hand); a value that could not be read is `None`.
+/// An error when lockdown itself does not answer.
+async fn lockdown_values(route: &Route, keys: &[(&str, Option<&str>)]) -> Result<Vec<Option<plist::Value>>, String> {
     use idevice::IdeviceService;
     use idevice::lockdown::LockdownClient;
     let limit = Duration::from_secs(8);
-    let mut lockdown = within(limit, LockdownClient::connect(&*route.provider)).await.ok()?;
+    let mut lockdown = within(limit, LockdownClient::connect(&*route.provider)).await?;
     if let Ok(pairing) = within(limit, route.provider.get_pairing_file()).await {
         let _ = within(limit, lockdown.start_session(&pairing)).await;
     }
-    let v = within(limit, lockdown.get_value(Some("PasswordProtected"), None)).await.ok()?;
-    v.as_boolean()
+    let mut values = Vec::new();
+    for (key, domain) in keys {
+        values.push(within(limit, lockdown.get_value(Some(key), *domain)).await.ok());
+    }
+    Ok(values)
 }
 
 fn read_count(udid: &str) -> usize {
@@ -291,6 +298,15 @@ impl Phone {
         }
     }
 
+    /// [`lockdown_values`] over the tunnel's route, or a route opened for it.
+    async fn lockdown(&self, keys: &[(&str, Option<&str>)]) -> Result<Vec<Option<plist::Value>>, String> {
+        if let Some(route) = self.tunnel.as_ref().and_then(|t| t.route.as_ref()) {
+            return lockdown_values(route, keys).await;
+        }
+        let route = within(Duration::from_secs(8), crate::route::open(&self.udid)).await?;
+        lockdown_values(&route, keys).await
+    }
+
     fn note_reading(&mut self, r: &Reading) {
         let system = r.screen.system_front();
         self.system_ui = system;
@@ -371,11 +387,39 @@ impl Link for Phone {
     }
 
     async fn password_protected(&mut self) -> Option<bool> {
-        if let Some(route) = self.tunnel.as_ref().and_then(|t| t.route.as_ref()) {
-            return lock_state(route).await;
+        self.lockdown(&[("PasswordProtected", None)]).await.ok()?.pop()??.as_boolean()
+    }
+
+    async fn route_answers(&mut self) -> Result<(), String> {
+        match self.lockdown(&[("ProductVersion", None)]).await?.pop().flatten() {
+            Some(_) => Ok(()),
+            None => Err("lockdown gave no answer".into()),
         }
-        let route = within(Duration::from_secs(8), crate::route::open(&self.udid)).await.ok()?;
-        lock_state(&route).await
+    }
+
+    async fn battery(&mut self) -> Battery {
+        const DOMAIN: Option<&str> = Some("com.apple.mobile.battery");
+        let Ok(v) = self.lockdown(&[("BatteryCurrentCapacity", DOMAIN), ("BatteryIsCharging", DOMAIN)]).await else {
+            return Battery::default();
+        };
+        let level = v[0].as_ref().and_then(|l| l.as_unsigned_integer()).and_then(|l| u8::try_from(l).ok());
+        let charging = v[1].as_ref().and_then(plist::Value::as_boolean);
+        Battery { level, charging }
+    }
+
+    async fn ax_probe(&mut self) -> AxProbe {
+        // Unlike `read`: never `ensure_ax` (its retry drops every session)
+        // and never `restart_ax`.
+        if self.ensure_tunnel().await.is_err() {
+            return AxProbe::NotStarted;
+        }
+        if !self.ax.as_ref().is_some_and(|a| !a.is_closed()) {
+            match within(AX_OPEN, axwire::DtxWire::connect(self.tunnel())).await {
+                Ok(wire) => self.ax = Some(AxConn::new(Box::new(wire))),
+                Err(_) => return AxProbe::NotStarted,
+            }
+        }
+        self.ax.as_ref().expect("accessibility open").probe().await
     }
 
     async fn ensure_input(&mut self) -> Res<Duration> {

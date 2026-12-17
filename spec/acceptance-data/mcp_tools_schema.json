@@ -508,6 +508,9 @@
             "type": "object"
           }
         },
+        "check_ready": {
+          "type": "boolean"
+        },
         "udid": {
           "type": "string"
         }
@@ -529,6 +532,9 @@
         "args": {
           "type": "object"
         },
+        "check_ready": {
+          "type": "boolean"
+        },
         "udid": {
           "type": "string"
         }
@@ -549,6 +555,9 @@
         },
         "args": {
           "type": "object"
+        },
+        "check_ready": {
+          "type": "boolean"
         },
         "udid": {
           "type": "string"
@@ -580,6 +589,19 @@
         "fix_wifi": {
           "type": "boolean"
         },
+        "udid": {
+          "type": "string"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "ifa_ready",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
         "udid": {
           "type": "string"
         }

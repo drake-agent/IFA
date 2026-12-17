@@ -10,7 +10,7 @@ use serde_json::json;
 
 use super::drafts::typed;
 use super::*;
-use crate::client::{Endpoint, Opts, request_at, stop_at};
+use crate::client::{Endpoint, Opts, Stop, request_at, stop_at};
 use crate::daemon::{Setup, serve_phone};
 use crate::paths::fake as disk;
 
@@ -40,7 +40,7 @@ async fn with_daemon(setup: Setup, body: impl Future<Output = ()>) {
 
 /// One `record_script` request, as the CLI and MCP send it.
 async fn call(ep: &Endpoint, args: Value) -> Value {
-    let opts = Opts { stamp: crate::build::stamp(), patience: Duration::from_secs(30), spawn: false };
+    let opts = Opts { stamp: crate::build::stamp(), spawn: false };
     request_at(ep, "record_script", args, &opts).await.unwrap()
 }
 
@@ -89,7 +89,7 @@ async fn udid_spellings_reach_one_daemon() {
             assert!(on_disk.contains(&format!("fake-0001.{ext}")), "{on_disk:?}");
         }
         assert!(on_disk.iter().all(|n| n.starts_with("fake-0001.")), "{on_disk:?}");
-        assert!(stop_at(&lower).await);
+        assert_eq!(stop_at(&lower).await, Stop::Stopped);
     })
     .await;
 }
@@ -116,7 +116,7 @@ async fn two_recordings_of_one_name_and_text_publish_two_scripts() {
             settled(&fake, st, "일반").await;
             let r = call(&ep, json!({"action": "stop"})).await;
             assert_eq!(r["error"]["code"], "write_failed", "{r}");
-            assert!(stop_at(&ep).await);
+            assert_eq!(stop_at(&ep).await, Stop::Stopped);
         })
         .await;
     }
@@ -131,7 +131,7 @@ async fn two_recordings_of_one_name_and_text_publish_two_scripts() {
         assert!(Path::new(told[1]).file_name().unwrap().to_string_lossy().starts_with("recorded-"), "{r}");
         let texts = told.iter().map(|p| std::fs::read_to_string(p).unwrap()).collect::<Vec<_>>();
         assert_eq!(texts[0], texts[1]);
-        assert!(stop_at(&ep).await);
+        assert_eq!(stop_at(&ep).await, Stop::Stopped);
     })
     .await;
     assert_eq!(names(&good).len(), 2, "two scripts and no link left: {:?}", names(&good));
@@ -178,7 +178,7 @@ async fn a_dropped_draft_never_touches_the_next_recording() {
         let new = draft(&drafts);
         assert_ne!(new, old);
         new_text = std::fs::read_to_string(&new).unwrap();
-        assert!(stop_at(&ep).await);
+        assert_eq!(stop_at(&ep).await, Stop::Stopped);
     })
     .await;
     let new = draft(&drafts);
@@ -187,7 +187,7 @@ async fn a_dropped_draft_never_touches_the_next_recording() {
     with_daemon(setup("FAKE", st, dir.path(), &fake), async {
         let r = call(&ep, json!({"action": "status"})).await;
         assert_eq!(r["recovered"], json!([{"path": dir.path().join("new.js").to_string_lossy()}]), "{r}");
-        assert!(stop_at(&ep).await);
+        assert_eq!(stop_at(&ep).await, Stop::Stopped);
     })
     .await;
     assert_eq!(names(dir.path()), ["new.js"]);

@@ -32,6 +32,7 @@ pub const COMMAND_ORDER: &[&str] = &[
     "diagnose",
     "setup",
     "doctor",
+    "ready",
     "read",
     "find",
     "tap",

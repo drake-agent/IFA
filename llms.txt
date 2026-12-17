@@ -5,7 +5,7 @@
 - Build: `cargo build --release` (outputs `target/release/ifa`)
 - First-time device setup: `ifa setup` then `ifa doctor --human`
 - CLI contract: one JSON object per call (`--human` for plain text); exit codes `0` (ok), `1` (`not_sent`, safe to retry), `2` (`unknown`, read screen before retrying, or CLI parse error)
-- MCP server: `ifa mcp [--tools <LIST>] [--udid <UDID>]` over JSON-RPC 2.0 stdio; exposes 23 tools (`ifa_devices` lists connected phones; pass `udid` on phone tools for concurrent multi-phone control)
+- MCP server: `ifa mcp [--tools <LIST>] [--udid <UDID>]` over JSON-RPC 2.0 stdio; exposes 24 tools (`ifa_devices` lists connected phones; pass `udid` on phone tools for concurrent multi-phone control)
 - Safety: every touch, key, typed string, and submit passes one input gate with a money guard enabled by default (`[guard]` in `config.toml`; cannot be disabled by CLI flags, env vars, MCP args, or scripts)
 - Full single-file doc bundle: [`llms-full.txt`](llms-full.txt)
 
@@ -22,7 +22,7 @@
 
 ## Reference
 
-- [IFA Reference Index](docs/reference/index.md): Quick lookup for global flags, exit codes, all 28 visible CLI commands, all 23 MCP tools, selector syntax, keys/buttons, `config.toml`, `IFA_*` environment variables, and daemon time budgets.
+- [IFA Reference Index](docs/reference/index.md): Quick lookup for global flags, exit codes, all 29 visible CLI commands, all 24 MCP tools, selector syntax, keys/buttons, `config.toml`, `IFA_*` environment variables, and daemon time budgets.
 - [Documentation Hub](docs/README.md): Four-quadrant Diátaxis overview and links into the behavior specs.
 - [Behavior Spec Overview](spec/README.md): Contract boundaries, dependencies, vendored `jktcp` rationale, and acceptance fixtures.
 - [CLI Surface Spec](spec/cli.md): Exact CLI flags, JSON result envelope, phone selection precedence, and `--human` output rules.

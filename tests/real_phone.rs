@@ -188,3 +188,21 @@ fn dnd_on_status_off() {
     p.ok(&["dnd", "off"]);
     assert_eq!(p.ok(&["dnd", "status"])["on"], false);
 }
+
+#[test]
+#[ignore = "REAL-PHONE: scripting.md check_ready — a locked phone refuses a gated script before its launch"]
+fn ready_gate_refuses_a_locked_phone() {
+    // Real case: a phone with a passcode, locked with `ifa button lock` and left to lock fully.
+    let p = phone();
+    p.ok(&["button", "lock"]);
+    sleep_ms(10_000);
+    let dir = tempfile::tempdir().unwrap();
+    let js = dir.path().join("gated.js");
+    std::fs::write(&js, format!("launch({SETTINGS:?}); return 1")).unwrap();
+    let r = p.run(&["script", js.to_str().unwrap(), "--check-ready"]);
+    assert_eq!(r["error"]["code"], "phone_not_ready", "{r}");
+    assert_eq!(r["outcome"], "not_sent", "{r}");
+    assert!(r["failing"].as_array().is_some_and(|f| f.contains(&serde_json::json!("unlocked"))), "{r}");
+    let check = p.run(&["ready"]);
+    assert_eq!(check["ready"], false, "{check}");
+}
