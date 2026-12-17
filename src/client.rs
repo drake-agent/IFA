@@ -543,23 +543,23 @@ fn windows_command(pid: u32) -> Option<Option<(String, String)>> {
 }
 
 /// Whether the words after the program may be this phone's daemon: `daemon`
-/// is among them, and its `--udid <u>` / `--udid=<u>` values name no phone or
-/// name this one (which value won cannot be told from here). Anything else
-/// it cannot rule out (no `--udid`, whose daemon chose its phone by
-/// `IFA_UDID` or the config; an empty value `ps` dropped) may be this
-/// phone's: fail closed.
+/// is among them, and its `--udid <u>` / `--udid=<u>` values name this phone
+/// (which value won cannot be told from here) or leave its phone open. A
+/// daemon with no `--udid`, or with any empty value (typed empty, or dropped
+/// by `ps` so the next word is a flag, `daemon` or nothing), may have chosen
+/// its phone by `IFA_UDID` or the config: fail closed.
 pub fn daemon_args_match(rest: &str, udid: &str) -> bool {
     let words: Vec<&str> = rest.split_whitespace().collect();
-    let named: Vec<&str> = words
+    let values: Vec<Option<&str>> = words
         .iter()
         .enumerate()
         .filter_map(|(i, w)| match *w {
-            "--udid" => words.get(i + 1).copied(),
-            w => w.strip_prefix("--udid="),
+            "--udid" => Some(words.get(i + 1).copied()),
+            w => w.strip_prefix("--udid=").map(Some),
         })
-        .filter(|u| !u.is_empty() && *u != "daemon" && !u.starts_with('-'))
+        .map(|u| u.filter(|u| !u.is_empty() && *u != "daemon" && !u.starts_with('-')))
         .collect();
-    words.contains(&"daemon") && (named.is_empty() || named.contains(&udid))
+    words.contains(&"daemon") && (values.is_empty() || values.iter().any(|u| u.is_none_or(|u| u == udid)))
 }
 
 #[cfg(test)]
@@ -582,6 +582,10 @@ mod tests {
             " --udid 0000-AB type daemon",
             " --udid 0000-CD daemon --udid 0000-AB",
             " daemon --udid 0000-AB --udid 0000-CD",
+            " --udid 0000-CD daemon --udid=",
+            " --udid 0000-CD daemon --udid",
+            " --udid= daemon --udid 0000-CD",
+            " --udid 0000-CD daemon --udid --json",
         ];
         for a in ok {
             assert!(daemon_args_match(a, "0000-AB"), "{a}");
