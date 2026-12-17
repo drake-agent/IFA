@@ -440,3 +440,45 @@ fn r5_a_udid_with_a_path_is_refused_and_touches_no_file() {
     assert!(!sb.state().exists(), "the state folder was touched");
     assert!(!sb.dir.path().join("x.lock").exists() && !sb.dir.path().join("x.sock").exists());
 }
+
+// Real case (R1): a daemon is started with stderr on a pipe nobody reads,
+// already full, and a state path it cannot use (a file). Whether `IFA_LOG`
+// is a valid filter or not, it gives up with exit 1 instead of waiting on
+// the log.
+#[test]
+fn a_daemon_that_cannot_start_exits_1_with_its_stderr_full() {
+    use std::os::fd::AsRawFd;
+    for filter in ["warn", "not[a=filter"] {
+        let sb = Sandbox::new();
+        let not_a_dir = sb.dir.path().join("file");
+        std::fs::write(&not_a_dir, b"").unwrap();
+        let (unread, mut full) = std::io::pipe().unwrap();
+        let fd = full.as_raw_fd();
+        // SAFETY: fcntl on a pipe end this test owns.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == 0);
+        while full.write(&[b'x'; 4096]).is_ok() {}
+        // The daemon gets a blocking pipe that is full.
+        assert!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags) } == 0);
+
+        let mut child = sb
+            .cmd()
+            .env("IFA_STATE_DIR", &not_a_dir)
+            .env("IFA_LOG", filter)
+            .args(["daemon", "--udid", UDID])
+            .stdout(std::process::Stdio::null())
+            .stderr(full)
+            .spawn()
+            .unwrap();
+        let mut status = None;
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                status = child.try_wait().unwrap();
+                status.is_some()
+            }),
+            "IFA_LOG={filter}: the daemon hung on its full stderr"
+        );
+        assert_eq!(status.unwrap().code(), Some(1), "IFA_LOG={filter}");
+        drop(unread);
+    }
+}

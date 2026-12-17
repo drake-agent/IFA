@@ -396,3 +396,52 @@ async fn a_view_hung_in_its_close_cleanup_is_watched() {
     assert_eq!(first["queued"], true, "{lines:?}");
     assert_eq!(first["running"]["budget_ms"], 1000, "{lines:?}");
 }
+
+// Real case (R2): `ifa view` opened while another client's long `script`
+// runs. The view waits in the queue (time queued never counts), gets its
+// first reply once the script ends, and then streams; nothing is stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_queued_behind_a_healthy_long_request_replies_and_streams() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    let dir = short_dir();
+    let fake = recordable();
+    let secs = Duration::from_secs;
+    let d = daemon_at(dir.path(), &fake, &[("script", secs(8)), ("view", secs(1))], None);
+    let ep = d.ep.clone();
+
+    let long_ep = ep.clone();
+    let code = "sleep(3000); return 1";
+    let long = tokio::spawn(async move { request_at(&long_ep, "script", json!({"code": code}), &opts()).await });
+    let until = Instant::now() + secs(5);
+    while d.session.running().borrow().is_none() {
+        assert!(Instant::now() < until, "the script never started");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let mut s = tokio::net::UnixStream::connect(&ep.sock).await.unwrap();
+    s.write_all(request_line("s", "view", &json!({})).as_bytes()).await.unwrap();
+    let mut r = tokio::io::BufReader::new(s);
+    let mut lines = Vec::new();
+    let reply = loop {
+        let mut buf = String::new();
+        let n = tokio::time::timeout(secs(8), r.read_line(&mut buf)).await.expect("no line in time").unwrap();
+        assert!(n > 0, "closed before the reply: {lines:?}");
+        let v: Value = serde_json::from_str(buf.trim()).unwrap();
+        if v.get("ok").is_some() {
+            break v;
+        }
+        lines.push(v);
+    };
+    assert_eq!(reply["ok"], true, "{reply} after {lines:?}");
+    assert_eq!(lines.first().map(|v| v["queued"].clone()), Some(json!(true)), "{lines:?}");
+    assert_eq!(lines.last().map(|v| v["started"].clone()), Some(json!(true)), "{lines:?}");
+
+    let mut first = [0u8; 1];
+    let n = tokio::time::timeout(secs(3), r.read(&mut first)).await.expect("no frame in time").unwrap();
+    assert_eq!(n, 1, "the view sent no frame after its reply");
+
+    let long = long.await.unwrap().unwrap();
+    assert_eq!(long["ok"], true, "{long}");
+    assert!(stops(&d).is_empty(), "the watchdog stopped a healthy daemon");
+    assert!(d.ep.sock.exists() && d.ep.pid.exists(), "the daemon's files were removed");
+}
