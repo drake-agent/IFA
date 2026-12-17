@@ -21,7 +21,9 @@ use crate::codes;
 use crate::config::Config;
 use crate::model::display::{ActiveDisplay, Canvas, Space};
 use crate::model::gesture::{Gesture, KeyCombo};
-use crate::model::link::{AppEntry, Clip, Fresh, LaunchRequest, Link, Reading, Reset, SyslogFeed, VideoFeed};
+use crate::model::link::{
+    AppEntry, AxProbe, Battery, Clip, Fresh, LaunchRequest, Link, Reading, Reset, SyslogFeed, VideoFeed,
+};
 use crate::model::tree::{BuildOptions, Screen};
 use crate::reply::{Fail, Res};
 
@@ -120,6 +122,20 @@ impl Session {
     /// lockdown `PasswordProtected`; `None` = not known.
     pub async fn password_protected(&mut self) -> Option<bool> {
         self.link.password_protected().await
+    }
+
+    /// Whether the phone's route opens and answers; why not.
+    pub async fn route_answers(&mut self) -> Result<(), String> {
+        self.link.route_answers().await
+    }
+
+    pub async fn battery(&mut self) -> Battery {
+        self.link.battery().await
+    }
+
+    /// A fresh accessibility read that restarts nothing and drops no session.
+    pub async fn ax_probe(&mut self) -> AxProbe {
+        self.link.ax_probe().await
     }
 
     /// On a phone with several displays, which one the reading is on.

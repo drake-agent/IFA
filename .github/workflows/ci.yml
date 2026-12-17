@@ -42,6 +42,7 @@ jobs:
         run: git fetch --no-tags --depth=1 origin "$BEFORE"
         env:
           BEFORE: ${{ github.event.before }}
+      # A pull_request event carries `before` too (the previous PR head): only a push sets the base.
       - run: scripts/check.sh baselines
         env:
           BASELINE_BASE: ${{ github.event_name == 'push' && github.event.before || '' }}

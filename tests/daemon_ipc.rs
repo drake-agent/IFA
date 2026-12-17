@@ -11,15 +11,31 @@ use std::time::{Duration, Instant};
 use common::*;
 use serde_json::{Value, json};
 
-/// Send one raw line to the daemon's socket and read one reply line.
-fn raw(sock: &Path, line: &str) -> Option<Value> {
+/// Send one raw line to the daemon's socket; the status lines before the
+/// reply, then the reply line.
+fn raw_lines(sock: &Path, line: &str) -> (Vec<Value>, Option<Value>) {
     let mut s = UnixStream::connect(sock).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     s.write_all(line.as_bytes()).unwrap();
     s.write_all(b"\n").unwrap();
-    let mut out = String::new();
-    BufReader::new(s).read_line(&mut out).ok()?;
-    serde_json::from_str(out.trim()).ok()
+    let mut reader = BufReader::new(s);
+    let mut statuses = Vec::new();
+    loop {
+        let mut out = String::new();
+        if reader.read_line(&mut out).is_err() {
+            return (statuses, None);
+        }
+        let Ok(v) = serde_json::from_str::<Value>(out.trim()) else { return (statuses, None) };
+        if v.get("ok").is_some() {
+            return (statuses, Some(v));
+        }
+        statuses.push(v);
+    }
+}
+
+/// Send one raw line to the daemon's socket and read the reply line.
+fn raw(sock: &Path, line: &str) -> Option<Value> {
+    raw_lines(sock, line).1
 }
 
 fn ping(sb: &Sandbox) -> Value {
@@ -88,8 +104,11 @@ fn d3_4_6_7_wire_contract() {
     // A blank line or EOF: closed with no reply.
     assert!(raw(&sock, "   ").is_none());
 
-    // status needs no phone.
-    let v = raw(&sock, &json!({"build": build, "cmd": "status", "args": null}).to_string()).unwrap();
+    // status needs no phone; it takes the session, so a `started` line comes first.
+    let (statuses, v) = raw_lines(&sock, &json!({"build": build, "cmd": "status", "args": null}).to_string());
+    let v = v.unwrap();
+    assert_eq!(statuses.last(), Some(&json!({"started": true, "budget_ms": 90_000, "pid": p["pid"]})));
+    assert!(statuses[..statuses.len() - 1].iter().all(|s| s["queued"] == true), "{statuses:?}");
     assert_eq!(v["ok"], true, "{v}");
     assert_eq!(v["udid"], UDID);
     assert_eq!(v["tunnel"], false);
@@ -153,6 +172,23 @@ fn d12_ping_answers_while_a_script_runs() {
     let out = read_all(script.stdout.take().unwrap());
     script.wait().unwrap();
     assert!(out.contains("\"ok\":true"), "{out}");
+
+    // Queued behind a script, the daemon names the script's budget and how
+    // long it has run, then says when the queued request starts.
+    let build = ping(&sb)["build"].as_str().unwrap().to_string();
+    let mut script =
+        sb.cmd().args(["script", js.to_str().unwrap()]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let (statuses, v) = raw_lines(&sb.sock(UDID), &json!({"build": build, "cmd": "status"}).to_string());
+    assert_eq!(v.unwrap()["ok"], true);
+    let (first, last) = (&statuses[0], statuses.last().unwrap());
+    assert_eq!(first["queued"], true, "{statuses:?}");
+    assert_eq!(first["running"]["budget_ms"], 900_000, "{statuses:?}");
+    assert!(first["running"]["running_ms"].as_u64().unwrap() >= 300, "{statuses:?}");
+    assert_eq!(*last, json!({"started": true, "budget_ms": 90_000, "pid": first["pid"]}));
+    let out = read_all(script.stdout.take().unwrap());
+    script.wait().unwrap();
+    assert!(out.contains("\"ok\":true"), "{out}");
     sb.stop();
 }
 
@@ -211,4 +247,238 @@ fn state_and_config_dirs_are_honoured() {
     assert!(sb.sock(UDID).exists());
     assert!(sb.state().join("events").is_dir());
     sb.stop();
+}
+
+fn signal(pid: &Value, sig: &str) {
+    let pid = pid.as_u64().unwrap().to_string();
+    assert!(std::process::Command::new("kill").args([sig, &pid]).status().unwrap().success());
+}
+
+/// A frozen daemon (SIGSTOP) is waited for, never killed or cleaned up by a
+/// client; once it resumes (SIGCONT) the client gets its reply from it.
+#[test]
+fn d16_a_frozen_daemon_is_waited_for_and_never_killed() {
+    let sb = Sandbox::new();
+    let p = ping(&sb);
+    signal(&p["pid"], "-STOP");
+    let mut status = sb.cmd().args(["debug", "status"]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(status.try_wait().unwrap().is_none(), "the client gave up on a frozen daemon");
+    assert!(sb.sock(UDID).exists() && sb.state().join(format!("{UDID}.pid")).exists());
+    signal(&p["pid"], "-CONT");
+    let out = read_all(status.stdout.take().unwrap());
+    assert!(status.wait().unwrap().success(), "{out}");
+    let v: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["pid"], p["pid"], "the daemon was replaced");
+    sb.stop();
+}
+
+/// Real case: two clients each found a daemon that took `shutdown` and never
+/// answered; one cleaned up, then the next command started a new daemon, and
+/// the late cleanup of the other must not touch it. The new daemon holds the
+/// real lock, so neither late cleanup removes its socket or pid file, and it
+/// keeps answering from the same pid.
+#[tokio::test(flavor = "multi_thread")]
+async fn d17_a_late_cleanup_never_touches_the_replacement_daemon() {
+    let sb = Sandbox::new();
+    std::fs::create_dir_all(sb.state()).unwrap();
+    let ep = ifa::client::Endpoint::in_dir(&sb.state(), UDID);
+    let pid_file = sb.state().join(format!("{UDID}.pid"));
+
+    // The old daemon: takes connections and never answers; its pid file names
+    // a process that is not a daemon.
+    let old = std::os::unix::net::UnixListener::bind(sb.sock(UDID)).unwrap();
+    let held = std::thread::spawn(move || old.incoming().take(2).filter_map(Result::ok).collect::<Vec<_>>());
+    let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    std::fs::write(&pid_file, other.id().to_string()).unwrap();
+
+    // Both clients ask it to stop at once; nobody owns the phone, so its files go.
+    let wait = Duration::from_millis(300);
+    let (a, b) = tokio::join!(ifa::client::stop_with(&ep, wait), ifa::client::stop_with(&ep, wait));
+    assert!(a == ifa::client::Stop::Stopped || b == ifa::client::Stop::Stopped, "{a:?} {b:?}");
+    assert!(!sb.sock(UDID).exists() && !pid_file.exists());
+    assert!(other.try_wait().unwrap().is_none(), "a process was killed");
+
+    // The next command starts the replacement.
+    let new = ping(&sb);
+    let named = std::fs::read_to_string(&pid_file).unwrap();
+    assert_eq!(named.trim(), new["pid"].to_string());
+
+    // The late cleanups, from two clients at once.
+    let (ep1, ep2) = (ep.clone(), ep.clone());
+    let late = [
+        std::thread::spawn(move || ifa::client::clear_stale(&ep1)),
+        std::thread::spawn(move || ifa::client::clear_stale(&ep2)),
+    ];
+    for t in late {
+        assert_eq!(
+            t.join().unwrap(),
+            ifa::client::Stop::StillRunning,
+            "a cleanup ran while the new daemon owns the phone"
+        );
+    }
+    assert!(sb.sock(UDID).exists(), "the new daemon's socket was removed");
+    assert_eq!(std::fs::read_to_string(&pid_file).unwrap(), named, "the new daemon's pid file changed");
+    assert_eq!(ping(&sb)["pid"], new["pid"], "the new daemon was stopped");
+
+    // While it owns the phone, a second daemon refuses to start.
+    let o = sb.run(&["daemon", "--udid", UDID]);
+    assert_eq!(code(&o), 1);
+
+    let _ = other.kill();
+    drop(held);
+    sb.stop();
+}
+
+/// A pid no process has: a child that has already ended and been reaped.
+fn dead_pid() -> u32 {
+    let mut c = std::process::Command::new("true").spawn().unwrap();
+    let pid = c.id();
+    c.wait().unwrap();
+    pid
+}
+
+/// A socket file nobody listens on, plus a pid file naming `pid`.
+fn crashed_files(sb: &Sandbox, pid: u32) -> std::path::PathBuf {
+    std::fs::create_dir_all(sb.state()).unwrap();
+    drop(std::os::unix::net::UnixListener::bind(sb.sock(UDID)).unwrap());
+    let pid_file = sb.state().join(format!("{UDID}.pid"));
+    std::fs::write(&pid_file, pid.to_string()).unwrap();
+    pid_file
+}
+
+// Real case (R4): a daemon crashed and left its socket and pid files. `ifa
+// stop` clears them when nobody holds the lock, removes nothing while another
+// process holds it, and with nothing there says it was not running.
+#[test]
+fn r4_stop_clears_a_crashed_daemons_files_only_when_nobody_owns_the_phone() {
+    let sb = Sandbox::new();
+    let pid_file = crashed_files(&sb, dead_pid());
+    let lock = sb.state().join(format!("{UDID}.lock"));
+    let held = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock).unwrap();
+    held.try_lock().unwrap();
+    let v = json_out(&sb.run(&["stop"]));
+    assert_eq!(v["stopped"], false, "{v}");
+    assert_eq!(v["still_running"], true, "{v}");
+    assert!(sb.sock(UDID).exists() && pid_file.exists(), "files removed while another process holds the lock");
+    drop(held);
+
+    let v = json_out(&sb.run(&["stop"]));
+    assert_eq!(v["stopped"], true, "{v}");
+    assert!(!sb.sock(UDID).exists() && !pid_file.exists(), "the crashed daemon's files stayed");
+
+    let v = json_out(&sb.run(&["stop"]));
+    assert_eq!(v["stopped"], false, "{v}");
+    assert!(v.get("still_running").is_none(), "{v}");
+}
+
+// Real case (R4): the pid file names a live `ifa daemon` started without
+// `--udid` (it chose its phone by `IFA_UDID`); it may own this phone, so
+// `ifa stop` leaves its files and says it still runs.
+#[test]
+fn r4_stop_leaves_a_live_daemon_started_without_udid() {
+    let sb = Sandbox::new();
+    const OTHER: &str = "FAKE-0002";
+    let mut other = sb.cmd().env("IFA_UDID", OTHER).arg("daemon").spawn().unwrap();
+    assert!(wait_until(Duration::from_secs(10), || sb.sock(OTHER).exists()), "the other daemon never came up");
+    let pid_file = crashed_files(&sb, other.id());
+
+    let v = json_out(&sb.run(&["stop"]));
+    assert_eq!(v["stopped"], false, "{v}");
+    assert_eq!(v["still_running"], true, "{v}");
+    assert!(sb.sock(UDID).exists() && pid_file.exists(), "a live daemon's files were removed");
+    assert!(other.try_wait().unwrap().is_none(), "the live daemon was stopped");
+
+    std::fs::remove_file(&pid_file).unwrap();
+    let _ = sb.cmd().env("IFA_UDID", OTHER).arg("stop").output();
+    let _ = other.wait();
+}
+
+// Real case (review pass 5 R1): an older IFA started as `ifa --udid A daemon
+// --udid B` serves the trailing phone B and takes no lock. With B's lock
+// free and no shutdown reply, `ifa --udid B stop` keeps B's files and says
+// it still runs, for both the `--udid B` and `--udid=B` spellings.
+#[test]
+fn stop_keeps_live_legacy_daemon_with_repeated_udid() {
+    const OTHER: &str = "FAKE-0002";
+    let joined = format!("--udid={UDID}");
+    for trailing in [vec!["--udid", UDID], vec![joined.as_str()]] {
+        let sb = Sandbox::new();
+        // Its own state folder: it holds no lock on, and answers nothing
+        // from, the endpoint checked here, like a build without the lock.
+        let elsewhere = sb.dir.path().join("o");
+        let mut args = vec!["--udid", OTHER, "daemon"];
+        args.extend(trailing);
+        let mut legacy = sb.cmd().env("IFA_STATE_DIR", &elsewhere).args(&args).spawn().unwrap();
+        assert!(
+            wait_until(Duration::from_secs(10), || elsewhere.join(format!("{UDID}.sock")).exists()),
+            "{args:?}: the legacy daemon never came up"
+        );
+        let pid_file = crashed_files(&sb, legacy.id());
+
+        let v = json_out(&sb.run(&["--udid", UDID, "stop"]));
+        assert_eq!(v["stopped"], false, "{args:?} {v}");
+        assert_eq!(v["still_running"], true, "{args:?} {v}");
+        assert!(sb.sock(UDID).exists() && pid_file.exists(), "{args:?}: a live daemon's files were removed");
+        assert!(legacy.try_wait().unwrap().is_none(), "{args:?}: the live daemon was stopped");
+
+        std::fs::remove_file(&pid_file).unwrap();
+        let _ = sb.cmd().env("IFA_STATE_DIR", &elsewhere).args(["--udid", UDID, "stop"]).output();
+        let _ = legacy.wait();
+    }
+}
+
+// Real case (R5): a UDID with a path in it is refused before any daemon file
+// is named after it.
+#[test]
+fn r5_a_udid_with_a_path_is_refused_and_touches_no_file() {
+    let sb = Sandbox::new();
+    let o = sb.run(&["--udid", "../x", "stop"]);
+    let v = json_out(&o);
+    assert_eq!(v.pointer("/error/code"), Some(&json!("invalid_argument")), "{v}");
+    assert!(!sb.state().exists(), "the state folder was touched");
+    assert!(!sb.dir.path().join("x.lock").exists() && !sb.dir.path().join("x.sock").exists());
+}
+
+// Real case (R1): a daemon is started with stderr on a pipe nobody reads,
+// already full, and a state path it cannot use (a file). Whether `IFA_LOG`
+// is a valid filter or not, it gives up with exit 1 instead of waiting on
+// the log.
+#[test]
+fn a_daemon_that_cannot_start_exits_1_with_its_stderr_full() {
+    use std::os::fd::AsRawFd;
+    for filter in ["warn", "not[a=filter"] {
+        let sb = Sandbox::new();
+        let not_a_dir = sb.dir.path().join("file");
+        std::fs::write(&not_a_dir, b"").unwrap();
+        let (unread, mut full) = std::io::pipe().unwrap();
+        let fd = full.as_raw_fd();
+        // SAFETY: fcntl on a pipe end this test owns.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == 0);
+        while full.write(&[b'x'; 4096]).is_ok() {}
+        // The daemon gets a blocking pipe that is full.
+        assert!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags) } == 0);
+
+        let mut child = sb
+            .cmd()
+            .env("IFA_STATE_DIR", &not_a_dir)
+            .env("IFA_LOG", filter)
+            .args(["daemon", "--udid", UDID])
+            .stdout(std::process::Stdio::null())
+            .stderr(full)
+            .spawn()
+            .unwrap();
+        let mut status = None;
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                status = child.try_wait().unwrap();
+                status.is_some()
+            }),
+            "IFA_LOG={filter}: the daemon hung on its full stderr"
+        );
+        assert_eq!(status.unwrap().code(), Some(1), "IFA_LOG={filter}");
+        drop(unread);
+    }
 }

@@ -59,14 +59,8 @@ src/cli/request.rs default_screenshot_name
 src/cli/request.rs env_pairs
 src/cli/request.rs read_source
 src/cli/request.rs swipe_args
-src/client.rs PATIENCE_EXTRA_SECS
 src/client.rs daemon_args_match
-src/client.rs kill_stuck
-src/client.rs patience
-src/client.rs request_at
-src/client.rs request_line
 src/client.rs stop_at
-src/client.rs stop_with
 src/clock.rs days_from_date
 src/clock.rs today_from
 src/config.rs DndConfig
@@ -89,7 +83,6 @@ src/ddi.rs fetch_into
 src/ddi.rs pick_identity
 src/ddi.rs sha256_file
 src/ddi.rs xcode_dir
-src/device/phone.rs lock_state
 src/device/phone/apps.rs APP_SERVICE
 src/device/phone/apps.rs STREAM_FEATURE
 src/device/phone/axwire.rs AX_SERVICE
@@ -101,7 +94,6 @@ src/device/phone/cdx.rs parse_display_info
 src/device/phone/clip.rs PASTEBOARD
 src/device/phone/clip.rs judge
 src/device/phone/input.rs CLOSE_SETTLE
-src/device/phone/input.rs Held
 src/device/phone/input.rs TOUCH_GAP
 src/device/phone/logs.rs item_of_error
 src/device/phone/streams.rs Arrivals
@@ -166,7 +158,6 @@ src/record/mod.rs set_limits
 src/record/start.rs Started
 src/record/start.rs check_shape
 src/record/task.rs max_reason
-src/registry.rs DEFAULT_BUDGET_SECS
 src/registry.rs Global
 src/registry.rs Reach
 src/registry.rs script_handler
@@ -179,7 +170,6 @@ src/route.rs is_wifi
 src/route.rs open_wifi
 src/route.rs try_candidates
 src/script/mod.rs clamped
-src/script/mod.rs from_config
 src/scripts.rs BUILTINS
 src/scripts.rs Saved
 src/scripts.rs list_in

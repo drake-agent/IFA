@@ -20,7 +20,7 @@ use tokio::time::Instant;
 use crate::ax::build::build;
 use crate::ax::dump::{Dump, Pass, Payload, parse_payload};
 use crate::ax::question::attribute_request;
-use crate::model::link::{Fresh, Reading};
+use crate::model::link::{AxProbe, Fresh, Reading};
 use crate::model::tree::BuildOptions;
 
 /// The DTX channel, as far as reading needs it.
@@ -44,6 +44,8 @@ pub struct ReadFailure {
     pub waited_ms: u64,
     pub empty: usize,
     pub unparsed: usize,
+    /// Payloads of any kind that came during the read.
+    pub received: usize,
 }
 
 /// The phone never answers a request sooner than this.
@@ -130,6 +132,7 @@ struct State {
     answers: VecDeque<Answer>,
     empty: usize,
     unparsed: usize,
+    received: usize,
     built: Option<Reading>,
 }
 
@@ -198,6 +201,7 @@ impl AxConn {
                 answers: VecDeque::new(),
                 empty: 0,
                 unparsed: 0,
+                received: 0,
                 built: None,
             }),
             notify: Notify::new(),
@@ -214,13 +218,25 @@ impl AxConn {
         AxConn { shared, cmds }
     }
 
+    /// One fresh reading, sorted for the readiness check: an answer of any
+    /// kind (an empty dump too), silence until the give-up, or a closed
+    /// connection.
+    pub async fn probe(&self) -> AxProbe {
+        match self.read(Fresh::Force, false, BuildOptions::default()).await {
+            Ok(r) => AxProbe::Answered(Some(r.screen)),
+            Err(f) if f.closed => AxProbe::Closed,
+            Err(f) if f.received == 0 => AxProbe::Silent,
+            Err(_) => AxProbe::Answered(None),
+        }
+    }
+
     /// A reading (§4.1–4.2).
     pub async fn read(&self, fresh: Fresh, full: bool, opts: BuildOptions) -> Result<Reading, ReadFailure> {
         let start = Instant::now();
         let deadline = start + GIVE_UP;
-        let (empty0, unparsed0) = {
+        let (empty0, unparsed0, received0) = {
             let s = self.shared.lock();
-            (s.empty, s.unparsed)
+            (s.empty, s.unparsed, s.received)
         };
         let failure = |closed: bool| {
             let s = self.shared.lock();
@@ -229,6 +245,7 @@ impl AxConn {
                 waited_ms: start.elapsed().as_millis() as u64,
                 empty: s.empty - empty0,
                 unparsed: s.unparsed - unparsed0,
+                received: s.received - received0,
             }
         };
 
@@ -516,6 +533,7 @@ async fn parse_task(
 /// File one parsed payload into the shared state.
 fn file(shared: &Shared, parsed: Result<Payload, String>, len: usize, at: Instant) {
     let mut s = shared.lock();
+    s.received += 1;
     match parsed {
         Err(e) => {
             s.unparsed += 1;
