@@ -1,6 +1,4 @@
 import http from 'node:http';
-import { createHash, timingSafeEqual } from 'node:crypto';
-import { isIPv6 } from 'node:net';
 import { networkInterfaces as osNetworkInterfaces } from 'node:os';
 import { CallQueue } from './queue.mjs';
 import { ConfirmationStore, confirmAndSend } from './confirmations.mjs';
@@ -8,14 +6,16 @@ import { createIfaRunner, validateUdid } from './ifa-runner.mjs';
 import { PauseController } from './pause.mjs';
 import { SomController } from './som-controller.mjs';
 import { FleetManager } from './fleet.mjs';
+import { createRequestAuth } from './http-auth.mjs';
 import { handleFleetRoute } from './http-fleet.mjs';
+import { handleSomRoute } from './http-som.mjs';
 import {
   checkReadOnlyInstruction,
   createCommandFallback,
   validateAnswerAgainstShape,
   validateAnswerShapeSchema,
 } from './fallback.mjs';
-import { env, LIMITS } from './settings.mjs';
+import { env } from './settings.mjs';
 
 const SUPPORTED_APPS = new Set(['coupang', 'toss', 'kakao']);
 const MAX_BODY_BYTES = 64 * 1024;
@@ -126,90 +126,14 @@ export function createAppApiServer(options = {}) {
   // Separate human-approval secret for /confirm so an agent holding only APP_API_TOKEN cannot self-approve sends.
   const confirmToken =
     options.confirmToken !== undefined ? options.confirmToken : env('APP_API_CONFIRM_TOKEN');
-  const bindHost = String(options.host !== undefined ? options.host : env('APP_API_HOST', '')).toLowerCase();
-  const bareBind = bindHost.replace(/^\[(.*)\]$/, '$1');
-  // Any spelling of the all-zero address (0.0.0.0, ::, 0:0:0:0:0:0:0:0, [::]) is a wildcard bind.
-  const wildcardBind = bareBind === '0.0.0.0' || (isIPv6(bareBind) && /^[0:]+$/.test(bareBind));
-  const networkInterfaces = options.networkInterfaces || osNetworkInterfaces;
-
-  // Constant-time; an unset expected token or a non-string credential never matches.
-  function tokenMatches(given, expected) {
-    if (typeof expected !== 'string' || !expected || typeof given !== 'string') return false;
-    const digest = (v) => createHash('sha256').update(v, 'utf8').digest();
-    return timingSafeEqual(digest(given), digest(expected));
-  }
-
-  // Canonical `host[:port]` (lowercase, compressed IPv6, default port dropped), or null for anything
-  // that is not a bare authority.
-  function normalizeHost(value) {
-    if (typeof value !== 'string' || !value || /[\s/?#@\\]/.test(value)) return null;
-    try {
-      return new URL(`http://${value}`).host;
-    } catch {
-      return null;
-    }
-  }
-
-  const bracketV6 = (h) => (h.includes(':') && !h.startsWith('[') ? `[${h}]` : h);
-
-  // Addresses this machine's interfaces own right now; an unreadable list yields none (fail closed).
-  function interfaceAddresses() {
-    try {
-      return Object.values(networkInterfaces() || {})
-        .flat()
-        .map((i) => (i && typeof i.address === 'string' ? i.address.split('%')[0] : ''))
-        .filter(Boolean);
-    } catch {
-      return [];
-    }
-  }
-
-  // A wildcard bind admits the machine's own interface addresses, never the wildcard literal itself.
-  function allowedHosts() {
-    const { port } = server.address();
-    const names = ['127.0.0.1', 'localhost', '[::1]'];
-    if (wildcardBind) names.push(...interfaceAddresses().map(bracketV6));
-    else if (bindHost) names.push(bracketV6(bindHost));
-    const allowed = new Set(names.map((n) => normalizeHost(`${n}:${port}`)).filter(Boolean));
-    allowed.delete(normalizeHost(`0.0.0.0:${port}`));
-    allowed.delete(normalizeHost(`[::]:${port}`));
-    return allowed;
-  }
-
-  // Bearer on every request (401), then Host and Origin allowlist (403).
-  function checkAuth(req, res) {
-    const header = req.headers.authorization;
-    const given = typeof header === 'string' && header.startsWith('Bearer ') ? header.slice(7) : null;
-    if (!tokenMatches(given, apiToken)) {
-      sendJson(res, 401, {
-        error: { code: 'unauthorized', message: 'Missing or invalid Bearer token' },
-      });
-      return false;
-    }
-    const allowed = allowedHosts();
-    const origin = req.headers.origin;
-    const originOk =
-      origin === undefined ||
-      (typeof origin === 'string' && origin.toLowerCase().startsWith('http://') && allowed.has(normalizeHost(origin.slice(7))));
-    if (!allowed.has(normalizeHost(req.headers.host)) || !originOk) {
-      sendJson(res, 403, {
-        error: { code: 'forbidden_origin', message: 'Host or Origin is not an allowed local address of this server' },
-      });
-      return false;
-    }
-    return true;
-  }
-
-  function checkConfirmAuth(req, res) {
-    if (tokenMatches(req.headers['x-confirm-token'], confirmToken)) return true;
-    sendJson(res, 403, {
-      error: {
-        code: 'confirm_token_required',
-        message: 'Confirming a KakaoTalk send requires the separate X-Confirm-Token human approval secret.',
-      },
-    });
-    return false;
-  }
+  const { checkAuth, checkConfirmAuth } = createRequestAuth({
+    apiToken,
+    confirmToken,
+    host: options.host !== undefined ? options.host : env('APP_API_HOST', ''),
+    networkInterfaces: options.networkInterfaces || osNetworkInterfaces,
+    port: () => server.address().port,
+    sendJson,
+  });
 
   async function runRecipeWithFallback({
     app,
@@ -439,136 +363,7 @@ export function createAppApiServer(options = {}) {
       }
 
       // ---- Set-of-Mark (SoM) Observe / Act / Wait-Auth ----
-      if (method === 'POST' && pathname === '/v1/som/observe') {
-        const body = await readJsonBody(req);
-        const udid = validateUdid(body.udid);
-        const call = await queue.enqueue(
-          { app: 'som', action: 'observe', udid, waitMs: body.waitMs },
-          () =>
-            somController.observe({
-              udid,
-              som: body.som !== false,
-              ocr: body.ocr === true,
-              icons: body.icons === true,
-              visionMode: body.visionMode || 'auto',
-              includeImage: body.includeImage === true,
-              includeStaticText: body.includeStaticText !== false,
-              maxMarks: body.maxMarks,
-              ttlMs: body.ttlMs,
-              allowWireframeFallback: body.allowWireframeFallback === true,
-            }),
-        );
-        respondCall(res, call);
-        return;
-      }
-
-      if (method === 'POST' && pathname === '/v1/som/tap') {
-        const body = await readJsonBody(req);
-        const udid = validateUdid(body.udid);
-        if (body.target === undefined || body.target === null || body.target === '') {
-          sendJson(res, 400, { error: { code: 'invalid_request', message: '`target` (e.g. "@e4" or "0004") is required' } });
-          return;
-        }
-        let statusOverride = null;
-        const call = await queue.enqueue(
-          { app: 'som', action: 'tap', udid, waitMs: body.waitMs },
-          async () => {
-            const out = await somController.tap({
-              udid,
-              target: body.target,
-              snapshotId: body.snapshotId || null,
-              longMs: body.longMs,
-              observeAfter: body.observeAfter === true,
-              som: body.som !== false,
-              ocr: body.ocr === true,
-              icons: body.icons === true,
-              includeImage: body.includeImage === true,
-              settleMs: body.settleMs ?? 350,
-            });
-            statusOverride = out.statusOverride || null;
-            return out;
-          },
-        );
-        if (statusOverride) {
-          sendJson(res, statusOverride, call);
-        } else {
-          respondCall(res, call);
-        }
-        return;
-      }
-
-      if (method === 'POST' && pathname === '/v1/som/type') {
-        const body = await readJsonBody(req);
-        const udid = validateUdid(body.udid);
-        if (typeof body.text !== 'string') {
-          sendJson(res, 400, { error: { code: 'invalid_request', message: '`text` must be a string' } });
-          return;
-        }
-        let statusOverride = null;
-        const call = await queue.enqueue(
-          { app: 'som', action: 'type', udid, waitMs: body.waitMs },
-          async () => {
-            const out = await somController.type({
-              udid,
-              target: body.target ?? null,
-              snapshotId: body.snapshotId || null,
-              text: body.text,
-              clear: body.clear === true,
-              submit: body.submit === true,
-              observeAfter: body.observeAfter === true,
-              som: body.som !== false,
-              ocr: body.ocr === true,
-              includeImage: body.includeImage === true,
-              settleMs: body.settleMs ?? 300,
-            });
-            statusOverride = out.statusOverride || null;
-            return out;
-          },
-        );
-        if (statusOverride) {
-          sendJson(res, statusOverride, call);
-        } else {
-          respondCall(res, call);
-        }
-        return;
-      }
-
-      if (method === 'POST' && pathname === '/v1/som/scroll') {
-        const body = await readJsonBody(req);
-        const udid = validateUdid(body.udid);
-        const call = await queue.enqueue(
-          { app: 'som', action: 'scroll', udid, waitMs: body.waitMs },
-          () =>
-            somController.scroll({
-              udid,
-              direction: body.direction || 'down',
-              observeAfter: body.observeAfter !== false,
-              som: body.som !== false,
-              ocr: body.ocr === true,
-              includeImage: body.includeImage === true,
-              settleMs: body.settleMs ?? 300,
-            }),
-        );
-        respondCall(res, call);
-        return;
-      }
-
-      if (method === 'POST' && pathname === '/v1/som/wait-auth') {
-        const body = await readJsonBody(req);
-        const udid = validateUdid(body.udid);
-        const call = await queue.enqueue(
-          { app: 'som', action: 'wait_auth', udid, waitMs: body.waitMs ?? 35_000 },
-          () =>
-            somController.waitAuth({
-              udid,
-              timeoutMs: body.timeoutMs ?? LIMITS.defaultWaitMs,
-              pollIntervalMs: body.pollIntervalMs ?? 1500,
-              som: body.som !== false,
-              ocr: body.ocr === true,
-              includeImage: body.includeImage === true,
-            }),
-        );
-        respondCall(res, call);
+      if (await handleSomRoute({ method, pathname, req, res, queue, somController, readJsonBody, sendJson, respondCall })) {
         return;
       }
 
