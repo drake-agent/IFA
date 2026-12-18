@@ -127,7 +127,6 @@ src/geometry.rs PinchArgs
 src/geometry.rs check_motion
 src/geometry.rs report_to_points
 src/geometry.rs to_pixels
-src/guard.rs check_submit
 src/guard.rs refuses_label
 src/guard.rs screen_has_money_context
 src/human.rs element_line
@@ -149,7 +148,6 @@ src/mcp.rs lane
 src/mcp.rs offered
 src/mcp.rs take_udid
 src/mcp/tools.rs offered_tool
-src/model/display.rs norm
 src/model/display.rs quarter
 src/model/display.rs screen_to_panel
 src/model/display.rs turn_size

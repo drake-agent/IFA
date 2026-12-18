@@ -103,6 +103,6 @@ mod tests {
         for (name, text) in NAMES.iter().zip(ALL) {
             assert_eq!(name.to_lowercase(), *text, "a constant is named after its code");
         }
-        assert_eq!(ALL.len(), 74);
+        assert_eq!(ALL.len(), 75);
     }
 }
