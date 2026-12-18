@@ -1,17 +1,21 @@
 //! The resident process for one phone: holds the session between calls,
 //! runs one command at a time in arrival order, enforces budgets, and exits
-//! after its idle time.
+//! after its idle time. It owns the phone's lock for its whole life, and its
+//! watchdog ends it when whatever holds the session passes that hold's budget
+//! plus the extra time.
 
 mod calls;
+mod hold;
 mod view;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Notify;
 
 use crate::client::{Conn, Endpoint};
 use crate::config::Config;
@@ -20,6 +24,7 @@ use crate::i18n::t;
 use crate::log;
 use crate::registry::Run;
 use crate::reply::{Fail, Fields, Res, envelope};
+use hold::{Held, Running, Watched};
 
 /// Housekeeping period.
 const TICK: Duration = Duration::from_secs(5);
@@ -27,26 +32,42 @@ const TICK: Duration = Duration::from_secs(5);
 pub const STOPPED_REASON: &str = "the daemon was stopped (ifa stop, or replaced by a newer build)";
 /// Reason when it exits for idleness.
 pub const IDLE_REASON: &str = "the daemon exited after its idle time";
+/// Extra time beyond a hold's budget before the watchdog ends the daemon (it
+/// covers the reset, cleanup and reply write after the budget).
+const EXTRA: Duration = Duration::from_secs(100);
+/// How often the watchdog looks at the hold.
+const WATCH_EVERY: Duration = Duration::from_millis(200);
+/// How long the daemon waits for its last log lines before it ends the
+/// process anyway (a full log pipe must not hold the stop up).
+const LOG_WAIT: Duration = Duration::from_millis(100);
+/// How long a starting daemon retries a lock that is taken (a client may hold
+/// it for an instant to see whether the phone is owned).
+const LOCK_RETRY_FOR: Duration = Duration::from_millis(500);
 
 /// Run the daemon for `udid` until it is stopped or idle. Exit code.
 pub fn main(udid: &str) -> i32 {
+    // A full stderr pipe must never hold the daemon up.
+    log::never_wait();
     let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("ifa daemon: {e}");
+            log::plain(&format!("ifa daemon: {e}"));
+            log::settle(LOG_WAIT);
             return 1;
         }
     };
-    match rt.block_on(run(udid)) {
+    let code = match rt.block_on(run(udid)) {
         Ok(()) => {
             rt.shutdown_timeout(Duration::from_millis(200));
             0
         }
         Err(e) => {
-            eprintln!("ifa daemon: {e}");
+            log::plain(&format!("ifa daemon: {e}"));
             1
         }
-    }
+    };
+    log::settle(LOG_WAIT);
+    code
 }
 
 /// Whether the daemon may exit for idleness now.
@@ -61,6 +82,62 @@ pub fn known_command(name: &str, debug: bool) -> bool {
 
 struct State {
     ctx: Option<Ctx>,
+    /// Script recordings recovered at start, told by the first
+    /// `record_script` call.
+    recovered: Vec<crate::record::script::Recovered>,
+}
+
+/// Makes the phone link of a daemon's context.
+pub(crate) type LinkMaker = Box<dyn Fn(&str, Arc<Config>) -> Box<dyn crate::model::link::Link> + Send + Sync>;
+
+/// What one daemon runs with (tests pass a fake phone and their own folders).
+pub(crate) struct Setup {
+    pub udid: String,
+    /// Holds the lock, socket and pid files.
+    pub state: PathBuf,
+    /// Script-recording drafts.
+    pub drafts: PathBuf,
+    /// Where `record_script` publishes.
+    pub scripts: PathBuf,
+    pub config: Arc<Config>,
+    pub link: LinkMaker,
+}
+
+/// A second handle on a client's connection that a plain thread can write,
+/// and the one right to send that client its final reply.
+struct Back {
+    #[cfg(unix)]
+    s: std::os::unix::net::UnixStream,
+    answered: std::sync::atomic::AtomicBool,
+}
+
+impl Back {
+    #[cfg(unix)]
+    fn of(s: &tokio::net::UnixStream) -> Option<Arc<Back>> {
+        use std::os::fd::AsFd;
+        let fd = s.as_fd().try_clone_to_owned().ok()?;
+        let s = std::os::unix::net::UnixStream::from(fd);
+        s.set_nonblocking(true).ok()?;
+        Some(Arc::new(Back { s, answered: Default::default() }))
+    }
+
+    /// Take the right to send the final reply; `false` when it was taken
+    /// before (by the watchdog or by the request itself).
+    fn claim(&self) -> bool {
+        !self.answered.swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// One write that never waits (the socket is non-blocking): a full or
+    /// closed socket drops the line, and the client sees the connection end.
+    fn say(&self, v: &Value) {
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            let _ = (&self.s).write(format!("{v}\n").as_bytes());
+        }
+        #[cfg(windows)]
+        let _ = v;
+    }
 }
 
 struct Daemon {
@@ -69,12 +146,68 @@ struct Daemon {
     config: Arc<Config>,
     debug: bool,
     ep: Endpoint,
-    state: Mutex<State>,
+    drafts: PathBuf,
+    scripts: PathBuf,
+    link: LinkMaker,
+    /// The session state; taking it is what the watchdog watches.
+    session: Watched,
     last: std::sync::Mutex<Instant>,
     exit: Notify,
+    /// The watchdog's time beyond a hold's budget.
+    extra: Duration,
+    /// Where the watchdog's last log line goes.
+    log_sink: fn(&str),
+    /// The watchdog's hint, chosen before it can be needed (choosing the
+    /// language may run a system lookup, which must not hold a stop up).
+    timeout_hint: String,
+    /// Shortened budgets by name.
+    #[cfg(test)]
+    budgets: std::collections::HashMap<&'static str, Duration>,
+    /// Watchdog stops (their cutoff in seconds), recorded instead of ending
+    /// the test process.
+    #[cfg(test)]
+    stops: std::sync::Mutex<Vec<u64>>,
+    /// A pause before a request of this command takes its turn: the daemon
+    /// writes nothing to that client meanwhile.
+    #[cfg(test)]
+    stall: Option<(&'static str, Duration)>,
+    /// A pause in writing each `queued` line, as to a client that stopped
+    /// reading.
+    #[cfg(test)]
+    queued_stall: Duration,
 }
 
 impl Daemon {
+    fn new(udid: &str, stamp: String, config: Arc<Config>, ep: Endpoint, state: State) -> Daemon {
+        Daemon {
+            udid: udid.to_string(),
+            stamp,
+            config,
+            debug: crate::env::debug(),
+            ep,
+            drafts: crate::paths::record_script_dir(),
+            scripts: crate::paths::scripts_dir(),
+            link: Box::new(real_link),
+            session: Watched::new(state),
+            last: std::sync::Mutex::new(Instant::now()),
+            exit: Notify::new(),
+            extra: EXTRA,
+            log_sink: log::line,
+            timeout_hint: t(
+                "입력이 이미 폰에 닿았을 수 있습니다. 다시 보내지 말고 `ifa read`로 화면을 확인하세요.",
+                "The input may have gone out. Do not send it again; check the screen with `ifa read`.",
+            ),
+            #[cfg(test)]
+            budgets: Default::default(),
+            #[cfg(test)]
+            stops: Default::default(),
+            #[cfg(test)]
+            stall: None,
+            #[cfg(test)]
+            queued_stall: Duration::ZERO,
+        }
+    }
+
     fn touch(&self) {
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     }
@@ -83,10 +216,104 @@ impl Daemon {
         self.last.lock().unwrap_or_else(|e| e.into_inner()).elapsed()
     }
 
+    /// The budget of `name`, `normal` unless a test shortened it.
+    fn budget(&self, name: &str, normal: Duration) -> Duration {
+        #[cfg(test)]
+        if let Some(b) = self.budgets.get(name) {
+            return *b;
+        }
+        let _ = name;
+        normal
+    }
+
+    /// Remove this daemon's socket and pid files (it holds the phone's lock).
     fn cleanup_files(&self) {
         #[cfg(unix)]
         let _ = std::fs::remove_file(&self.ep.sock);
-        let _ = std::fs::remove_file(&self.ep.pid);
+        let ours = std::fs::read_to_string(&self.ep.pid).is_ok_and(|s| s.trim() == std::process::id().to_string());
+        if ours {
+            let _ = std::fs::remove_file(&self.ep.pid);
+        }
+    }
+
+    /// The hold that has passed its budget plus the extra time, if any.
+    fn overdue(&self) -> Option<Running> {
+        let r = self.session.running().borrow().clone()?;
+        (r.started.elapsed() >= r.budget + self.extra).then_some(r)
+    }
+
+    /// Log a line from a thread of its own, waiting for it at most
+    /// [`LOG_WAIT`]: a log sink that blocks never holds the caller up.
+    fn log_unwaited(&self, text: String) {
+        let sink = self.log_sink;
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            sink(&text);
+            let _ = done.send(());
+        });
+        let _ = wait.recv_timeout(LOG_WAIT);
+        log::settle(LOG_WAIT);
+    }
+
+    /// End the process now, from the watchdog, with no exit-time flushing
+    /// that could wait on a full pipe.
+    fn end_process(&self, secs: u64) {
+        #[cfg(test)]
+        self.stops.lock().unwrap_or_else(|e| e.into_inner()).push(secs);
+        #[cfg(not(test))]
+        {
+            let _ = secs;
+            #[cfg(unix)]
+            // SAFETY: `_exit` ends the process at once and touches no memory of ours.
+            unsafe {
+                libc::_exit(1)
+            };
+            #[cfg(windows)]
+            std::process::exit(1);
+        }
+    }
+}
+
+/// The watchdog, on its own thread so a stuck runtime cannot stop it: when
+/// the hold passes its budget plus the extra time, remove this daemon's
+/// files, tell the holding request's client (`daemon_timeout`) in one write
+/// that never waits, and end the process. Nothing on this path blocks.
+fn watchdog(daemon: std::sync::Weak<Daemon>) {
+    loop {
+        std::thread::sleep(WATCH_EVERY);
+        let Some(d) = daemon.upgrade() else { return };
+        let Some(r) = d.overdue() else { continue };
+        let secs = (r.budget + d.extra).as_secs();
+        d.cleanup_files();
+        if let Some(back) = r.back.as_ref().filter(|b| b.claim()) {
+            let f = Fail::unknown(
+                crate::codes::DAEMON_TIMEOUT,
+                format!("the daemon did not answer within {secs} s and was stopped"),
+            )
+            .hint(d.timeout_hint.clone());
+            back.say(&f.to_json(ms(r.started)));
+        }
+        d.log_unwaited(format!("hung for {secs} s, stopping"));
+        d.end_process(secs);
+        return;
+    }
+}
+
+fn start_watchdog(daemon: &Arc<Daemon>) {
+    let weak = Arc::downgrade(daemon);
+    std::thread::spawn(move || watchdog(weak));
+}
+
+/// Take the phone's lock, retrying for an instant; `None`: a daemon owns it.
+async fn take_lock(ep: &Endpoint) -> Result<Option<std::fs::File>, String> {
+    let until = Instant::now() + LOCK_RETRY_FOR;
+    loop {
+        match crate::client::own(ep) {
+            Ok(Some(f)) => return Ok(Some(f)),
+            Ok(None) if Instant::now() < until => tokio::time::sleep(Duration::from_millis(20)).await,
+            Ok(None) => return Ok(None),
+            Err(e) => return Err(format!("{}: {e}", ep.lock.display())),
+        }
     }
 }
 
@@ -99,43 +326,66 @@ struct Request {
 }
 
 async fn run(udid: &str) -> Result<(), String> {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new(crate::env::log_filter()))
-        .with_ansi(false)
-        .with_writer(std::io::stderr)
-        .try_init();
+    let filter = crate::env::log_filter();
+    // The lossy parser writes its warnings to stderr itself, which may block.
+    let filter = tracing_subscriber::EnvFilter::try_new(&filter).unwrap_or_else(|e| {
+        log::line(&format!("log filter `{filter}` ignored ({e}), using `warn`"));
+        tracing_subscriber::EnvFilter::new("warn")
+    });
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).with_ansi(false).with_writer(log::writer).try_init();
 
-    let dir = crate::paths::ensure_state_dir().map_err(|e| format!("{}: {e}", crate::paths::state_dir().display()))?;
-    let ep = Endpoint::in_dir(&dir, udid);
-    if crate::client::connect(&ep).await.is_ok() {
-        return Err(format!("a daemon for {udid} is already running"));
-    }
+    let state =
+        crate::paths::ensure_state_dir().map_err(|e| format!("{}: {e}", crate::paths::state_dir().display()))?;
     let config = Arc::new(Config::load()?);
+    serve_phone(Setup {
+        udid: udid.to_string(),
+        state,
+        drafts: crate::paths::record_script_dir(),
+        scripts: crate::paths::scripts_dir(),
+        config,
+        link: Box::new(real_link),
+    })
+    .await
+}
+
+/// Serve one phone until the daemon is stopped or idle.
+pub(crate) async fn serve_phone(setup: Setup) -> Result<(), String> {
+    let Setup { udid, state: dir, drafts, scripts, config, link } = setup;
+    let udid = udid.as_str();
     // A rule whose selector does not parse stops the daemon as a bad file does.
     crate::rules::Rules::compile(&config.rules).map_err(|e| format!("{}: {e}", Config::path().display()))?;
+    let ep = Endpoint::in_dir(&dir, udid);
+    let running = || format!("a daemon for {udid} is already running");
+    // Held until this daemon is done (its files removed): the lock is the
+    // phone's ownership, of its socket and of its script-recording draft.
+    let Some(_lock) = take_lock(&ep).await? else { return Err(running()) };
+    // An older build takes no lock: one that answers, or that the pid file
+    // names (or may name: fail closed), still owns the phone.
+    if crate::client::connect(&ep).await.is_ok() || crate::client::older_daemon_alive(&ep) {
+        return Err(running());
+    }
     let listener = bind(&ep)?;
     let _ = std::fs::write(&ep.pid, std::process::id().to_string());
     let stamp = crate::build::stamp();
     log::line(&format!("daemon for {udid} listening, build {stamp}"));
+    // A script recording an earlier daemon left behind is published before
+    // any command is taken (scripting.md §1.7).
+    let recovered = crate::record::script::recover(udid, &drafts, &scripts);
 
-    let daemon = Arc::new(Daemon {
-        udid: udid.to_string(),
-        stamp,
-        config,
-        debug: crate::env::debug(),
-        ep,
-        state: Mutex::new(State { ctx: None }),
-        last: std::sync::Mutex::new(Instant::now()),
-        exit: Notify::new(),
-    });
+    let mut daemon = Daemon::new(udid, stamp, config, ep, State { ctx: None, recovered });
+    (daemon.drafts, daemon.scripts, daemon.link) = (drafts, scripts, link);
+    let daemon = Arc::new(daemon);
+    start_watchdog(&daemon);
 
     let housekeeping = tokio::spawn(housekeeping(daemon.clone()));
+    let watching = tokio::spawn(watch_script_recording(daemon.clone()));
     let accept = accept_loop(listener, daemon.clone());
     tokio::select! {
         _ = accept => {}
         _ = daemon.exit.notified() => {}
     }
     housekeeping.abort();
+    watching.abort();
     daemon.cleanup_files();
     Ok(())
 }
@@ -157,7 +407,8 @@ async fn accept_loop(listener: Listener, daemon: Arc<Daemon>) {
         match listener.accept().await {
             Ok((s, _)) => {
                 let d = daemon.clone();
-                tokio::spawn(async move { serve(d, Box::new(s)).await });
+                let back = Back::of(&s);
+                tokio::spawn(async move { serve(d, Box::new(s), back).await });
             }
             Err(e) => {
                 log::line(&format!("connection error: {e}"));
@@ -199,11 +450,12 @@ async fn accept_loop(mut server: Listener, daemon: Arc<Daemon>) {
         };
         let conn = std::mem::replace(&mut server, next);
         let d = daemon.clone();
-        tokio::spawn(async move { serve(d, Box::new(conn)).await });
+        tokio::spawn(async move { serve(d, Box::new(conn), None).await });
     }
 }
 
-async fn reply(conn: &mut Conn, v: &Value) {
+/// Write one line; `false` (logged) when the client is gone.
+async fn reply(conn: &mut Conn, v: &Value) -> bool {
     let mut line = v.to_string();
     line.push('\n');
     let r = async {
@@ -211,13 +463,89 @@ async fn reply(conn: &mut Conn, v: &Value) {
         conn.flush().await
     }
     .await;
-    if let Err(e) = r {
+    if let Err(e) = &r {
         log::line(&format!("connection error: {e}"));
     }
+    r.is_ok()
 }
 
-/// One connection: one request line, one reply line.
-async fn serve(daemon: Arc<Daemon>, conn: Conn) {
+/// Write a request's final reply unless the watchdog has answered it.
+async fn final_reply(conn: &mut Conn, back: Option<&Back>, v: &Value) -> bool {
+    if back.is_some_and(|b| !b.claim()) {
+        return false;
+    }
+    reply(conn, v).await
+}
+
+/// Wait for this request's turn at the session. While it waits, each time the
+/// running request changes, tell the client which one runs and for how long it
+/// has run (a `queued` line). The turn is taken while a line is still being
+/// written, so a client that stops reading never holds the session unwatched;
+/// the line is finished after. When the turn comes, the session is held for
+/// `budget` (the watchdog counts from here); say so (a `started` line)
+/// before any work. `None` when a line cannot be written: the client is gone
+/// and the request never runs.
+async fn take_turn<'a>(
+    daemon: &'a Daemon,
+    conn: &mut Conn,
+    budget: Duration,
+    back: Option<Arc<Back>>,
+) -> Option<Held<'a>> {
+    let pid = std::process::id();
+    let lock = daemon.session.take(budget, back);
+    tokio::pin!(lock);
+    // One poll takes the request's place in the fair queue before any write.
+    let first = std::future::poll_fn(|cx| std::task::Poll::Ready(lock.as_mut().poll(cx))).await;
+    let state = match first {
+        std::task::Poll::Ready(state) => state,
+        std::task::Poll::Pending => {
+            let mut running = daemon.session.running().subscribe();
+            loop {
+                let ahead = running
+                    .borrow_and_update()
+                    .as_ref()
+                    .map(|r| json!({"budget_ms": r.budget.as_millis() as u64, "running_ms": ms(r.started)}));
+                let line = json!({"queued": true, "running": ahead, "pid": pid});
+                let write = async {
+                    #[cfg(test)]
+                    tokio::time::sleep(daemon.queued_stall).await;
+                    reply(conn, &line).await
+                };
+                tokio::pin!(write);
+                let turn = tokio::select! {
+                    biased;
+                    state = &mut lock => Some(state),
+                    wrote = &mut write => {
+                        if !wrote {
+                            return None;
+                        }
+                        None
+                    }
+                };
+                if let Some(state) = turn {
+                    if !write.await {
+                        return None;
+                    }
+                    break state;
+                }
+                tokio::select! {
+                    biased;
+                    state = &mut lock => break state,
+                    _ = running.changed() => {}
+                }
+            }
+        }
+    };
+    let line = json!({"started": true, "budget_ms": budget.as_millis() as u64, "pid": pid});
+    if !reply(conn, &line).await {
+        return None;
+    }
+    Some(state)
+}
+
+/// One connection: one request line, status lines, one reply line. `back`:
+/// a second handle on the connection, for the watchdog.
+async fn serve(daemon: Arc<Daemon>, conn: Conn, back: Option<Arc<Back>>) {
     let mut reader = BufReader::new(conn);
     let mut buf = Vec::new();
     match reader.read_until(b'\n', &mut buf).await {
@@ -251,7 +579,7 @@ async fn serve(daemon: Arc<Daemon>, conn: Conn) {
             return;
         }
         Some(Run::Shutdown) => {
-            shutdown(&daemon, &mut conn).await;
+            shutdown(&daemon, &mut conn, back).await;
             return;
         }
         _ => {}
@@ -266,16 +594,24 @@ async fn serve(daemon: Arc<Daemon>, conn: Conn) {
         reply(&mut conn, &v).await;
         return;
     };
+    let budget = daemon.budget(command.name, Duration::from_secs(command.budget_secs));
     if matches!(command.run, Run::View) {
-        view::serve(daemon, conn, req.args, received).await;
+        view::serve(daemon, conn, back, req.args, budget, received).await;
         return;
     }
 
     daemon.touch();
-    let mut state = daemon.state.lock().await;
+    #[cfg(test)]
+    if let Some((name, stall)) = daemon.stall
+        && name == cmd
+    {
+        tokio::time::sleep(stall).await;
+    }
+    let Some(mut state) = take_turn(&daemon, &mut conn, budget, back.clone()).await else { return };
     daemon.touch();
-    let budget = Duration::from_secs(command.budget_secs);
-    let result = tokio::time::timeout(budget, dispatch(&daemon, &mut state, command.run, req.args)).await;
+    let deadline = tokio::time::Instant::now() + budget;
+    let result =
+        tokio::time::timeout_at(deadline, dispatch(&daemon, &mut state, command.run, req.args, deadline)).await;
     let result = match result {
         Ok(r) => r,
         Err(_) => {
@@ -295,8 +631,6 @@ async fn serve(daemon: Arc<Daemon>, conn: Conn) {
         ctx.session.after_command().await;
         ctx.after_reset().await;
     }
-    drop(state);
-    daemon.touch();
 
     match &result {
         Ok(_) => {
@@ -313,7 +647,10 @@ async fn serve(daemon: Arc<Daemon>, conn: Conn) {
         }
     }
     let v = envelope(result, ms(received));
-    reply(&mut conn, &v).await;
+    // The hold lasts until the reply is written.
+    final_reply(&mut conn, back.as_deref(), &v).await;
+    drop(state);
+    daemon.touch();
 }
 
 fn ms(since: Instant) -> u64 {
@@ -322,10 +659,15 @@ fn ms(since: Instant) -> u64 {
 
 /// Make the phone context on first use (the phone is not contacted here).
 fn ctx_of<'a>(daemon: &Daemon, state: &'a mut State) -> &'a mut Ctx {
+    let recovered = &mut state.recovered;
     state.ctx.get_or_insert_with(|| {
-        let link = real_link(&daemon.udid, daemon.config.clone());
+        let link = (daemon.link)(&daemon.udid, daemon.config.clone());
         let session = crate::device::session::Session::new(link, daemon.config.clone());
-        Ctx::new(daemon.udid.clone(), daemon.config.clone(), session)
+        let mut ctx = Ctx::new(daemon.udid.clone(), daemon.config.clone(), session);
+        ctx.script_recorder = crate::record::script::Slot::new(&daemon.udid, daemon.drafts.clone());
+        ctx.scripts = daemon.scripts.clone();
+        ctx.script_recorder.add_recovered(std::mem::take(recovered));
+        ctx
     })
 }
 
@@ -335,7 +677,13 @@ fn real_link(udid: &str, config: Arc<Config>) -> Box<dyn crate::model::link::Lin
 }
 
 /// Run a command the registry says this daemon serves.
-async fn dispatch(daemon: &Daemon, state: &mut State, run: Run, args: Value) -> Res<Fields> {
+async fn dispatch(
+    daemon: &Daemon,
+    state: &mut State,
+    run: Run,
+    args: Value,
+    deadline: tokio::time::Instant,
+) -> Res<Fields> {
     match run {
         Run::Phone(handler) => handler(ctx_of(daemon, state), args).await,
         Run::Status => Ok(status(daemon, state).await),
@@ -347,20 +695,33 @@ async fn dispatch(daemon: &Daemon, state: &mut State, run: Run, args: Value) -> 
             let s = ctx_of(daemon, state).session.debug_media_status().await?;
             Ok(crate::reply::obj([("status", json!(s))]))
         }
-        Run::Batch => {
+        Run::Batch | Run::Script => {
             let mut c = calls::DaemonCalls::new(daemon, state);
-            crate::batch::run(args, &mut c).await
-        }
-        Run::Script => {
-            let limits = crate::script::Limits {
-                timeout_secs: daemon.config.script.timeout_secs,
-                memory_mb: daemon.config.script.memory_mb,
-            };
-            let mut c = calls::DaemonCalls::new(daemon, state);
-            crate::script::run(args, limits, &mut c).await
+            scenario(run, args, &daemon.config.script, deadline, &mut c).await
         }
         // Answered before a command is queued.
         Run::Ping | Run::Shutdown | Run::View => Ok(Fields::new()),
+    }
+}
+
+/// A batch or script: the readiness gate first when the request or the
+/// config asks for it (before any call, a launch included), then the run,
+/// whose own timer starts after the gate.
+async fn scenario(
+    run: Run,
+    args: Value,
+    config: &crate::config::ScriptConfig,
+    deadline: tokio::time::Instant,
+    calls: &mut dyn crate::script::Calls,
+) -> Res<Fields> {
+    let (args, gate) = crate::ready::wanted(args, config.check_ready)?;
+    if gate {
+        let found = calls.ready(crate::ready::gate_deadline(deadline)).await;
+        crate::ready::verdict(&found)?;
+    }
+    match run {
+        Run::Batch => crate::batch::run(args, calls).await,
+        _ => crate::script::run(args, crate::script::Limits::from_config(config), calls).await,
     }
 }
 
@@ -401,14 +762,15 @@ async fn status(daemon: &Daemon, state: &mut State) -> Fields {
     out
 }
 
-async fn shutdown(daemon: &Daemon, conn: &mut Conn) {
+async fn shutdown(daemon: &Daemon, conn: &mut Conn, back: Option<Arc<Back>>) {
     log::line("shutdown requested");
     // Wait for the command in flight; nothing runs after this.
-    let mut state = daemon.state.lock().await;
+    let budget = daemon.budget("shutdown", crate::registry::budget("shutdown"));
+    let mut state = daemon.session.take(budget, back.clone()).await;
     if let Some(ctx) = state.ctx.as_mut() {
         ctx.shutdown(STOPPED_REASON).await;
     }
-    reply(conn, &json!({"ok": true})).await;
+    final_reply(conn, back.as_deref(), &json!({"ok": true})).await;
     daemon.cleanup_files();
     daemon.exit.notify_one();
     // Keep the lock: no other command may start on a closing daemon.
@@ -420,7 +782,10 @@ async fn housekeeping(daemon: Arc<Daemon>) {
     every.tick().await;
     loop {
         every.tick().await;
-        let Ok(mut state) = daemon.state.try_lock() else { continue };
+        // Queued requests count from here, as behind a request of the default budget.
+        let Some(mut state) = daemon.session.try_take(Duration::from_secs(crate::registry::DEFAULT_BUDGET_SECS)) else {
+            continue;
+        };
         if let Some(ctx) = state.ctx.as_mut() {
             ctx.tick().await;
         }
@@ -437,6 +802,30 @@ async fn housekeeping(daemon: Arc<Daemon>) {
         }
     }
 }
+
+/// While a script recording runs, read the phone every poll period between
+/// commands (a command in flight is never waited for).
+async fn watch_script_recording(daemon: Arc<Daemon>) {
+    let mut every = tokio::time::interval(crate::record::script::POLL);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        let budget = Duration::from_secs(crate::registry::DEFAULT_BUDGET_SECS);
+        let Some(mut state) = daemon.session.try_take(budget) else { continue };
+        if let Some(ctx) = state.ctx.as_mut()
+            && ctx.script_recording()
+            && tokio::time::timeout(budget, ctx.poll_script_recording()).await.is_err()
+        {
+            ctx.session.reset("a script recording read did not finish in time").await;
+            ctx.after_reset().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod gate_tests;
+#[cfg(all(test, unix))]
+mod queue_tests;
 
 #[cfg(test)]
 mod tests {

@@ -48,8 +48,10 @@ Everything after the tunnel is opened runs over a software TCP/IP stack on top o
   (the media stream, `media.md`); the host and peer tunnel addresses; a "task ended" signal visible to the owner;
   a stream that resets (RST) instead of closing when dropped (used by syslog, `syslog.md`); an orderly close of the
   whole stack.
-- `IFA_PCAP=<folder>`: write every packet of each tunnel to `<folder>/tunnel-<unix ms>.pcap`. A failure to start the
-  capture is a warning, never a failure of the tunnel.
+- `IFA_PCAP=<folder>`: write every packet of each tunnel to `<folder>/<udid>-tunnel-<unix ms>.pcap`. The file is
+  created new: an existing file of that name is never touched, the tunnel then runs without a capture. A failure to
+  start the capture (that clash, a phone id that is not a plain file-name part, any open error) is a warning, never a
+  failure of the tunnel.
 
 ## 2. Discovery
 

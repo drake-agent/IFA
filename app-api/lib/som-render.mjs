@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { env } from './settings.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const RENDER_SCRIPT = resolve(__dirname, '..', 'som', 'render_som.py');
@@ -10,7 +11,7 @@ const RENDER_SCRIPT = resolve(__dirname, '..', 'som', 'render_som.py');
  */
 export function renderSomImage(
   { inputPng = null, outputPng, screen, marks, wireframe = false },
-  { pythonBin = process.env.PYTHON_BIN || 'python3', timeoutMs = 15_000 } = {},
+  { pythonBin = env('PYTHON_BIN'), timeoutMs = 15_000 } = {},
 ) {
   return new Promise((resolvePromise, rejectPromise) => {
     const child = spawn(pythonBin, [RENDER_SCRIPT], { stdio: ['pipe', 'pipe', 'pipe'] });

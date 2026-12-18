@@ -34,6 +34,7 @@ Loading rules:
 | `[daemon] record_max_secs` | integer ≥ 0 | 1800 | A recording ends after this many seconds (`media.md`). |
 | `[script] timeout_secs` | integer ≥ 0 | 300 | A script is stopped after this many seconds; values above 840 act as 840 (`scripting.md`). |
 | `[script] memory_mb` | integer ≥ 0 | 64 | A script is stopped when it holds more than this many MB. |
+| `[script] check_ready` | bool | false | Check the phone with `ifa ready` before every script and batch and send nothing if a check fails; a request's `check_ready: false` still turns it off (`scripting.md` §1.7). |
 | `[guard] …` | table | guard on | The money guard. Its keys, defaults and rules are in `guard.md`; it is on unless the file says `enabled = false`. |
 | `[[rules]]` | array of tables | none | Per-app allow and deny rules (§1.1, `guard.md` §1.12). |
 
@@ -56,6 +57,7 @@ record_max_secs = 1800
 [script]
 timeout_secs = 300
 memory_mb = 64
+check_ready = false
 ```
 
 For `record_max_secs`, `timeout_secs` and `memory_mb`, `0` means "the limit is zero" (ends at once / refuses), not
@@ -108,8 +110,8 @@ it, so a variable changed later reaches the daemon only after `ifa stop`.
 | `IFA_LOG` | a `tracing` env-filter string (e.g. `warn`, `debug`, `<crate>::tcp=debug`) | `warn` | Library warnings to stderr (the daemon's stderr is its log), no ANSI colors. |
 | `IFA_TRACE` | `1` | off | Timing lines for accessibility requests/dumps and input sessions to stderr (daemon log), format `[trace <ms>] <text>`. |
 | `IFA_DEBUG` | `1` | off | Enables the daemon commands `debug_drop_tunnel` and `debug_media_status` (`daemon.md` §4). Read in the daemon. |
-| `IFA_PCAP` | a folder | off | Writes every packet of each tunnel to `<folder>/tunnel-<unix ms>.pcap` (holds screen contents). A failure to open it is a warning only. |
-| `IFA_DUMP_DIR` | a folder (must exist) | off | Keeps raw accessibility payloads before parsing: `payload-<n mod 8>.raw.bin` (a ring of 8), and `failed-<n>.raw.bin` for one the parser rejected (holds screen contents). Write errors are ignored. |
+| `IFA_PCAP` | a folder | off | Writes every packet of each tunnel to `<folder>/<udid>-tunnel-<unix ms>.pcap` (holds screen contents). Created new, never over an existing file. A failure to open it is a warning only. |
+| `IFA_DUMP_DIR` | a folder (must exist) | off | Keeps raw accessibility payloads before parsing: `<udid>-payload-<n mod 8>.raw.bin` (a ring of 8 per phone), and `<udid>-failed-<n>.raw.bin` for one the parser rejected (holds screen contents). Write errors are ignored. |
 | `IFA_REUSE_MS` | integer ms | 1500 | How old a cached screen reading may be to be reused by a closely following command (`accessibility.md`). Unparsable = default. |
 | `IFA_INPUT_WARMUP_MS` | integer ms | 300 | Warm-up wait at the start of an input session (`device-protocol.md`). Unparsable = default. |
 | `IFA_INPUT_PRIME` | `0` | on | `0` turns off the priming "finger up" report sent first on a new input connection. Any other value or unset = on. |
@@ -159,9 +161,9 @@ Windows the profile folders are private already.
 
 | Path | Written by | Content and life |
 |---|---|---|
-| `<udid>.sock` | daemon | IPC endpoint (macOS). Removed on clean exit. |
-| `<udid>.pid` | daemon | Pid, decimal text. Removed on clean exit. |
-| `<udid>.log` | daemon (stdout+stderr, append) | Daemon log (`daemon.md` §11). Never rotated; it grows without bound. |
+| `<key>.sock` | daemon | IPC endpoint (macOS). Removed on clean exit. |
+| `<key>.pid` | daemon | Pid, decimal text. Removed on clean exit. |
+| `<key>.log` | daemon (stdout+stderr, append) | Daemon log (`daemon.md` §11). Never rotated; it grows without bound. |
 | `<udid>.addr` | `connect`, and verified Wi-Fi discovery | The phone's last verified Wi-Fi address as text (`192.0.2.1`, `fe80::1%12`). Replaced atomically through `<udid>.addr.<uuid>.tmp` + rename; the temp file is removed on failure; a failure leaves the old content. Written only for a UDID of 1..128 ASCII letters, digits, `-`. |
 | `<udid>.media` | daemon | One media-session id per line: sessions whose streams may still run on the phone; kept across daemons so leftovers are stopped later; deleted when empty (`media.md`). |
 | `<udid>.touchscreens` | daemon | Number of touchscreens the phone reported (more than 1 on a two-display phone), decimal text; read at daemon start (`media.md`). |
@@ -178,7 +180,7 @@ Windows the profile folders are private already.
 | caller's working dir | Default output files of `screenshot`, `record start`, `diagnose` (`cli.md` §3.1). |
 | `.<file>.<random>.ifa-part` next to a recording's target | Working file while recording, private to the user (`media.md`). |
 | `<syslog -o file>` and `<file>.1` | Syslog JSON Lines output and its rotation (`syslog.md`). |
-| `$IFA_PCAP/tunnel-<ms>.pcap`, `$IFA_DUMP_DIR/*.raw.bin` | Section 2.2. |
+| `$IFA_PCAP/<udid>-tunnel-<ms>.pcap`, `$IFA_DUMP_DIR/<udid>-*.raw.bin` | Section 2.2. |
 | usbmuxd socket (platform default or `USBMUXD_SOCKET_ADDRESS`) | Device list and pairing records come from usbmuxd; the tool keeps no pairing records of its own. |
 
 Recordings and diagnose reports never overwrite an existing file (`media.md`, `guard.md`, `cli.md` §7.3).
@@ -211,9 +213,9 @@ never hold pairing records or request payloads (only command names, UDIDs, outco
 5. `[guard]\nenabled = false\n` → guard off; any file without that line → guard on.
 6. `udid = 5` with no `--udid`/`IFA_UDID` → `ifa read` fails `config_invalid`, message starts with the config path;
    with `--udid X` the CLI passes selection and the daemon fails to start → `daemon_unreachable`.
-7. `IFA_STATE_DIR=/tmp/s IFA_CONFIG_DIR=/tmp/c` → socket `/tmp/s/<udid>.sock`, events under `/tmp/s/events/`,
+7. `IFA_STATE_DIR=/tmp/s IFA_CONFIG_DIR=/tmp/c` → socket `/tmp/s/<key>.sock`, events under `/tmp/s/events/`,
    config read from `/tmp/c/config.toml`, scripts from `/tmp/c/scripts/`.
-8. On macOS a fresh state dir is created 0700; `<udid>.log`, `<udid>.addr`, `<udid>.dnd.json` and events files are 0600.
+8. On macOS a fresh state dir is created 0700; `<key>.log`, `<udid>.addr`, `<udid>.dnd.json` and events files are 0600.
 9. `ifa connect --ip 192.0.2.2` whose probe reports another UDID leaves `<udid>.addr` holding the old address and no
    `.tmp` file behind; a `<udid>.addr` that is a directory → `connection_save_failed`, directory content untouched.
 10. Writing 600 KiB of events in one process → `<pid>.jsonl` plus `<pid>.previous.jsonl`; with 40 old `.jsonl` files
@@ -223,5 +225,5 @@ never hold pairing records or request payloads (only command names, UDIDs, outco
 13. `IFA_LANG=ko` → hints Korean; `IFA_LANG=en-US` on a Korean Mac → English.
 14. `IFA_TODAY=2026-01-31` → batch date substitution uses 2026-01-31.
 15. REAL-PHONE: `IFA_PREFER=wifi` with USB and Wi-Fi both available → `ifa debug status` shows a Wi-Fi connection.
-16. REAL-PHONE: `IFA_PCAP=<dir>` → a `tunnel-*.pcap` file that Wireshark opens.
+16. REAL-PHONE: `IFA_PCAP=<dir>` → a `<udid>-tunnel-*.pcap` file that Wireshark opens.
 17. `[[rules]]\napp = ""\n` or `[[rules]]\napp = "x"\ncolor = 1\n` → config error naming the path; `[[rules]]\napp = "x"\ndeny = [{ label_regex = "(" }]\n` → the daemon does not start.

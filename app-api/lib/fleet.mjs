@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { RECIPES_DIR, validateUdid } from './ifa-runner.mjs';
 import { PauseController } from './pause.mjs';
@@ -22,10 +21,11 @@ import {
   normalizeWorkflow,
   validateGatewayUrl,
 } from './fleet-workflow.mjs';
+import { rollout, runCanary, runExperiment } from './fleet-rollout.mjs';
+import { env } from './settings.mjs';
+import { setJobState, TERMINAL } from './fleet-job-state.mjs';
 
 export { BLOCKED_FLEET_RECIPES, computeWorkflowHash, normalizeWorkflow };
-
-const DEFAULT_STATE_DIR = join(homedir(), '.local', 'state', 'ifa', 'fleet');
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
@@ -50,13 +50,13 @@ export class FleetManager {
     this.visionHandler = options.visionHandler || null;
     this.decisionHandler = options.decisionHandler || null;
     this.networkChecker = options.networkChecker || null;
-    this.stateDir = options.stateDir || process.env.IFA_FLEET_STATE_DIR || DEFAULT_STATE_DIR;
+    this.stateDir = options.stateDir || env('IFA_FLEET_STATE_DIR');
     this.maxStoredJobs = options.maxStoredJobs || 1000;
     this.captureScreenshotOnStuck = options.captureScreenshotOnStuck !== false;
 
     // Security policy controls
     this.allowInlineCode =
-      options.allowInlineCode === true || process.env.IFA_FLEET_ALLOW_INLINE_CODE === '1';
+      options.allowInlineCode === true || env('IFA_FLEET_ALLOW_INLINE_CODE') === '1';
     this.allowedRecipes = options.allowedRecipes ? new Set(options.allowedRecipes) : null;
     this.blockedRecipes = new Set([
       ...BLOCKED_FLEET_RECIPES,
@@ -64,8 +64,8 @@ export class FleetManager {
     ]);
     this.allowedGatewayHosts =
       options.allowedGatewayHosts ||
-      (process.env.IFA_FLEET_GATEWAY_HOSTS
-        ? process.env.IFA_FLEET_GATEWAY_HOSTS.split(',').map((s) => s.trim()).filter(Boolean)
+      (env('IFA_FLEET_GATEWAY_HOSTS')
+        ? env('IFA_FLEET_GATEWAY_HOSTS').split(',').map((s) => s.trim()).filter(Boolean)
         : null);
     this.allowGatewayUrls =
       options.allowGatewayUrls === true ||
@@ -151,7 +151,7 @@ export class FleetManager {
     if (this.jobs.size > this.maxStoredJobs) {
       for (const [id, job] of this.jobs) {
         if (this.jobs.size <= this.maxStoredJobs) break;
-        if (job.state === 'done' || job.state === 'failed' || job.state === 'cancelled') {
+        if (TERMINAL.has(job.state)) {
           this.jobs.delete(id);
         }
       }
@@ -194,7 +194,7 @@ export class FleetManager {
         if (!j?.jobId) continue;
         // Safety on crash recovery: never blindly re-run an in-flight job whose input may have reached the phone.
         if (j.state === 'running') {
-          j.state = 'paused_stuck';
+          setJobState(j, 'paused_stuck', 'crash recovery on load');
           j.stuckReason = 'interrupted_before_completion';
           j.stuckOutcomeUnknown = true;
           j.updatedAt = new Date().toISOString();
@@ -600,7 +600,7 @@ export class FleetManager {
     if (!job) {
       throw Object.assign(new Error(`Unknown jobId: ${jobId}`), { status: 404, code: 'job_not_found' });
     }
-    if (['done', 'failed', 'cancelled', 'paused_stuck'].includes(job.state)) {
+    if (TERMINAL.has(job.state) || job.state === 'paused_stuck') {
       return { ...job };
     }
     return new Promise((resolveWait) => {
@@ -720,7 +720,7 @@ export class FleetManager {
       activeJob.updatedAt = new Date().toISOString();
 
       if (action === 'abort') {
-        activeJob.state = 'failed';
+        setJobState(activeJob, 'failed', 'resume abort');
         activeJob.error = { code: 'aborted_after_stuck', message: 'Job aborted by operator on resume' };
         activeJob.finishedAt = new Date().toISOString();
         this.activeJobs.delete(key);
@@ -737,7 +737,7 @@ export class FleetManager {
           });
           activeJob.currentStepIndex += 1;
         }
-        activeJob.state = 'queued';
+        setJobState(activeJob, 'queued', `resume ${action}`);
         const q = this.deviceQueues.get(key) || [];
         if (!q.includes(activeJob.jobId)) q.unshift(activeJob.jobId);
         this.deviceQueues.set(key, q);
@@ -791,14 +791,14 @@ export class FleetManager {
 
       const jobId = queue.shift();
       const job = this.jobs.get(jobId);
-      if (!job || job.state === 'cancelled') continue;
+      if (!job) continue;
 
       this.activeJobs.set(key, jobId);
       try {
         await this._executeJob(job);
       } catch (err) {
         // Never leave a job orphaned in `running` or leave waiters hanging!
-        await this._pauseStuck(job, {
+        if (job.state === 'running') await this._pauseStuck(job, {
           code: err?.code || 'worker_exception',
           message: err?.message || String(err),
           stepId: job.workflow.steps[job.currentStepIndex]?.id || null,
@@ -922,7 +922,7 @@ export class FleetManager {
       }
     }
 
-    job.state = 'paused_stuck';
+    setJobState(job, 'paused_stuck', code);
     job.stuckReason = `${code}: ${message}`;
     job.stuckOutcomeUnknown = Boolean(outcomeUnknown);
     job.stuckScreenshotPath = screenshotPath;
@@ -948,7 +948,7 @@ export class FleetManager {
 
   async _executeJob(job) {
     const dev = this.devices.get(this._key(job.udid));
-    job.state = 'running';
+    setJobState(job, 'running', 'start');
     if (!job.startedAt) job.startedAt = new Date().toISOString();
     job.updatedAt = new Date().toISOString();
     this._saveState();
@@ -975,7 +975,7 @@ export class FleetManager {
     for (let i = job.currentStepIndex; i < steps.length; i += 1) {
       if (this.pauseController.status(job.udid).paused) {
         job.currentStepIndex = i;
-        job.state = 'paused_stuck';
+        setJobState(job, 'paused_stuck', 'paused mid-job');
         job.stuckReason = this.pauseController.status(job.udid).reason || 'Paused mid-job';
         return;
       }
@@ -1013,7 +1013,7 @@ export class FleetManager {
           });
           return;
         }
-        job.state = 'failed';
+        setJobState(job, 'failed', outcome.code);
         job.error = { code: outcome.code, message: outcome.message, stepId: step.id };
         job.finishedAt = new Date().toISOString();
         this._log(job.udid, 'job_failed', { jobId: job.jobId, code: outcome.code, message: outcome.message });
@@ -1063,7 +1063,7 @@ export class FleetManager {
     }
 
     job.currentStepIndex = steps.length;
-    job.state = 'done';
+    setJobState(job, 'done', 'all steps ok');
     job.error = null;
     job.stuckReason = null;
     job.stuckScreenshotPath = null;
@@ -1339,235 +1339,15 @@ export class FleetManager {
     return { ok: false, mustPause: true, code: 'unsupported_step', message: `Unsupported step kind: ${step.kind}` };
   }
 
-  /**
-   * Runs doctor + full workflow on one canary iPhone and issues a tamper-evident canary receipt.
-   */
-  async runCanary({ device, workflow, runDoctor = true, requireVerify = false, timeoutMs = 120_000 } = {}) {
-    const dev = this.resolveDevice(device);
-    if (!dev) {
-      throw Object.assign(new Error(`Unknown canary device: ${device}`), { status: 404, code: 'device_not_found' });
-    }
-    const policy = this._workflowPolicy();
-    const normalized = normalizeWorkflow({ ...workflow, requireVerify }, policy);
-    const workflowHash = computeWorkflowHash(normalized, { recipesDir: this._recipesDir(), policy });
-
-    let doctorResult = null;
-    if (runDoctor && this.runner && typeof this.runner.doctor === 'function') {
-      doctorResult = await this.runner.doctor({ udid: dev.udid, noTouchTest: true });
-      if (!doctorResult?.ok || doctorResult?.ready === false) {
-        this._log(dev.udid, 'canary_failed', { stage: 'doctor', workflow: normalized.name });
-        return {
-          ok: false,
-          stage: 'doctor',
-          error: doctorResult?.error || { code: 'doctor_not_ready', message: 'Canary device failed ifa doctor' },
-          doctor: doctorResult,
-        };
-      }
-    }
-
-    const job = this.enqueue({
-      device: dev.udid,
-      workflow: normalized,
-      metadata: { canary: true },
-    });
-    const finalJob = await this.waitForJob(job.jobId, { timeoutMs });
-
-    if (finalJob.state !== 'done') {
-      this._log(dev.udid, 'canary_failed', { stage: 'workflow', jobId: finalJob.jobId, state: finalJob.state });
-      return {
-        ok: false,
-        stage: 'workflow',
-        job: finalJob,
-        error: finalJob.error || { code: 'canary_workflow_failed', message: `Canary ended in state ${finalJob.state}` },
-      };
-    }
-
-    const canary = {
-      canaryId: `canary_${randomUUID().slice(0, 10)}`,
-      udid: dev.udid,
-      alias: dev.alias,
-      workflowName: normalized.name,
-      workflowHash,
-      doctorChecked: runDoctor,
-      verified: normalized.steps.some((s) => s.kind === 'verify'),
-      jobId: finalJob.jobId,
-      passedAt: new Date().toISOString(),
-    };
-    this.canaries.set(canary.canaryId, canary);
-    this._saveState();
-    this._log(dev.udid, 'canary_passed', { canaryId: canary.canaryId, workflowHash });
-
-    return { ok: true, canary, job: finalJob };
+  runCanary(options) {
+    return runCanary.call(this, options);
   }
 
-  /**
-   * Fan out a canary-verified workflow across N iPhones.
-   * Refuses unless `canaryId` passed for the exact same workflow + policy + recipe file hashes.
-   * Deduplicates targets by UDID and rejects explicit empty `devices: []`.
-   */
-  rollout({ canaryId, workflow, devices = null, tag = null, skipCanaryDevice = false } = {}) {
-    if (!canaryId || !this.canaries.has(canaryId)) {
-      throw Object.assign(
-        new Error('rollout requires a valid passed `canaryId` — verify on 1 iPhone first'),
-        { status: 400, code: 'canary_required' },
-      );
-    }
-    const canary = this.canaries.get(canaryId);
-    const policy = this._workflowPolicy();
-    const normalized = normalizeWorkflow(workflow, policy);
-    const hash = computeWorkflowHash(normalized, { recipesDir: this._recipesDir(), policy });
-    if (canary.workflowHash !== hash) {
-      throw Object.assign(
-        new Error('workflow, execution policy, or recipe file changed since canary passed — re-run canary on 1 iPhone before rollout'),
-        { status: 409, code: 'canary_hash_mismatch' },
-      );
-    }
-
-    let rawTargets = [];
-    if (devices !== null && devices !== undefined) {
-      if (!Array.isArray(devices) || devices.length === 0) {
-        throw Object.assign(new Error('`devices` must be a non-empty array of device aliases/UDIDs (or omitted)'), {
-          status: 400,
-          code: 'invalid_request',
-        });
-      }
-      for (const ref of devices) {
-        const d = this.resolveDevice(ref);
-        if (!d) {
-          throw Object.assign(new Error(`Unknown rollout target device: ${ref}`), {
-            status: 404,
-            code: 'device_not_found',
-          });
-        }
-        rawTargets.push(d);
-      }
-    } else {
-      rawTargets = Array.from(this.devices.values()).filter((d) => {
-        if (!d.ready) return false;
-        if (tag && !(d.tags || []).includes(tag)) return false;
-        if (this.pauseController.status(d.udid).paused) return false;
-        return true;
-      });
-    }
-
-    // Deduplicate targets by canonical lowercase UDID
-    const seen = new Set();
-    let targets = [];
-    for (const d of rawTargets) {
-      const k = this._key(d.udid);
-      if (seen.has(k)) continue;
-      seen.add(k);
-      targets.push(d);
-    }
-
-    if (skipCanaryDevice) {
-      targets = targets.filter((d) => this._key(d.udid) !== this._key(canary.udid));
-    }
-    if (targets.length === 0) {
-      throw Object.assign(new Error('No eligible target iPhones for rollout'), {
-        status: 400,
-        code: 'no_rollout_targets',
-      });
-    }
-
-    const dispatched = targets.map((d) =>
-      this.enqueue({
-        device: d.udid,
-        workflow: normalized,
-        metadata: { rollout: true, canaryId },
-      }),
-    );
-
-    return {
-      ok: true,
-      canaryId,
-      workflowName: normalized.name,
-      count: dispatched.length,
-      jobs: dispatched.map((j) => ({ jobId: j.jobId, alias: j.alias, udid: j.udid, state: j.state })),
-    };
+  rollout(options) {
+    return rollout.call(this, options);
   }
 
-  /**
-   * Run a baseline workflow then test one isolated change per run.
-   * Requires exclusive access to an idle, unpaused iPhone.
-   * Never auto-resumes on unknown/guarded/auth/manual pause, stops on timeout,
-   * and reverts each change after its run so every variation starts from baseline.
-   */
-  async runExperiment({ device, workflow, changes = [], stopOnFail = true, timeoutMs = 120_000 } = {}) {
-    const dev = this.resolveDevice(device);
-    if (!dev) {
-      throw Object.assign(new Error(`Unknown experiment device: ${device}`), { status: 404, code: 'device_not_found' });
-    }
-    const key = this._key(dev.udid);
-    if (
-      this.pauseController.status(dev.udid).paused ||
-      this.activeJobs.has(key) ||
-      (this.deviceQueues.get(key)?.length || 0) > 0
-    ) {
-      throw Object.assign(
-        new Error('Experiment requires an idle, unpaused iPhone with an empty queue'),
-        { status: 409, code: 'device_busy_or_paused' },
-      );
-    }
-
-    const baseNormalized = normalizeWorkflow({ ...workflow, pauseOnError: false }, this._workflowPolicy());
-    const runs = [];
-
-    const executeOne = async (runIndex, label, wf) => {
-      const started = Date.now();
-      const job = this.enqueue({ device: dev.udid, workflow: wf, metadata: { experimentRun: runIndex, label } });
-      const finalJob = await this.waitForJob(job.jobId, { timeoutMs });
-
-      // Never proceed if the job is still running (timeout) or hit an unsafe pause condition!
-      const timedOut = finalJob.state === 'running' || finalJob.state === 'queued';
-      const unsafePause = finalJob.state === 'paused_stuck';
-      return {
-        run: runIndex,
-        label,
-        ok: finalJob.state === 'done',
-        state: timedOut ? 'timeout' : finalJob.state,
-        jobId: finalJob.jobId,
-        error: timedOut
-          ? { code: 'experiment_timeout', message: `Experiment run exceeded ${timeoutMs}ms` }
-          : finalJob.error || null,
-        elapsedMs: Date.now() - started,
-        mustStop: timedOut || unsafePause,
-      };
-    };
-
-    const baseline = await executeOne(1, 'nothing changed (baseline)', baseNormalized);
-    runs.push({ ...baseline, mustStop: undefined });
-    if (!baseline.ok) {
-      return { ok: false, failedAt: baseline.label, stoppedForSafety: baseline.mustStop, runs };
-    }
-
-    for (let idx = 0; idx < changes.length; idx += 1) {
-      const ch = changes[idx];
-      const label = ch.label || `change-${idx + 1}`;
-      if (typeof ch.apply === 'function') {
-        await ch.apply({ udid: dev.udid, alias: dev.alias });
-      }
-      const patchedWorkflow = {
-        ...baseNormalized,
-        steps: baseNormalized.steps.map((s) =>
-          ch.patchArgs ? { ...s, args: { ...s.args, ...ch.patchArgs } } : s,
-        ),
-      };
-      const result = await executeOne(idx + 2, label, patchedWorkflow);
-      runs.push({ ...result, mustStop: undefined });
-
-      // Always restore baseline state between variations unless explicitly kept
-      if (typeof ch.revert === 'function' && !ch.keepChange) {
-        await ch.revert({ udid: dev.udid, alias: dev.alias });
-      }
-      if (result.mustStop) {
-        return { ok: false, failedAt: label, stoppedForSafety: true, runs };
-      }
-      if (!result.ok && stopOnFail) {
-        return { ok: false, failedAt: label, stoppedForSafety: false, runs };
-      }
-    }
-
-    return { ok: runs.every((r) => r.ok), failedAt: null, stoppedForSafety: false, runs };
+  runExperiment(options) {
+    return runExperiment.call(this, options);
   }
 }

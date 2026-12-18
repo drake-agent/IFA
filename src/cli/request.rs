@@ -95,6 +95,15 @@ fn syslog_list(v: &[String]) -> Value {
     if v.is_empty() { Value::Null } else { json!(v) }
 }
 
+/// `--check-ready` only turns the gate on: without it the request leaves
+/// `check_ready` out and the daemon's config decides.
+fn gated((cmd, mut args): Request, check_ready: bool) -> Request {
+    if check_ready && let Some(m) = args.as_object_mut() {
+        m.insert("check_ready".into(), json!(true));
+    }
+    (cmd, args)
+}
+
 /// The request for a daemon command. `None` for a command that is not one.
 pub fn build(command: &Command, now: std::time::Duration) -> Option<Res<Request>> {
     use crate::paths::absolute;
@@ -151,6 +160,9 @@ pub fn build(command: &Command, now: std::time::Duration) -> Option<Res<Request>
             };
             Ok(("record".to_string(), json!({"action": action, "path": path, "display": opt(*display)})))
         }
+        Command::RecordScript { action, name } => {
+            Ok(("record_script".to_string(), json!({"action": action, "name": opt(name.clone())})))
+        }
         Command::Dnd { action } => Ok(("dnd".to_string(), json!({"action": action}))),
         Command::Syslog {
             action,
@@ -182,12 +194,17 @@ pub fn build(command: &Command, now: std::time::Duration) -> Option<Res<Request>
                 "max": opt(*max),
             }),
         )),
-        Command::Batch { file } => {
-            read_source(file).and_then(|t| batch_steps(file, &t)).map(|a| ("batch".to_string(), a))
+        Command::Ready => Ok(("ready".to_string(), Value::Null)),
+        Command::Batch { file, check_ready } => {
+            read_source(file).and_then(|t| batch_steps(file, &t)).map(|a| gated(("batch".to_string(), a), *check_ready))
         }
-        Command::Script { file, arg } => arg_pairs(arg)
-            .and_then(|args| read_source(file).map(|code| ("script".to_string(), json!({"code": code, "args": args})))),
-        Command::Run { name, arg } => arg_pairs(arg).and_then(|args| crate::scripts::run_request(name, args)),
+        Command::Script { file, arg, check_ready } => arg_pairs(arg).and_then(|args| {
+            read_source(file)
+                .map(|code| gated(("script".to_string(), json!({"code": code, "args": args})), *check_ready))
+        }),
+        Command::Run { name, arg, check_ready } => {
+            arg_pairs(arg).and_then(|args| crate::scripts::run_request(name, args)).map(|r| gated(r, *check_ready))
+        }
         Command::Debug { command } => Ok((command.clone(), Value::Null)),
         _ => return None,
     };
@@ -205,6 +222,7 @@ mod tests {
         use clap::Parser;
         let lines: &[&[&str]] = &[
             &["doctor"],
+            &["ready"],
             &["read"],
             &["find", "x"],
             &["tap", "x"],
@@ -219,6 +237,8 @@ mod tests {
             &["apps"],
             &["screenshot"],
             &["record", "start"],
+            &["record-script", "start", "--name", "x"],
+            &["record-script", "stop"],
             &["dnd", "status"],
             &["syslog", "start"],
         ];
@@ -232,6 +252,25 @@ mod tests {
                 assert!(c.args.contains(&key.as_str()), "{cmd} sends `{key}`, which the registry does not list");
             }
         }
+    }
+
+    /// cli.md acceptance 18.
+    #[test]
+    fn record_script_requests() {
+        use clap::Parser;
+        let build_of = |line: &[&str]| {
+            let cli =
+                super::super::args::Cli::try_parse_from(std::iter::once("ifa").chain(line.iter().copied())).unwrap();
+            build(&cli.command, std::time::Duration::ZERO).unwrap().unwrap()
+        };
+        assert_eq!(
+            build_of(&["record-script", "start", "--name", "정보-보기"]),
+            ("record_script".to_string(), json!({"action": "start", "name": "정보-보기"}))
+        );
+        assert_eq!(
+            build_of(&["record-script", "stop"]),
+            ("record_script".to_string(), json!({"action": "stop", "name": null}))
+        );
     }
 
     #[test]

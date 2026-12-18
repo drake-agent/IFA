@@ -7,6 +7,7 @@ pub fn render(cmd: &str, v: &Value) -> String {
     let mut out = Vec::new();
     if v.get("ok") != Some(&Value::Bool(true)) {
         failure(v, &mut out);
+        recovered(v, &mut out);
         return out.join("\n");
     }
     match cmd {
@@ -17,12 +18,28 @@ pub fn render(cmd: &str, v: &Value) -> String {
         "apps" => apps(v, &mut out),
         "scripts" => scripts(v, &mut out),
         "doctor" | "setup" => doctor(v, &mut out),
+        "ready" => ready(v, &mut out),
         "diagnose" => diagnose(v, &mut out),
         "script" | "run" | "batch" => run_result(v, &mut out),
         "syslog" => syslog(v, &mut out),
         _ => plain(cmd, v, &mut out),
     }
+    recovered(v, &mut out);
     out.join("\n")
+}
+
+/// Script recordings a daemon left behind (`record_script`'s `recovered`):
+/// one line each: the saved file, the draft removed unpublished, or the
+/// draft kept with its error.
+fn recovered(v: &Value, out: &mut Vec<String>) {
+    for r in v.get("recovered").and_then(Value::as_array).into_iter().flatten() {
+        let path = s(r, "path").unwrap_or("");
+        match s(r, "error") {
+            None if r["removed"] == true => out.push(format!("removed unpublished  {path}")),
+            None => out.push(format!("recovered  {path}")),
+            Some(e) => out.push(format!("not recovered  {path}: {e}")),
+        }
+    }
 }
 
 fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
@@ -268,6 +285,21 @@ fn doctor(v: &Value, out: &mut Vec<String>) {
     out.push(if v.get("ready") == Some(&Value::Bool(true)) { "ready".into() } else { "not ready".into() });
 }
 
+fn ready(v: &Value, out: &mut Vec<String>) {
+    for r in v.get("rows").and_then(Value::as_array).into_iter().flatten() {
+        let mark = match s(r, "status") {
+            Some("ok") => "✓",
+            Some("fail") => "✗",
+            _ => "?",
+        };
+        out.push(format!("{mark} {:<14} {}", s(r, "id").unwrap_or("?"), s(r, "reason").unwrap_or("")));
+        if let Some(h) = s(r, "hint") {
+            out.push(format!("    → {h}"));
+        }
+    }
+    out.push(if v.get("ready") == Some(&Value::Bool(true)) { "ready".into() } else { "not ready".into() });
+}
+
 fn diagnose(v: &Value, out: &mut Vec<String>) {
     out.push(v.get("report").map(bare).unwrap_or_default());
     for f in v.get("findings").and_then(Value::as_array).into_iter().flatten() {
@@ -375,6 +407,10 @@ const PLAIN_KEYS: &[(&str, bool)] = &[
     ("clipboard_restored", false),
     ("path", false),
     ("state", false),
+    ("steps", false),
+    ("known_steps", false),
+    ("unknown_steps", false),
+    ("skipped_steps", false),
     ("duration_s", false),
     ("frames", false),
     ("lost_packets", false),
@@ -411,6 +447,34 @@ fn plain(cmd: &str, v: &Value, out: &mut Vec<String>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn record_script_counts() {
+        let v = json!({"ok": true, "path": "/c/scripts/a.js", "name": "a", "known_steps": 3, "unknown_steps": 1,
+            "skipped_steps": 0, "elapsed_ms": 9});
+        assert_eq!(
+            render("record_script", &v),
+            "✓  path=/c/scripts/a.js  known_steps=3  unknown_steps=1  skipped_steps=0  9 ms"
+        );
+    }
+
+    #[test]
+    fn recovered_recordings_are_shown() {
+        let v = json!({"ok": true, "state": "idle", "elapsed_ms": 3,
+            "recovered": [{"path": "/c/scripts/r.js"}, {"path": "/s/x.claim", "error": "denied"},
+                {"path": "/s/y.draft", "removed": true}]});
+        assert_eq!(
+            render("record_script", &v),
+            "✓  state=idle  3 ms\nrecovered  /c/scripts/r.js\nnot recovered  /s/x.claim: denied\nremoved unpublished  /s/y.draft"
+        );
+        let v = json!({"ok": false, "error": {"code": "no_recording", "message": "no script recording to stop"},
+            "recovered": [{"path": "/c/scripts/r.js"}]});
+        assert!(
+            render("record_script", &v).ends_with("\nrecovered  /c/scripts/r.js"),
+            "{}",
+            render("record_script", &v)
+        );
+    }
 
     #[test]
     fn tap_with_element() {

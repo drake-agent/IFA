@@ -1,4 +1,16 @@
 import { randomUUID } from 'node:crypto';
+import { LIMITS } from './settings.mjs';
+
+/** Which confirmation state may follow which. States with no entry after them are terminal. */
+export const TRANSITIONS = Object.freeze({
+  pending: Object.freeze(['confirming', 'expired', 'cancelled', 'failed']),
+  confirming: Object.freeze(['sent', 'unknown', 'failed', 'expired']),
+  sent: Object.freeze([]),
+  unknown: Object.freeze([]),
+  failed: Object.freeze([]),
+  expired: Object.freeze([]),
+  cancelled: Object.freeze([]),
+});
 
 /**
  * Two-step confirmation store for KakaoTalk message sending.
@@ -8,9 +20,10 @@ import { randomUUID } from 'node:crypto';
  *   `room`, `message`, and `stage` with a bounded TTL.
  * - Step 2 (`claimForConfirm`) requires explicit `approve === true`, matching `expectedRoom`
  *   and `expectedMessage`, and performs an atomic single-use transition (`pending -> confirming`).
- * - Before executing on the phone queue, `assertStillValidBeforeSend` re-checks expiry.
+ * - Before executing on the phone queue, `checkValidBeforeSend` re-checks expiry.
  * - If the send call returns `outcome === 'unknown'`, state becomes `unknown` so callers
  *   know to check KakaoTalk rather than blindly retrying.
+ * - Every state change goes through `_to`, which only allows the changes in `TRANSITIONS`.
  */
 export class ConfirmationStore {
   constructor({ defaultTtlMs = 5 * 60 * 1000, maxStored = 500, now = () => Date.now() } = {}) {
@@ -20,10 +33,17 @@ export class ConfirmationStore {
     this.items = new Map();
   }
 
+  _to(item, next) {
+    if (!TRANSITIONS[item.state]?.includes(next)) {
+      throw new Error(`Illegal confirmation state change "${item.state}" -> "${next}"`);
+    }
+    item.state = next;
+    item.updatedAt = new Date(this.now()).toISOString();
+  }
+
   _refreshExpiry(item) {
     if (item && item.state === 'pending' && this.now() >= item.expiresAtMs) {
-      item.state = 'expired';
-      item.updatedAt = new Date(this.now()).toISOString();
+      this._to(item, 'expired');
     }
     return item;
   }
@@ -63,7 +83,10 @@ export class ConfirmationStore {
   createPending({ udid = null, appBundle = 'com.iwilab.KakaoTalk', room, message, stage = 'verify', preview = null, ttlMs } = {}) {
     const confirmationId = `cfm_${randomUUID()}`;
     const nowMs = this.now();
-    const effectiveTtl = Math.max(15_000, Math.min(30 * 60 * 1000, Number(ttlMs) || this.defaultTtlMs));
+    const effectiveTtl = Math.max(
+      LIMITS.confirmTtlMinMs,
+      Math.min(LIMITS.confirmTtlMaxMs, Number(ttlMs) || this.defaultTtlMs),
+    );
     const item = {
       confirmationId,
       app: 'kakao',
@@ -151,8 +174,7 @@ export class ConfirmationStore {
       };
     }
 
-    item.state = 'confirming';
-    item.updatedAt = new Date(this.now()).toISOString();
+    this._to(item, 'confirming');
     return { ok: true, item: this._publicView(item) };
   }
 
@@ -164,9 +186,8 @@ export class ConfirmationStore {
     if (!item) {
       return { ok: false, code: 'confirmation_not_found', message: `Unknown confirmationId: ${confirmationId}` };
     }
-    if (this.now() >= item.expiresAtMs) {
-      item.state = 'expired';
-      item.updatedAt = new Date(this.now()).toISOString();
+    if (this.now() >= item.expiresAtMs && TRANSITIONS[item.state].includes('expired')) {
+      this._to(item, 'expired');
       return { ok: false, code: 'confirmation_expired', message: 'Confirmation expired while waiting in the phone queue.' };
     }
     if (item.state !== 'confirming') {
@@ -178,28 +199,25 @@ export class ConfirmationStore {
   markSent(confirmationId, result) {
     const item = this.items.get(confirmationId);
     if (!item) return null;
-    item.state = 'sent';
+    this._to(item, 'sent');
     item.result = result;
     item.error = null;
-    item.updatedAt = new Date(this.now()).toISOString();
     return this._publicView(item);
   }
 
   markUnknown(confirmationId, error) {
     const item = this.items.get(confirmationId);
     if (!item) return null;
-    item.state = 'unknown';
+    this._to(item, 'unknown');
     item.error = error;
-    item.updatedAt = new Date(this.now()).toISOString();
     return this._publicView(item);
   }
 
   markFailed(confirmationId, error) {
     const item = this.items.get(confirmationId);
     if (!item) return null;
-    item.state = 'failed';
+    this._to(item, 'failed');
     item.error = error;
-    item.updatedAt = new Date(this.now()).toISOString();
     return this._publicView(item);
   }
 
@@ -220,8 +238,53 @@ export class ConfirmationStore {
         message: `Cannot cancel confirmation in state "${item.state}"`,
       };
     }
-    item.state = 'cancelled';
-    item.updatedAt = new Date(this.now()).toISOString();
+    this._to(item, 'cancelled');
     return { ok: true, alreadyCancelled: false, item: this._publicView(item) };
   }
+}
+
+/**
+ * Run one approved KakaoTalk send: claim -> pause check -> phone queue -> re-validate -> send
+ * -> mark sent / unknown / failed. `send(pending)` performs `kakao-send-confirm` and resolves to
+ * `{ state, path, answer?, error?, outcome? }`; the send counts as `unknown` (input may have
+ * reached the phone, check KakaoTalk before retrying) when `outcome` or `error.outcome` is
+ * `'unknown'`.
+ *
+ * Resolves to `{ ok: false, claim }` when the claim is refused, `{ ok: false, pause }` when the
+ * phone is paused for a human (the confirmation is marked failed), or `{ ok: true, call }` with
+ * the queue call record.
+ */
+export async function confirmAndSend({ store, queue, pause, confirmationId, approval, waitMs, send }) {
+  const claimed = store.claimForConfirm(confirmationId, approval);
+  if (!claimed.ok) return { ok: false, claim: claimed };
+
+  const pending = claimed.item;
+  const pauseCheck = pause.assertNotPaused(pending.udid);
+  if (!pauseCheck.ok) {
+    store.markFailed(confirmationId, { code: pauseCheck.code, message: pauseCheck.message });
+    return { ok: false, pause: pauseCheck };
+  }
+
+  const call = await queue.enqueue({ app: 'kakao', action: 'send_confirm', udid: pending.udid, waitMs }, async () => {
+    const validNow = store.checkValidBeforeSend(confirmationId);
+    if (!validNow.ok) {
+      return {
+        state: 'failed',
+        path: 'confirmation',
+        confirmation: store.get(confirmationId),
+        error: { code: validNow.code, message: validNow.message },
+      };
+    }
+
+    const { outcome, ...executed } = await send(pending);
+    if (executed.state === 'succeeded') {
+      return { ...executed, confirmation: store.markSent(confirmationId, executed.answer) };
+    }
+    const isUnknown = outcome === 'unknown' || executed.error?.outcome === 'unknown';
+    const confirmation = isUnknown
+      ? store.markUnknown(confirmationId, executed.error)
+      : store.markFailed(confirmationId, executed.error);
+    return { ...executed, confirmation };
+  });
+  return { ok: true, call };
 }

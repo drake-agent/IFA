@@ -129,6 +129,9 @@ commands! {
             fix_wifi: bool => (long),
         },
 
+        /// Check, without touching the phone, that it can run a scenario now
+        Ready => "ready",
+
         /// Read the screen's accessibility tree
         Read => "read" {
             /// Only the front app
@@ -258,10 +261,20 @@ commands! {
             display: Option<i64> => (long),
         },
 
+        /// Watch a person use the phone and save it as a script
+        RecordScript => "record-script" {
+            /// start, stop or status
+            action: String,
+            /// The saved script's name (default: recorded-<time>)
+            name: Option<String> => (long),
+        },
+
         /// Run a JSON list of steps
         Batch => "batch" {
             /// A JSON file, or - for stdin
             file: String,
+            /// Check the phone is ready first; nothing is sent if a check fails
+            check_ready: bool => (long),
         },
 
         /// Run a JavaScript file
@@ -270,6 +283,8 @@ commands! {
             file: String,
             /// An argument for the script (repeatable)
             arg: Vec<String> => (long = "arg", value_name = "K=V"),
+            /// Check the phone is ready first; nothing is sent if a check fails
+            check_ready: bool => (long),
         },
 
         /// Run a saved script by name
@@ -278,6 +293,8 @@ commands! {
             name: String,
             /// An argument for the script (repeatable)
             arg: Vec<String> => (long = "arg", value_name = "K=V"),
+            /// Check the phone is ready first; nothing is sent if a check fails
+            check_ready: bool => (long),
         },
 
         /// List saved scripts

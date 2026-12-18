@@ -337,16 +337,23 @@ pub fn multiple_devices_hint() -> String {
 /// The phone named by `--udid`, `IFA_UDID` or the config's `udid`, in that
 /// order (cli.md §5 steps 1–3), without listing phones. The config is read
 /// only when the first two are empty; one that fails to load is
-/// `config_invalid`.
+/// `config_invalid`. A named UDID that is not ASCII letters, digits and `-`
+/// is `invalid_argument` (daemon file names are built from it).
 pub fn chosen(flag: Option<&str>) -> Res<Option<String>> {
-    if let Some(u) = flag.filter(|u| !u.is_empty()) {
-        return Ok(Some(u.to_string()));
+    let named = if let Some(u) = flag.filter(|u| !u.is_empty()) {
+        Some(u.to_string())
+    } else if let Some(u) = crate::env::udid() {
+        Some(u)
+    } else {
+        let config = crate::config::Config::load().map_err(|e| Fail::not_sent(codes::CONFIG_INVALID, e))?;
+        config.udid().map(str::to_string)
+    };
+    match named {
+        Some(u) if !crate::paths::valid_udid(&u) => {
+            Err(Fail::invalid(format!("`{u}` is not a UDID (only ASCII letters, digits and `-`)")))
+        }
+        named => Ok(named),
     }
-    if let Some(u) = crate::env::udid() {
-        return Ok(Some(u));
-    }
-    let config = crate::config::Config::load().map_err(|e| Fail::not_sent(codes::CONFIG_INVALID, e))?;
-    Ok(config.udid().map(str::to_string))
 }
 
 /// `chosen` where a broken config counts as no choice: the chosen phone of

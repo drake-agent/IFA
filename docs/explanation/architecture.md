@@ -27,11 +27,11 @@ flowchart TD
 
 [`tests/layers.rs`](../../tests/layers.rs) also enforces a strict 10-layer dependency DAG across `src/` (top modules may only depend on lower layers, with zero cycles):
 
-1. **surfaces** — `main`, `cli`, `client`, `daemon`, `mcp`, `script`, `batch`, `human`
+1. **surfaces** — `main`, `cli`, `client`, `daemon`, `mcp`, `script`, `batch`, `human`, `viewer`
 2. **commands** — `registry`
-3. **handlers** — `actions`, `typing`, `dnd`, `listread`, `doctor`, `diagnose`, `devices`, `connect`, `scripts`
+3. **handlers** — `actions`, `typing`, `dnd`, `listread`, `doctor`, `ready`, `diagnose`, `devices`, `connect`, `scripts`
 4. **context** — `ctx`
-5. **streams** — `syslog`, `record`
+5. **streams** — `syslog`, `record`, `view`
 6. **device** — `device`, `video`, `ddi`
 7. **reading** — `ax`, `selector`, `geometry`, `guard`, `keys`
 8. **model** — `model`
@@ -77,7 +77,7 @@ The moment any gesture, button press, or app launch passes the gate, IFA invalid
 
 Opening a CoreDevice tunnel, mounting the Developer Disk Image (DDI), and subscribing to the accessibility service take several seconds. The resident daemon keeps those links warm across CLI and MCP calls.
 
-- **One daemon per UDID:** macOS binds `<state dir>/<udid>.sock` (`0600`); Windows creates named pipe `\\.\pipe\ifa-<udid>` (first-instance only, remote clients rejected).
+- **One daemon per UDID:** macOS binds `<state dir>/<key>.sock` (`0600`, `<key>` = the lower-case UDID); Windows creates named pipe `\\.\pipe\ifa-<key>` (first-instance only, remote clients rejected).
 - **Auto-start and build-stamp replacement:** Clients spawn `ifa daemon --udid <udid>` detached on demand. Every request carries `<crate version>-<exe bytes>-<mtime>`. On mismatch, the daemon returns `daemon_outdated` (`not_sent`) before doing work, and the client transparently stops it and starts the new binary.
 - **Fair serial lock per phone:** Commands to the same phone execute one at a time in arrival order (`ping` bypasses the lock). Background `syslog` captures and MP4 `record` sessions run in separate tasks without blocking interactive commands.
 - **Idle cleanup:** Every 5 seconds (when no command holds the lock), the daemon closes idle touch sessions (`input_idle_secs`, default `120 s`), checks active recordings, and exits cleanly after `max(idle_exit_secs, 30)` seconds (default `1800 s`, paused while a recording is active).

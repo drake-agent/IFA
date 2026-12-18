@@ -121,7 +121,8 @@ all work.
 ## PCAP debugging
 
 Call `adapter.pcap("out.pcap")` (or `handle.pcap(…)`) before opening any
-connections.  The file is a standard libpcap capture
+connections.  It creates a new file and refuses an existing one
+(`AlreadyExists`).  The file is a standard libpcap capture
 and can be opened directly in Wireshark.
 
 ## Retransmission details

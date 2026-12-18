@@ -472,6 +472,32 @@
     }
   },
   {
+    "name": "ifa_record_script",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "start",
+            "stop",
+            "status"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "udid": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
     "name": "ifa_batch",
     "inputSchema": {
       "type": "object",
@@ -481,6 +507,9 @@
           "items": {
             "type": "object"
           }
+        },
+        "check_ready": {
+          "type": "boolean"
         },
         "udid": {
           "type": "string"
@@ -503,6 +532,9 @@
         "args": {
           "type": "object"
         },
+        "check_ready": {
+          "type": "boolean"
+        },
         "udid": {
           "type": "string"
         }
@@ -523,6 +555,9 @@
         },
         "args": {
           "type": "object"
+        },
+        "check_ready": {
+          "type": "boolean"
         },
         "udid": {
           "type": "string"
@@ -554,6 +589,19 @@
         "fix_wifi": {
           "type": "boolean"
         },
+        "udid": {
+          "type": "string"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "ifa_ready",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
         "udid": {
           "type": "string"
         }

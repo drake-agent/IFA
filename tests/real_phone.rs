@@ -63,7 +63,7 @@ fn config_env_t15_prefer_wifi() {
 }
 
 #[test]
-#[ignore = "REAL-PHONE: config-env.md 16 — IFA_PCAP writes a tunnel-*.pcap Wireshark opens"]
+#[ignore = "REAL-PHONE: config-env.md 16 — IFA_PCAP writes a <udid>-tunnel-*.pcap Wireshark opens"]
 fn config_env_t16_pcap() {
     // Real case: IFA_PCAP=<dir> for a daemon that opens one tunnel and reads once.
     let dir = tempfile::tempdir().unwrap();
@@ -72,11 +72,13 @@ fn config_env_t16_pcap() {
     p.stop();
     p.ok(&["read"]);
     p.stop();
+    // A fresh folder: any capture in it is this run's.
+    let prefix = format!("{}-tunnel-", p.udid);
     let pcap = std::fs::read_dir(dir.path())
         .unwrap()
         .filter_map(Result::ok)
-        .find(|e| e.file_name().to_string_lossy().starts_with("tunnel-"))
-        .expect("no tunnel-*.pcap written");
+        .find(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .expect("no <udid>-tunnel-*.pcap written");
     let bytes = std::fs::read(pcap.path()).unwrap();
     let magic = bytes.get(..4).map(|m| u32::from_le_bytes([m[0], m[1], m[2], m[3]]));
     assert!(
@@ -251,4 +253,22 @@ fn dnd_on_status_off() {
     assert_eq!(p.ok(&["dnd", "status"])["on"], true);
     p.ok(&["dnd", "off"]);
     assert_eq!(p.ok(&["dnd", "status"])["on"], false);
+}
+
+#[test]
+#[ignore = "REAL-PHONE: scripting.md check_ready — a locked phone refuses a gated script before its launch"]
+fn ready_gate_refuses_a_locked_phone() {
+    // Real case: a phone with a passcode, locked with `ifa button lock` and left to lock fully.
+    let p = phone();
+    p.ok(&["button", "lock"]);
+    sleep_ms(10_000);
+    let dir = tempfile::tempdir().unwrap();
+    let js = dir.path().join("gated.js");
+    std::fs::write(&js, format!("launch({SETTINGS:?}); return 1")).unwrap();
+    let r = p.run(&["script", js.to_str().unwrap(), "--check-ready"]);
+    assert_eq!(r["error"]["code"], "phone_not_ready", "{r}");
+    assert_eq!(r["outcome"], "not_sent", "{r}");
+    assert!(r["failing"].as_array().is_some_and(|f| f.contains(&serde_json::json!("unlocked"))), "{r}");
+    let check = p.run(&["ready"]);
+    assert_eq!(check["ready"], false, "{check}");
 }

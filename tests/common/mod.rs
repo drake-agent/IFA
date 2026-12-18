@@ -25,6 +25,40 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const UDID: &str = "FAKE-0001";
 
+/// The commands of `ifa --help` in order, then clap's `help`.
+pub const COMMAND_ORDER: &[&str] = &[
+    "devices",
+    "connect",
+    "diagnose",
+    "setup",
+    "doctor",
+    "ready",
+    "read",
+    "find",
+    "tap",
+    "swipe",
+    "pinch",
+    "scroll",
+    "type",
+    "key",
+    "button",
+    "launch",
+    "apps",
+    "screenshot",
+    "record",
+    "view",
+    "record-script",
+    "batch",
+    "script",
+    "run",
+    "scripts",
+    "mcp",
+    "dnd",
+    "syslog",
+    "stop",
+    "help",
+];
+
 /// Held by every sandbox that changes this process's environment.
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -104,8 +138,13 @@ impl Sandbox {
     pub fn config(&self) -> PathBuf {
         self.dir.path().join("c")
     }
+    /// `<state>/<lower-case udid>.<ext>`: the daemon names its files by the
+    /// ASCII-lowercased UDID.
+    pub fn file(&self, udid: &str, ext: &str) -> PathBuf {
+        self.state().join(format!("{}.{ext}", udid.to_ascii_lowercase()))
+    }
     pub fn sock(&self, udid: &str) -> PathBuf {
-        self.state().join(format!("{udid}.sock"))
+        self.file(udid, "sock")
     }
 
     /// `ifa` with the sandbox env, `IFA_UDID` set, English, no stdin.
@@ -146,7 +185,7 @@ impl Sandbox {
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        if self.state().join(format!("{UDID}.pid")).exists() {
+        if self.file(UDID, "pid").exists() {
             self.stop();
         }
     }

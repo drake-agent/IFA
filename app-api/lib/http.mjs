@@ -1,17 +1,21 @@
 import http from 'node:http';
+import { networkInterfaces as osNetworkInterfaces } from 'node:os';
 import { CallQueue } from './queue.mjs';
-import { ConfirmationStore } from './confirmations.mjs';
+import { ConfirmationStore, confirmAndSend } from './confirmations.mjs';
 import { createIfaRunner, validateUdid } from './ifa-runner.mjs';
 import { PauseController } from './pause.mjs';
 import { SomController } from './som-controller.mjs';
 import { FleetManager } from './fleet.mjs';
+import { createRequestAuth } from './http-auth.mjs';
 import { handleFleetRoute } from './http-fleet.mjs';
+import { handleSomRoute } from './http-som.mjs';
 import {
   checkReadOnlyInstruction,
   createCommandFallback,
   validateAnswerAgainstShape,
   validateAnswerShapeSchema,
 } from './fallback.mjs';
+import { env } from './settings.mjs';
 
 const SUPPORTED_APPS = new Set(['coupang', 'toss', 'kakao']);
 const MAX_BODY_BYTES = 64 * 1024;
@@ -118,34 +122,18 @@ export function createAppApiServer(options = {}) {
       visionHandler: defaultVisionHandler,
       ...(options.fleetOptions || {}),
     });
-  const apiToken = options.apiToken !== undefined ? options.apiToken : process.env.APP_API_TOKEN || null;
+  const apiToken = options.apiToken !== undefined ? options.apiToken : env('APP_API_TOKEN');
   // Separate human-approval secret for /confirm so an agent holding only APP_API_TOKEN cannot self-approve sends.
   const confirmToken =
-    options.confirmToken !== undefined ? options.confirmToken : process.env.APP_API_CONFIRM_TOKEN || null;
-
-  function checkAuth(req, res) {
-    if (!apiToken) return true;
-    const header = req.headers.authorization || '';
-    if (header === `Bearer ${apiToken}`) return true;
-    sendJson(res, 401, {
-      error: { code: 'unauthorized', message: 'Missing or invalid Bearer token' },
-    });
-    return false;
-  }
-
-  function checkConfirmAuth(req, res) {
-    if (!confirmToken) return true;
-    const confirmHeader = req.headers['x-confirm-token'] || '';
-    const authHeader = req.headers.authorization || '';
-    if (confirmHeader === confirmToken || authHeader === `Bearer ${confirmToken}`) return true;
-    sendJson(res, 403, {
-      error: {
-        code: 'confirm_token_required',
-        message: 'Confirming a KakaoTalk send requires the separate X-Confirm-Token human approval secret.',
-      },
-    });
-    return false;
-  }
+    options.confirmToken !== undefined ? options.confirmToken : env('APP_API_CONFIRM_TOKEN');
+  const { checkAuth, checkConfirmAuth } = createRequestAuth({
+    apiToken,
+    confirmToken,
+    host: options.host !== undefined ? options.host : env('APP_API_HOST', ''),
+    networkInterfaces: options.networkInterfaces || osNetworkInterfaces,
+    port: () => server.address().port,
+    sendJson,
+  });
 
   async function runRecipeWithFallback({
     app,
@@ -259,8 +247,10 @@ export function createAppApiServer(options = {}) {
     sendJson(res, status, call);
   }
 
-  const server = http.createServer(async (req, res) => {
+  // requireHostHeader: false lets checkAuth answer a missing Host with 403 instead of Node's bare 400.
+  const server = http.createServer({ requireHostHeader: false }, async (req, res) => {
     try {
+      if (!checkAuth(req, res)) return;
       const url = new URL(req.url || '/', 'http://localhost');
       const pathname = url.pathname.replace(/\/+$/, '') || '/';
       const method = (req.method || 'GET').toUpperCase();
@@ -269,8 +259,6 @@ export function createAppApiServer(options = {}) {
         sendJson(res, 200, { ok: true, service: 'ifa-app-api', apps: Array.from(SUPPORTED_APPS) });
         return;
       }
-
-      if (!checkAuth(req, res)) return;
 
       if (method === 'GET' && pathname === '/v1/apps') {
         sendJson(res, 200, {
@@ -375,136 +363,7 @@ export function createAppApiServer(options = {}) {
       }
 
       // ---- Set-of-Mark (SoM) Observe / Act / Wait-Auth ----
-      if (method === 'POST' && pathname === '/v1/som/observe') {
-        const body = await readJsonBody(req);
-        const udid = validateUdid(body.udid);
-        const call = await queue.enqueue(
-          { app: 'som', action: 'observe', udid, waitMs: body.waitMs },
-          () =>
-            somController.observe({
-              udid,
-              som: body.som !== false,
-              ocr: body.ocr === true,
-              icons: body.icons === true,
-              visionMode: body.visionMode || 'auto',
-              includeImage: body.includeImage === true,
-              includeStaticText: body.includeStaticText !== false,
-              maxMarks: body.maxMarks,
-              ttlMs: body.ttlMs,
-              allowWireframeFallback: body.allowWireframeFallback === true,
-            }),
-        );
-        respondCall(res, call);
-        return;
-      }
-
-      if (method === 'POST' && pathname === '/v1/som/tap') {
-        const body = await readJsonBody(req);
-        const udid = validateUdid(body.udid);
-        if (body.target === undefined || body.target === null || body.target === '') {
-          sendJson(res, 400, { error: { code: 'invalid_request', message: '`target` (e.g. "@e4" or "0004") is required' } });
-          return;
-        }
-        let statusOverride = null;
-        const call = await queue.enqueue(
-          { app: 'som', action: 'tap', udid, waitMs: body.waitMs },
-          async () => {
-            const out = await somController.tap({
-              udid,
-              target: body.target,
-              snapshotId: body.snapshotId || null,
-              longMs: body.longMs,
-              observeAfter: body.observeAfter === true,
-              som: body.som !== false,
-              ocr: body.ocr === true,
-              icons: body.icons === true,
-              includeImage: body.includeImage === true,
-              settleMs: body.settleMs ?? 350,
-            });
-            statusOverride = out.statusOverride || null;
-            return out;
-          },
-        );
-        if (statusOverride) {
-          sendJson(res, statusOverride, call);
-        } else {
-          respondCall(res, call);
-        }
-        return;
-      }
-
-      if (method === 'POST' && pathname === '/v1/som/type') {
-        const body = await readJsonBody(req);
-        const udid = validateUdid(body.udid);
-        if (typeof body.text !== 'string') {
-          sendJson(res, 400, { error: { code: 'invalid_request', message: '`text` must be a string' } });
-          return;
-        }
-        let statusOverride = null;
-        const call = await queue.enqueue(
-          { app: 'som', action: 'type', udid, waitMs: body.waitMs },
-          async () => {
-            const out = await somController.type({
-              udid,
-              target: body.target ?? null,
-              snapshotId: body.snapshotId || null,
-              text: body.text,
-              clear: body.clear === true,
-              submit: body.submit === true,
-              observeAfter: body.observeAfter === true,
-              som: body.som !== false,
-              ocr: body.ocr === true,
-              includeImage: body.includeImage === true,
-              settleMs: body.settleMs ?? 300,
-            });
-            statusOverride = out.statusOverride || null;
-            return out;
-          },
-        );
-        if (statusOverride) {
-          sendJson(res, statusOverride, call);
-        } else {
-          respondCall(res, call);
-        }
-        return;
-      }
-
-      if (method === 'POST' && pathname === '/v1/som/scroll') {
-        const body = await readJsonBody(req);
-        const udid = validateUdid(body.udid);
-        const call = await queue.enqueue(
-          { app: 'som', action: 'scroll', udid, waitMs: body.waitMs },
-          () =>
-            somController.scroll({
-              udid,
-              direction: body.direction || 'down',
-              observeAfter: body.observeAfter !== false,
-              som: body.som !== false,
-              ocr: body.ocr === true,
-              includeImage: body.includeImage === true,
-              settleMs: body.settleMs ?? 300,
-            }),
-        );
-        respondCall(res, call);
-        return;
-      }
-
-      if (method === 'POST' && pathname === '/v1/som/wait-auth') {
-        const body = await readJsonBody(req);
-        const udid = validateUdid(body.udid);
-        const call = await queue.enqueue(
-          { app: 'som', action: 'wait_auth', udid, waitMs: body.waitMs ?? 35_000 },
-          () =>
-            somController.waitAuth({
-              udid,
-              timeoutMs: body.timeoutMs ?? 30_000,
-              pollIntervalMs: body.pollIntervalMs ?? 1500,
-              som: body.som !== false,
-              ocr: body.ocr === true,
-              includeImage: body.includeImage === true,
-            }),
-        );
-        respondCall(res, call);
+      if (await handleSomRoute({ method, pathname, req, res, queue, somController, readJsonBody, sendJson, respondCall })) {
         return;
       }
 
@@ -819,40 +678,15 @@ export function createAppApiServer(options = {}) {
           return;
         }
 
-        const claimed = confirmations.claimForConfirm(confirmationId, {
-          approve: body.approve,
-          expectedRoom: body.expectedRoom,
-          expectedMessage: body.expectedMessage,
-        });
-        if (!claimed.ok) {
-          sendJson(res, claimed.status, { error: { code: claimed.code, message: claimed.message } });
-          return;
-        }
-
-        const pending = claimed.item;
-        const pauseCheck = pauseController.assertNotPaused(pending.udid);
-        if (!pauseCheck.ok) {
-          confirmations.markFailed(confirmationId, { code: pauseCheck.code, message: pauseCheck.message });
-          sendJson(res, 409, {
-            state: 'needs_user_control',
-            error: { code: pauseCheck.code, message: pauseCheck.message, pause: pauseCheck.pause },
-          });
-          return;
-        }
-        const call = await queue.enqueue(
-          { app: 'kakao', action: 'send_confirm', udid: pending.udid, waitMs: body.waitMs },
-          async () => {
-            const validNow = confirmations.checkValidBeforeSend(confirmationId);
-            if (!validNow.ok) {
-              return {
-                state: 'failed',
-                path: 'confirmation',
-                confirmation: confirmations.get(confirmationId),
-                error: { code: validNow.code, message: validNow.message },
-              };
-            }
-
-            const executed = await runRecipeWithFallback({
+        const confirmed = await confirmAndSend({
+          store: confirmations,
+          queue,
+          pause: pauseController,
+          confirmationId,
+          approval: { approve: body.approve, expectedRoom: body.expectedRoom, expectedMessage: body.expectedMessage },
+          waitMs: body.waitMs,
+          send: (pending) =>
+            runRecipeWithFallback({
               app: 'kakao',
               action: 'send_confirm',
               recipe: 'kakao-send-confirm',
@@ -864,26 +698,19 @@ export function createAppApiServer(options = {}) {
                 message: pending.message,
                 app: pending.appBundle,
               },
-            });
-            if (executed.state === 'succeeded') {
-              const updated = confirmations.markSent(confirmationId, executed.answer);
-              return {
-                state: 'succeeded',
-                path: 'recipe',
-                confirmation: updated,
-                answer: executed.answer,
-              };
-            }
-            const isUnknown = executed.error?.outcome === 'unknown';
-            const updated = isUnknown
-              ? confirmations.markUnknown(confirmationId, executed.error)
-              : confirmations.markFailed(confirmationId, executed.error);
-            return {
-              ...executed,
-              confirmation: updated,
-            };
-          },
-        );
+            }),
+        });
+        if (confirmed.claim) {
+          const { status, code, message } = confirmed.claim;
+          sendJson(res, status, { error: { code, message } });
+          return;
+        }
+        if (confirmed.pause) {
+          const { code, message, pause } = confirmed.pause;
+          sendJson(res, 409, { state: 'needs_user_control', error: { code, message, pause } });
+          return;
+        }
+        const { call } = confirmed;
         respondCall(res, call);
         return;
       }
