@@ -352,6 +352,8 @@ async fn run(udid: &str) -> Result<(), String> {
 pub(crate) async fn serve_phone(setup: Setup) -> Result<(), String> {
     let Setup { udid, state: dir, drafts, scripts, config, link } = setup;
     let udid = udid.as_str();
+    // A rule whose selector does not parse stops the daemon as a bad file does.
+    crate::rules::Rules::compile(&config.rules).map_err(|e| format!("{}: {e}", Config::path().display()))?;
     let ep = Endpoint::in_dir(&dir, udid);
     let running = || format!("a daemon for {udid} is already running");
     // Held until this daemon is done (its files removed): the lock is the

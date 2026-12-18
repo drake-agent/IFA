@@ -219,8 +219,10 @@ pub async fn run(ctx: &mut Ctx, args: Value) -> Res<Fields> {
     };
     f.insert("screen_changed".into(), screen_changed);
     match failure {
-        // The guard's refusal keeps its own shape (guard.md §1.8).
-        Some(fail) if fail.code == crate::codes::GUARDED_ACTION => Err(fail),
+        // A refusal of the guard or an app rule keeps its own shape (guard.md §1.8).
+        Some(fail) if [crate::codes::GUARDED_ACTION, crate::codes::APP_RULE_REFUSED].contains(&fail.code.as_str()) => {
+            Err(fail)
+        }
         Some(fail) => Err(fail_with(fail, &f)),
         None => Ok(f),
     }

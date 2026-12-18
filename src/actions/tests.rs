@@ -1,6 +1,6 @@
 //! Actions, the gate and typing against the fake phone. Test names carry
 //! the spec file and item they check: `guard` (guard.md through actions
-//! and the gate), `commands` (mcp.md and scripting.md §4, §6), `typing`
+//! and the gate), `rules` (guard.md app rules), `commands` (mcp.md and scripting.md §4, §6), `typing`
 //! (scripting.md §5).
 
 use std::sync::Arc;
@@ -16,6 +16,7 @@ use crate::reply::{Fields, Res};
 
 mod commands;
 mod guard;
+mod rules;
 mod typing;
 
 fn ctx_with(fake: &Fake, config: Config) -> Ctx {

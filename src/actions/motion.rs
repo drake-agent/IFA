@@ -135,15 +135,18 @@ async fn step(ctx: &mut Ctx, screen: &Screen, down: bool) -> Res<Option<Reading>
     Ok(after(ctx, 300, 0, 0).await)
 }
 
-/// A vertical scroll drag. When the guard refuses where it starts (nothing
-/// was sent), the same drag moved up or down is tried; each try is checked
-/// by the guard as usual, and its last refusal is returned.
+/// A vertical scroll drag. When the guard or an app rule refuses where it
+/// starts (nothing was sent), the same drag moved up or down is tried; each
+/// try is checked by the gate as usual, and its last refusal is returned.
 pub(crate) async fn scroll_drag(ctx: &mut Ctx, screen: &Screen, from: (f64, f64), to: (f64, f64), ms: u64) -> Res<()> {
     let on = screen.canvas(Space::Screen);
     let mut refused = None;
     for (from, to) in crate::geometry::scroll_shifts(from, to, screen.height) {
         match ctx.session.press(Gesture::Drag { on: on.clone(), from, to, duration_ms: ms, flick: false }).await {
-            Err(f) if f.code == crate::codes::GUARDED_ACTION && f.outcome == crate::reply::Outcome::NotSent => {
+            Err(f)
+                if [crate::codes::GUARDED_ACTION, crate::codes::APP_RULE_REFUSED].contains(&f.code.as_str())
+                    && f.outcome == crate::reply::Outcome::NotSent =>
+            {
                 refused = Some(f)
             }
             done => return done,

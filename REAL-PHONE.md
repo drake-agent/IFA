@@ -9,7 +9,7 @@ IFA_REAL_UDID=<udid> cargo test -- --ignored --test-threads=1
 
 `IFA_REAL_UDID` names the phone (`ifa devices` lists it). Each check drives the `ifa` binary against it and fails at
 once, saying why, when the variable is unset or `ifa devices` does not list that phone as ready. One file at a time:
-`cargo test --test real_phone` (daemon, environment, guard, media, syslog, DND), `--test real_phone_reading` (reading,
+`cargo test --test real_phone` (daemon, environment, guard, app rules, media, syslog, DND), `--test real_phone_reading` (reading,
 axauditd restart, list stride), `--test real_phone_input` (gestures, stall, Wi-Fi input, sleep, a flow recorded by hand).
 
 Every check refuses to start while the phone's usual daemon is running (stop it yourself with
@@ -47,3 +47,4 @@ Duo's inner display in landscape; `device_protocol_t28_sleep_rebuilds_without_re
 | `ifa dnd on/status/off` through Control Center | `dnd_on_status_off` | mcp.md ifa_dnd |
 | On a banking app: read and vertical scroll work; `송금`, a keypad digit, `확인` are refused | `guard_t35_banking_app` | guard.md 35 |
 | `ifa record-script` while a person taps Settings › 일반 › 정보 by hand (Korean phone; the test waits up to 120 s), then `ifa run` of the saved script ends on 정보 | `scripting_s1_7_record_by_hand_and_replay` | scripting.md §1.7 |
+| In Notes with `deny = ["Delete"]`: Delete on a note the test made is refused, the note stays; the test then deletes it without the rule | `guard_t41_app_rule_refuses_delete` | guard.md 41 |

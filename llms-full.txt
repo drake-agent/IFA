@@ -894,7 +894,7 @@ flowchart TD
 4. **context** — `ctx`
 5. **streams** — `syslog`, `record`, `view`
 6. **device** — `device`, `video`, `ddi`
-7. **reading** — `ax`, `selector`, `geometry`, `guard`, `keys`
+7. **reading** — `ax`, `selector`, `geometry`, `guard`, `rules`, `keys`
 8. **model** — `model`
 9. **transport** — `usbmux`, `route`, `addr`, `wireless`
 10. **base** — `build`, `reply`, `codes`, `config`, `env`, `log`, `paths`, `i18n`, `events`, `clock`
