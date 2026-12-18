@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::config::{AppRule, RuleEntry, RuleMode};
-use crate::guard::{around, hits, is_control, is_submit_key, names, pressed};
+use crate::guard::{around, hits, is_control, is_submit_key, is_system_keyboard_key, names, pressed};
 use crate::i18n::t;
 use crate::model::tree::{Element, Screen, brief};
 use crate::reply::Fail;
@@ -21,7 +21,7 @@ use crate::selector::Selector;
 
 /// One `deny` or `allow` entry, ready to match.
 #[derive(Debug, Clone)]
-pub enum Entry {
+pub(crate) enum Entry {
     /// The word as written and squashed (empty never matches).
     Word {
         raw: String,
@@ -51,20 +51,20 @@ impl Entry {
     }
 
     /// An empty word: it can never match.
-    pub fn is_empty_word(&self) -> bool {
+    pub(crate) fn is_empty_word(&self) -> bool {
         matches!(self, Entry::Word { norm, .. } if norm.is_empty())
     }
 }
 
 /// One rule, compiled. `index` is its place among the `[[rules]]`.
 #[derive(Debug, Clone)]
-pub struct Rule {
-    pub index: usize,
+pub(crate) struct Rule {
+    pub(crate) index: usize,
     /// The bundle id as written (trimmed), or `*`.
-    pub app: String,
-    pub deny: Vec<Entry>,
-    pub allow: Option<Vec<Entry>>,
-    pub read_only: bool,
+    pub(crate) app: String,
+    pub(crate) deny: Vec<Entry>,
+    pub(crate) allow: Option<Vec<Entry>>,
+    pub(crate) read_only: bool,
 }
 
 impl Rule {
@@ -77,19 +77,19 @@ impl Rule {
     }
 
     /// Whether a selector here needs identifiers (a full reading).
-    pub fn needs_ids(&self) -> bool {
+    pub(crate) fn needs_ids(&self) -> bool {
         self.entries().any(Entry::needs_ids)
     }
 
     /// Why this rule can never refuse anything, if it cannot.
-    pub fn never_matches(&self) -> Option<&'static str> {
+    pub(crate) fn never_matches(&self) -> Option<&'static str> {
         let deny_works = self.deny.iter().any(|e| !e.is_empty_word());
         (!deny_works && self.allow.is_none() && !self.read_only)
             .then_some("it has no deny entry that can match, no allow and no mode, so it never refuses anything")
     }
 
     /// How doctor and refusals show it.
-    pub fn summary(&self) -> Value {
+    pub(crate) fn summary(&self) -> Value {
         let list = |es: &[Entry]| es.iter().map(Entry::describe).collect::<Vec<_>>();
         let mut m = serde_json::Map::new();
         m.insert("index".into(), json!(self.index));
@@ -109,12 +109,12 @@ impl Rule {
 
 /// The loaded rules.
 #[derive(Debug, Clone, Default)]
-pub struct Rules(pub Vec<Rule>);
+pub(crate) struct Rules(pub(crate) Vec<Rule>);
 
 impl Rules {
     /// Compile the config's rules; a selector that does not parse is an
     /// error naming the rule.
-    pub fn compile(rules: &[AppRule]) -> Result<Rules, String> {
+    pub(crate) fn compile(rules: &[AppRule]) -> Result<Rules, String> {
         let entries = |i: usize, key: &str, es: &[RuleEntry]| -> Result<Vec<Entry>, String> {
             es.iter()
                 .enumerate()
@@ -143,13 +143,13 @@ impl Rules {
         Ok(Rules(out))
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
     /// The rules for the app in front. Not knowing which app that is
     /// refuses, while any rule is loaded.
-    pub fn for_app(&self, app: Option<&str>) -> Result<Applied<'_>, Fail> {
+    pub(crate) fn for_app(&self, app: Option<&str>) -> Result<Applied<'_>, Fail> {
         let Some(app) = app else {
             return Err(refusal(None, "", "it cannot tell which app is in front".into(), None));
         };
@@ -158,18 +158,18 @@ impl Rules {
 }
 
 /// The rules that apply to one app.
-pub struct Applied<'a> {
-    pub app: String,
+pub(crate) struct Applied<'a> {
+    pub(crate) app: String,
     rules: Vec<&'a Rule>,
 }
 
 impl Applied<'_> {
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.rules.is_empty()
     }
 
     /// Whether a selector here needs identifiers (a full reading).
-    pub fn needs_ids(&self) -> bool {
+    pub(crate) fn needs_ids(&self) -> bool {
         self.rules.iter().any(|r| r.needs_ids())
     }
 
@@ -186,7 +186,7 @@ impl Applied<'_> {
     }
 
     /// A double tap: its second touch cannot be judged.
-    pub fn check_double(&self) -> Result<(), Fail> {
+    pub(crate) fn check_double(&self) -> Result<(), Fail> {
         self.check_read_only()?;
         match self.rules.first() {
             Some(r) => Err(self.refuse(r, "a double tap (its second touch cannot be checked)".into(), None)),
@@ -217,9 +217,9 @@ impl Applied<'_> {
 
     /// A touch at the panel point (x, y), at each point the rounding could
     /// move it to: what it presses is checked against `deny`, the control
-    /// it presses against `allow`, a keyboard key as typing into the
-    /// focused field, and a submit key as Return.
-    pub fn check_touch(&self, screen: &Screen, x: f64, y: f64) -> Result<(), Fail> {
+    /// it presses against `allow`, a key of the system keyboard as typing
+    /// into the focused field, and a submit key as Return.
+    pub(crate) fn check_touch(&self, screen: &Screen, x: f64, y: f64) -> Result<(), Fail> {
         self.check_read_only()?;
         for (x, y) in around(screen, (x, y)) {
             let pressed = pressed(screen, x, y);
@@ -229,7 +229,7 @@ impl Applied<'_> {
                     self.check_denied_on_screen(screen)?;
                 }
             }
-            if pressed.iter().any(|e| e.role == "key") {
+            if pressed.iter().any(|e| is_system_keyboard_key(screen, e)) {
                 self.check_typing(screen)?;
                 continue;
             }
@@ -242,7 +242,7 @@ impl Applied<'_> {
     /// A drag from `from` to `to` (panel points). One that presses what it
     /// starts on is a touch there; any other is refused when it starts on
     /// a denied element.
-    pub fn check_drag(&self, screen: &Screen, from: (f64, f64), to: (f64, f64)) -> Result<(), Fail> {
+    pub(crate) fn check_drag(&self, screen: &Screen, from: (f64, f64), to: (f64, f64)) -> Result<(), Fail> {
         self.check_read_only()?;
         if crate::guard::drag_presses(screen, from, to) {
             return self.check_touch(screen, from.0, from.1);
@@ -260,7 +260,7 @@ impl Applied<'_> {
     /// Keys or text go to the focused field: it must not be denied, and
     /// must be allowed where `allow` is set. With no focused field shown
     /// there is nothing to judge, so a rule with entries refuses.
-    pub fn check_typing(&self, screen: &Screen) -> Result<(), Fail> {
+    pub(crate) fn check_typing(&self, screen: &Screen) -> Result<(), Fail> {
         self.check_read_only()?;
         let focused = screen.elements.iter().find(|e| e.focused && e.on_screen);
         for r in &self.rules {
@@ -276,7 +276,7 @@ impl Applied<'_> {
 
     /// Return, Enter or Space: as typing, and not while a denied control
     /// is on screen (Return may press it).
-    pub fn check_submit(&self, screen: &Screen) -> Result<(), Fail> {
+    pub(crate) fn check_submit(&self, screen: &Screen) -> Result<(), Fail> {
         self.check_typing(screen)?;
         self.check_denied_on_screen(screen)
     }
@@ -301,7 +301,7 @@ fn norm(s: &str) -> String {
 
 /// Refused because the rules cannot be judged (an unreadable screen, an
 /// aim off the reading, rules that failed to load).
-pub fn cannot_judge(why: &str) -> Fail {
+pub(crate) fn cannot_judge(why: &str) -> Fail {
     refusal(None, "", why.to_string(), None)
 }
 

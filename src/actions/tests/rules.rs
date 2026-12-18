@@ -253,6 +253,7 @@ async fn rules_typing_and_return_judge_the_focused_field() {
     assert_eq!(fake.with(|s| s.key_presses.len()), 0);
     // A key tapped on the on-screen keyboard types into the focused field too.
     s.elements.push(el("k", "key", Some("a"), (0.0, 600.0, 40.0, 40.0)));
+    s.elements.push(el("r", "key", Some("return"), (300.0, 600.0, 100.0, 40.0)));
     let fake = Fake::showing(s.clone());
     let mut c = ctx_with(&fake, deny_delete(NOTES));
     actions::tap(&mut c, json!({"target": "label=a role=key", "no_wait": true})).await.unwrap();
@@ -264,6 +265,45 @@ async fn rules_typing_and_return_judge_the_focused_field() {
         assert_eq!(e.extra["label"], "검색", "{rule}");
         assert!(fake.gestures().is_empty(), "{rule}");
     }
+}
+
+/// A calculator's keypad: `key` elements, no system keyboard.
+fn calculator() -> Screen {
+    let mut one = el("1", "key", Some("1"), (0.0, 400.0, 100.0, 90.0));
+    one.identifier = Some("One".into());
+    let mut two = el("2", "key", Some("2"), (100.0, 400.0, 100.0, 90.0));
+    two.identifier = Some("Two".into());
+    let mut s = screen("Calculator", 400.0, 800.0, vec![one, two]);
+    s.apps[0].bundle_id = Some(NOTES.into());
+    s
+}
+
+#[tokio::test(start_paused = true)]
+async fn rules_app_keys_are_judged_as_controls_and_system_keys_as_typing() {
+    // Real case: Calculator's digit buttons carry the keyboard-key trait, so
+    // the phone reports them as `key` with no text field focused.
+    let allow_one = || rules(&format!("[[rules]]\napp = \"{NOTES}\"\nallow = [{{ identifier = \"One\" }}]\n"));
+    let fake = Fake::showing(calculator());
+    let mut c = ctx_with(&fake, allow_one());
+    actions::tap(&mut c, json!({"target": "id=One", "no_wait": true})).await.unwrap();
+    assert_eq!(fake.gestures().len(), 1);
+    let e = refused(actions::tap(&mut c, json!({"target": "id=Two"})).await);
+    assert!(e.message.contains("not in its allow list"), "{}", e.message);
+    assert_eq!(fake.gestures().len(), 1);
+    // A deny-only rule leaves the keypad alone.
+    let fake = Fake::showing(calculator());
+    let mut c = ctx_with(&fake, deny_delete(NOTES));
+    actions::tap(&mut c, json!({"target": "id=Two", "no_wait": true})).await.unwrap();
+    assert_eq!(fake.gestures().len(), 1);
+    // The system keyboard (its Return key shows) with no focused field: what
+    // a key types into is unknown, so it is refused.
+    let mut s = calculator();
+    s.elements.push(el("r", "key", Some("return"), (300.0, 700.0, 100.0, 90.0)));
+    let fake = Fake::showing(s);
+    let mut c = ctx_with(&fake, allow_one());
+    let e = refused(actions::tap(&mut c, json!({"target": "id=One"})).await);
+    assert!(e.message.contains("no focused field"), "{}", e.message);
+    assert!(fake.gestures().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -290,6 +330,9 @@ impl crate::script::Calls for Direct<'_> {
         Value::Null
     }
     async fn reset(&mut self, _reason: &str) {}
+    async fn ready(&mut self, _deadline: tokio::time::Instant) -> crate::reply::Fields {
+        unreachable!("these runs never ask for the readiness check")
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -608,6 +608,13 @@ pub(crate) fn is_submit_key(el: &Element) -> bool {
     el.role == "key" && el.label.as_deref().is_some_and(|l| SUBMIT_KEYS.contains(&squash(l).as_str()))
 }
 
+/// A key of the system's on-screen keyboard, which types into the focused
+/// field: a `key` shown beside the keyboard's submit key (Return, Go, …).
+/// An app's own keys (a calculator's digits) come with no submit key.
+pub(crate) fn is_system_keyboard_key(screen: &Screen, el: &Element) -> bool {
+    el.role == "key" && screen.elements.iter().any(|e| e.on_screen && is_submit_key(e))
+}
+
 /// What a touch at (x, y) presses, smallest first: the smallest element
 /// under the point and every control around it.
 pub(crate) fn pressed(screen: &Screen, x: f64, y: f64) -> Vec<&Element> {
