@@ -226,4 +226,4 @@ never hold pairing records or request payloads (only command names, UDIDs, outco
 14. `IFA_TODAY=2026-01-31` → batch date substitution uses 2026-01-31.
 15. REAL-PHONE: `IFA_PREFER=wifi` with USB and Wi-Fi both available → `ifa debug status` shows a Wi-Fi connection.
 16. REAL-PHONE: `IFA_PCAP=<dir>` → a `<udid>-tunnel-*.pcap` file that Wireshark opens.
-17. `[[rules]]\napp = ""\n` or `[[rules]]\napp = "x"\ncolor = 1\n` → config error naming the path; `[[rules]]\napp = "x"\ndeny = [{ label_regex = "(" }]\n` → the daemon does not start.
+17. `[[rules]]\napp = ""\n` or `[[rules]]\napp = "x"\ncolor = 1\n` → config error naming the path; `[[rules]]\napp = "x"\ndeny = [{ label_regex = "(" }]\n` → the daemon does not start, and `ifa doctor` reports a failing `app_rules` check naming the file and `rules[0].deny[0]` without starting it.

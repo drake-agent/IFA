@@ -261,7 +261,7 @@ identifiers makes the gate read the screen with identifiers; a reading without t
 | Any judged input, app read-only | Always: `the app is read-only` |
 | Double tap | Any rule applies (its second touch cannot be judged) |
 | Tap / long press / each pinch finger | At any of the 9 rounding points (§1.5): an element it presses matches `deny`; or, with `allow` set, the control it presses (the innermost control, else the smallest element) does not match `allow`; or it presses a submit key while a denied control is on screen |
-| Keyboard key tapped on screen (role `key`) | `deny` on the key itself, then as `ifa key` below (judged on the focused field, not the key) |
+| Key of the system keyboard tapped on screen (role `key`, with the keyboard's submit key on screen) | `deny` on the key itself, then as `ifa key` below (judged on the focused field, not the key). An app's own `key` (a calculator digit, no submit key on screen) is judged as a tap |
 | Drag that presses what it starts on (§1.6) | As a tap at its start |
 | Any other drag | The element or a control at its start matches `deny`. `allow` is not checked |
 | `ifa key`, `ifa type` | The focused field matches `deny`, or does not match `allow`. With no focused field shown, a rule with `deny` or `allow` refuses |
@@ -306,7 +306,8 @@ an aim on another display, a reading without the identifiers a selector needs, a
 **Loading.** A rule of the wrong shape (unknown key, empty `app`, wrong type, a mode other than `read-only`) fails
 config loading with `<config path>: <reason>`. A selector that does not parse fails daemon start with
 `<config path>: rules[<i>].deny[<j>]: <reason>`. `ifa doctor` lists the loaded rules in its `app_rules` check and
-warns about rules that can never refuse anything.
+warns about rules that can never refuse anything; it reads the file itself first, so a file the daemon cannot start
+with shows as a failing, required `app_rules` check without a daemon.
 
 ---
 
@@ -463,3 +464,5 @@ Guard unit behaviour: every test in `src/guard/tests.rs` passes. Then:
 40. `[[rules]]` with an unknown key, an empty `app` or `mode = "rw"` → config load fails with the path; a selector
     that does not parse → the daemon does not start, doctor shows `app_rules` failing.
 41. REAL-PHONE: in Notes, with `deny = ["Delete"]`, tapping Delete on a note the test made → refused, the note stays.
+42. `allow = [{ identifier = "One" }]` in a calculator whose digits are role `key` (no keyboard submit key, no
+    focused field) → `One` sent, `Two` refused. A system keyboard key there with no focused field → refused.

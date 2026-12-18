@@ -237,6 +237,30 @@ fn config_invalid_daemon_never_comes_up() {
     assert!(text.contains(&format!("ifa daemon: {}", sb.config().join("config.toml").display())), "{text}");
 }
 
+/// config-env.md 17: a rule whose selector does not parse stops the daemon
+/// before it binds, and `ifa doctor` names the file and the rule itself.
+#[test]
+fn broken_rule_selector_doctor_reports_it_without_a_daemon() {
+    // Real case: a person writes `label_regex = "("` in config.toml and runs `ifa doctor` to see why commands fail.
+    let sb = Sandbox::new();
+    let path = sb.config().join("config.toml");
+    std::fs::write(&path, "[[rules]]\napp = \"com.example.notes\"\ndeny = [{ label_regex = \"(\" }]\n").unwrap();
+    let o = sb.run(&["doctor", "--no-touch-test"]);
+    let v = json_out(&o);
+    assert_eq!((&v["ready"], &v["failing"]), (&json!(false), &json!(["app_rules"])), "{v}");
+    let check = &v["checks"][0];
+    assert_eq!((&check["check"], &check["status"]), (&json!("app_rules"), &json!("fail")), "{v}");
+    let detail = check["detail"].as_str().unwrap();
+    assert!(detail.contains(&path.display().to_string()) && detail.contains("rules[0].deny[0]"), "{detail}");
+    assert!(!sb.sock(UDID).exists() && !sb.file(UDID, "log").exists(), "doctor dialed the daemon");
+
+    let o = sb.run(&["apps"]);
+    assert_eq!(json_out(&o)["error"]["code"], "daemon_unreachable");
+    let log = std::fs::read_to_string(sb.file(UDID, "log")).unwrap();
+    assert!(log.contains("rules[0].deny[0]"), "{log}");
+    assert!(!sb.sock(UDID).exists());
+}
+
 /// config-env.md 7: everything under the sandbox folders.
 #[test]
 fn state_and_config_dirs_are_honoured() {

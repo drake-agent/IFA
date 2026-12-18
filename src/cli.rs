@@ -156,6 +156,11 @@ async fn send(flag: Option<&str>, command: &Command) -> Value {
         Some(Err(f)) => return fail_json(&f),
         None => return fail_json(&Fail::invalid(format!("`{}` is not a phone command", command.name()))),
     };
+    if cmd == "doctor"
+        && let Some(f) = crate::doctor::config_failure(&udid)
+    {
+        return local(Ok(f));
+    }
     crate::client::forward(&udid, &cmd, args, process_start()).await
 }
 
