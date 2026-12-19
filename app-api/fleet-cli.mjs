@@ -2,6 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { createIfaRunner } from './lib/ifa-runner.mjs';
 import { FleetManager } from './lib/fleet.mjs';
+import { PauseController } from './lib/pause.mjs';
 import { SomController } from './lib/som-controller.mjs';
 import { env, LIMITS } from './lib/settings.mjs';
 
@@ -235,9 +236,13 @@ async function main() {
   // so local CLI never clobbers a live app-api/server.mjs sharing the same state dir.
   const isReadOnly = cmd === 'status' || cmd === 'logs';
   const runner = createIfaRunner();
-  const somController = new SomController({ runner });
+  // One PauseController for both: FleetManager restores paused phones from the state dir into it,
+  // and SomController must see those pauses before any tap/type/scroll.
+  const pauseController = new PauseController();
+  const somController = new SomController({ runner, pauseController });
   const fleet = new FleetManager({
     runner,
+    pauseController,
     somController,
     enforceProcessLock: !isReadOnly,
     autoStartWorkers: !isReadOnly,

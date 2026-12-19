@@ -252,6 +252,121 @@ test('toss-accounts is strictly read-only and toss-transactions fails cleanly if
   assert.equal(tx.outputs.count, 2);
 });
 
+function tossScrollFixture({ page2Same = false } = {}) {
+  const page1 = makeReading([
+    { id: 'd1', role: 'text', label: '12월 5일', frame: { x: 16, y: 160, w: 120, h: 20 } },
+    { id: 't1', role: 'cell', label: '스타벅스, -5,600원', frame: { x: 16, y: 200, w: 358, h: 56 } },
+    { id: 't2', role: 'cell', label: '이마트, -32,000원', frame: { x: 16, y: 300, w: 358, h: 56 } },
+    { id: 't3', role: 'cell', label: '김밥천국, -8,000원', frame: { x: 16, y: 600, w: 358, h: 56 } },
+    { id: 't4', role: 'cell', label: '교보문고, -15,000원', frame: { x: 16, y: 700, w: 358, h: 56 } },
+  ]);
+  // After a short scroll the 12월 5일 header is gone but its last two rows are still on screen.
+  const page2 = makeReading([
+    { id: 't3', role: 'cell', label: '김밥천국, -8,000원', frame: { x: 16, y: 300, w: 358, h: 56 } },
+    { id: 't4', role: 'cell', label: '교보문고, -15,000원', frame: { x: 16, y: 400, w: 358, h: 56 } },
+    { id: 'd2', role: 'text', label: '12월 4일', frame: { x: 16, y: 480, w: 120, h: 20 } },
+    { id: 't5', role: 'cell', label: 'GS25, -3,200원', frame: { x: 16, y: 520, w: 358, h: 56 } },
+    { id: 't6', role: 'cell', label: 'GS25, -3,200원', frame: { x: 16, y: 600, w: 358, h: 56 } },
+  ]);
+  const home = makeReading([
+    { id: 'c1', role: 'cell', label: '이번 달 쓴 금액 320,000원', frame: { x: 16, y: 400, w: 358, h: 64 } },
+  ]);
+  let state = 'home';
+  let scrollCalls = 0;
+  const phone = {
+    currentScreen: () => ({ home, page1, page2: page2Same ? page1 : page2 })[state],
+    onTap() {
+      state = 'page1';
+    },
+    onScroll() {
+      scrollCalls += 1;
+      if (page2Same) return true; // screen reported changed but nothing moved
+      if (state === 'page1') {
+        state = 'page2';
+        return true;
+      }
+      return false;
+    },
+  };
+  return { phone, scrollCalls: () => scrollCalls };
+}
+
+// JSON round-trip: recipe objects come from the vm realm, so strict deepEqual sees other prototypes.
+const plain = (x) => JSON.parse(JSON.stringify(x));
+const pick = (tx) => plain(tx.transactions.map((t) => ({ date: t.date, rawLabel: t.rawLabel })));
+
+test('toss-transactions keeps rows still visible after a scroll once and keeps distinct identical purchases', () => {
+  const { phone } = tossScrollFixture();
+  const { outputs, calls } = runRecipeMock('toss-transactions', { maxScrolls: 3 }, phone);
+  assert.equal(outputs.count, 6);
+  assert.deepEqual(pick(outputs), [
+    { date: '12월 5일', rawLabel: '스타벅스, -5,600원' },
+    { date: '12월 5일', rawLabel: '이마트, -32,000원' },
+    { date: '12월 5일', rawLabel: '김밥천국, -8,000원' },
+    { date: '12월 5일', rawLabel: '교보문고, -15,000원' },
+    { date: '12월 4일', rawLabel: 'GS25, -3,200원' },
+    { date: '12월 4일', rawLabel: 'GS25, -3,200원' },
+  ]);
+  assert.equal(calls.filter((c) => c.cmd === 'tap' || c.cmd === 'type').length, 1);
+});
+
+test('toss-transactions limit counts only distinct purchases across pages', () => {
+  const { phone } = tossScrollFixture();
+  const { outputs } = runRecipeMock('toss-transactions', { maxScrolls: 3, limit: 5 }, phone);
+  assert.equal(outputs.count, 5);
+  const last = outputs.transactions[4];
+  assert.equal(last.date, '12월 4일');
+  assert.equal(last.rawLabel, 'GS25, -3,200원');
+  assert.equal(last.amount, -3200);
+});
+
+test('toss-transactions adds nothing when a scroll reports a change but shows the same page', () => {
+  const { phone, scrollCalls } = tossScrollFixture({ page2Same: true });
+  const { outputs } = runRecipeMock('toss-transactions', { maxScrolls: 3 }, phone);
+  assert.equal(outputs.count, 4);
+  assert.deepEqual(
+    plain(outputs.transactions.map((t) => t.rawLabel)),
+    ['스타벅스, -5,600원', '이마트, -32,000원', '김밥천국, -8,000원', '교보문고, -15,000원'],
+  );
+  assert.ok(outputs.scrolls <= 3);
+  assert.ok(scrollCalls() <= 3);
+});
+
+test('toss-transactions keeps a new identical purchase that lands next to the overlap (scroll distance breaks the tie)', () => {
+  const home = makeReading([
+    { id: 'c1', role: 'cell', label: '이번 달 쓴 금액 320,000원', frame: { x: 16, y: 400, w: 358, h: 64 } },
+  ]);
+  const page1 = makeReading([
+    { id: 'd1', role: 'text', label: '12월 4일', frame: { x: 16, y: 150, w: 120, h: 20 } },
+    { id: 't1', role: 'cell', label: '이마트, -32,000원', frame: { x: 16, y: 190, w: 358, h: 56 } },
+    { id: 't2', role: 'cell', label: 'GS25, -3,200원', frame: { x: 16, y: 390, w: 358, h: 56 } },
+    { id: 't3', role: 'cell', label: 'GS25, -3,200원', frame: { x: 16, y: 590, w: 358, h: 56 } },
+  ]);
+  // Moved up 300px (~0.36h): only the GS25 at 590 is still visible; the one at 490 is a third purchase.
+  const page2 = makeReading([
+    { id: 't3', role: 'cell', label: 'GS25, -3,200원', frame: { x: 16, y: 290, w: 358, h: 56 } },
+    { id: 't4', role: 'cell', label: 'GS25, -3,200원', frame: { x: 16, y: 490, w: 358, h: 56 } },
+    { id: 't5', role: 'cell', label: '교보문고, -15,000원', frame: { x: 16, y: 690, w: 358, h: 56 } },
+  ]);
+  let state = 'home';
+  const phone = {
+    currentScreen: () => ({ home, page1, page2 })[state],
+    onTap() {
+      state = 'page1';
+    },
+    onScroll() {
+      if (state !== 'page1') return false;
+      state = 'page2';
+      return true;
+    },
+  };
+  const { outputs } = runRecipeMock('toss-transactions', { maxScrolls: 3 }, phone);
+  assert.deepEqual(
+    plain(outputs.transactions.map((t) => `${t.date} ${t.rawLabel}`)),
+    ['12월 4일 이마트, -32,000원', '12월 4일 GS25, -3,200원', '12월 4일 GS25, -3,200원', '12월 4일 GS25, -3,200원', '12월 4일 교보문고, -15,000원'],
+  );
+});
+
 test('kakao-send-prepare and kakao-send-confirm enforce exact room matching (never partial match)', () => {
   const wrongRoomScreen = makeReading([
     { id: 'h1', role: 'header', label: '엄마 모임 4', frame: { x: 120, y: 54, w: 150, h: 28 } },
