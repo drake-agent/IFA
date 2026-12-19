@@ -6,6 +6,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { FleetManager } from '../lib/fleet.mjs';
+import { PauseController } from '../lib/pause.mjs';
+import { SomController } from '../lib/som-controller.mjs';
 import { JOB_TRANSITIONS, TERMINAL, setJobState } from '../lib/fleet-job-state.mjs';
 import { createAppApiServer } from '../lib/http.mjs';
 import { createAppApiMcpHandler } from '../lib/mcp.mjs';
@@ -844,6 +846,161 @@ test('fleet job state is only written by setJobState and no cancelled state rema
     const writes = src.split('\n').filter((line) => /\.state\s*=[^=]/.test(line));
     const allowed = name === 'fleet-job-state.mjs' ? ['  job.state = next;'] : [];
     assert.deepEqual(writes, allowed, `${name} writes job state outside setJobState`);
+  }
+});
+
+function makeSomFleet(dir, runner, somStore) {
+  const pauseController = new PauseController();
+  const somController = new SomController({ runner, pauseController, ...(somStore ? { somStore } : {}) });
+  const fleet = new FleetManager({ runner, stateDir: dir, captureScreenshotOnStuck: false, pauseController, somController });
+  fleet.registerDevice({ udid: 'IPHONE-SOM', alias: 'som-01', ready: true });
+  return fleet;
+}
+
+function rejectsPlainRetry(fleet) {
+  assert.throws(
+    () => fleet.resumeDevice('som-01', { action: 'retry' }),
+    (err) => err.code === 'unknown_outcome_confirmation_required',
+  );
+}
+
+test('SoM type with runner outcome=unknown pauses outcome-unknown and needs confirmUnknown to retry', async () => {
+  const dir = makeTempDir();
+  try {
+    let typeCalls = 0;
+    const runner = {
+      async typeText() {
+        typeCalls += 1;
+        if (typeCalls === 1) {
+          return { ok: false, outcome: 'unknown', error: { code: 'type_not_verified', message: 'field not readable' } };
+        }
+        return { ok: true, outcome: 'done', value_changed: true };
+      },
+    };
+    const fleet = makeSomFleet(dir, runner);
+    const job = fleet.enqueue({
+      device: 'som-01',
+      workflow: { name: 'som-type', steps: [{ id: 't', kind: 'som', action: 'type', text: 'hello', submit: true }] },
+    });
+    const stuck = await fleet.waitForJob(job.jobId);
+    assert.equal(stuck.state, 'paused_stuck');
+    assert.equal(stuck.stuckOutcomeUnknown, true);
+    assert.equal(stuck.error.outcomeUnknown, true);
+    assert.equal(stuck.error.code, 'type_not_verified');
+
+    rejectsPlainRetry(fleet);
+    assert.equal(typeCalls, 1);
+
+    fleet.resumeDevice('som-01', { action: 'retry', confirmUnknown: true });
+    const done = await fleet.waitForJob(job.jobId);
+    assert.equal(done.state, 'done');
+    assert.equal(typeCalls, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SoM type whose focus tap returns outcome=unknown pauses outcome-unknown and never types', async () => {
+  const dir = makeTempDir();
+  try {
+    let typeCalls = 0;
+    const mark = { ref: '@e1', label: 'Message', guarded: false, center: { x: 10, y: 20 } };
+    const somStore = {
+      resolveTarget: () => ({ ok: true, mark }),
+      invalidate() {},
+    };
+    const runner = {
+      async tapPoint() {
+        return { ok: false, outcome: 'unknown', error: { code: 'tap_not_verified', message: 'tap not confirmed' } };
+      },
+      async typeText() {
+        typeCalls += 1;
+        return { ok: true, outcome: 'done' };
+      },
+    };
+    const fleet = makeSomFleet(dir, runner, somStore);
+    const job = fleet.enqueue({
+      device: 'som-01',
+      workflow: {
+        name: 'som-focus-type',
+        steps: [{ id: 't', kind: 'som', action: 'type', target: '@e1', text: 'hello', submit: true }],
+      },
+    });
+    const stuck = await fleet.waitForJob(job.jobId);
+    assert.equal(stuck.state, 'paused_stuck');
+    assert.equal(stuck.stuckOutcomeUnknown, true);
+    rejectsPlainRetry(fleet);
+    assert.equal(typeCalls, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SoM scroll with runner outcome=unknown pauses outcome-unknown; not_sent or missing outcome still allows plain retry', async () => {
+  const dir = makeTempDir();
+  try {
+    let scrollResult = { ok: false, outcome: 'unknown', error: { code: 'scroll_failed', message: 'no reply' } };
+    const runner = {
+      async scroll() {
+        return scrollResult;
+      },
+    };
+    const fleet = makeSomFleet(dir, runner);
+    const steps = [{ id: 's', kind: 'som', action: 'scroll', observeAfter: false }];
+
+    const j1 = fleet.enqueue({ device: 'som-01', workflow: { name: 'som-scroll-unknown', steps } });
+    const s1 = await fleet.waitForJob(j1.jobId);
+    assert.equal(s1.state, 'paused_stuck');
+    assert.equal(s1.stuckOutcomeUnknown, true);
+    rejectsPlainRetry(fleet);
+    fleet.resumeDevice('som-01', { action: 'abort' });
+
+    for (const failure of [
+      { ok: false, outcome: 'not_sent', error: { code: 'scroll_failed', message: 'daemon down' } },
+      { ok: false, error: { code: 'scroll_failed', message: 'daemon down' } },
+    ]) {
+      scrollResult = failure;
+      const job = fleet.enqueue({ device: 'som-01', workflow: { name: 'som-scroll-not-sent', steps } });
+      const stuck = await fleet.waitForJob(job.jobId);
+      assert.equal(stuck.state, 'paused_stuck');
+      assert.equal(stuck.stuckOutcomeUnknown, false);
+      scrollResult = { ok: true, outcome: 'done' };
+      fleet.resumeDevice('som-01', { action: 'retry' });
+      const done = await fleet.waitForJob(job.jobId);
+      assert.equal(done.state, 'done');
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SoM type failure with outcome=not_sent pauses without outcome-unknown and accepts plain retry', async () => {
+  const dir = makeTempDir();
+  try {
+    let typeCalls = 0;
+    const runner = {
+      async typeText() {
+        typeCalls += 1;
+        if (typeCalls === 1) {
+          return { ok: false, outcome: 'not_sent', error: { code: 'type_failed', message: 'daemon down' } };
+        }
+        return { ok: true, outcome: 'done' };
+      },
+    };
+    const fleet = makeSomFleet(dir, runner);
+    const job = fleet.enqueue({
+      device: 'som-01',
+      workflow: { name: 'som-type-not-sent', steps: [{ id: 't', kind: 'som', action: 'type', text: 'hello', submit: true }] },
+    });
+    const stuck = await fleet.waitForJob(job.jobId);
+    assert.equal(stuck.state, 'paused_stuck');
+    assert.equal(stuck.stuckOutcomeUnknown, false);
+    fleet.resumeDevice('som-01', { action: 'retry' });
+    const done = await fleet.waitForJob(job.jobId);
+    assert.equal(done.state, 'done');
+    assert.equal(typeCalls, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

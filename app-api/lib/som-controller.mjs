@@ -19,6 +19,12 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+/** The runner reports `outcome` beside `error`; SoM results carry it inside `error`, where Fleet reads it. */
+function runnerError(res, fallback) {
+  const error = res?.error || fallback;
+  return res?.outcome ? { ...error, outcome: res.outcome } : error;
+}
+
 function looksLikeAuthGate(reading) {
   const els = Array.isArray(reading?.elements) ? reading.elements : [];
   if (els.length === 0) return true;
@@ -305,7 +311,7 @@ export class SomController {
         return {
           state: tapRes?.error?.code === 'guarded_action' ? 'needs_user_control' : 'failed',
           path: 'som',
-          error: tapRes?.error || { code: 'tap_failed', message: 'Failed to focus input target' },
+          error: runnerError(tapRes, { code: 'tap_failed', message: 'Failed to focus input target' }),
         };
       }
       if (settleMs > 0) await sleep(Math.min(settleMs, 250));
@@ -319,7 +325,7 @@ export class SomController {
       return {
         state: code === 'guarded_action' ? 'needs_user_control' : 'failed',
         path: 'som',
-        error: typeRes?.error || { code, message: 'Typing failed' },
+        error: runnerError(typeRes, { code, message: 'Typing failed' }),
       };
     }
 
@@ -368,7 +374,7 @@ export class SomController {
       return {
         state: code === 'guarded_action' ? 'needs_user_control' : 'failed',
         path: 'som',
-        error: res?.error || { code, message: 'Scroll failed' },
+        error: runnerError(res, { code, message: 'Scroll failed' }),
       };
     }
 
