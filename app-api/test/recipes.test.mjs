@@ -332,6 +332,41 @@ test('toss-transactions adds nothing when a scroll reports a change but shows th
   assert.ok(scrollCalls() <= 3);
 });
 
+test('toss-transactions keeps a new identical purchase that lands next to the overlap (scroll distance breaks the tie)', () => {
+  const home = makeReading([
+    { id: 'c1', role: 'cell', label: '이번 달 쓴 금액 320,000원', frame: { x: 16, y: 400, w: 358, h: 64 } },
+  ]);
+  const page1 = makeReading([
+    { id: 'd1', role: 'text', label: '12월 4일', frame: { x: 16, y: 150, w: 120, h: 20 } },
+    { id: 't1', role: 'cell', label: '이마트, -32,000원', frame: { x: 16, y: 190, w: 358, h: 56 } },
+    { id: 't2', role: 'cell', label: 'GS25, -3,200원', frame: { x: 16, y: 390, w: 358, h: 56 } },
+    { id: 't3', role: 'cell', label: 'GS25, -3,200원', frame: { x: 16, y: 590, w: 358, h: 56 } },
+  ]);
+  // Moved up 300px (~0.36h): only the GS25 at 590 is still visible; the one at 490 is a third purchase.
+  const page2 = makeReading([
+    { id: 't3', role: 'cell', label: 'GS25, -3,200원', frame: { x: 16, y: 290, w: 358, h: 56 } },
+    { id: 't4', role: 'cell', label: 'GS25, -3,200원', frame: { x: 16, y: 490, w: 358, h: 56 } },
+    { id: 't5', role: 'cell', label: '교보문고, -15,000원', frame: { x: 16, y: 690, w: 358, h: 56 } },
+  ]);
+  let state = 'home';
+  const phone = {
+    currentScreen: () => ({ home, page1, page2 })[state],
+    onTap() {
+      state = 'page1';
+    },
+    onScroll() {
+      if (state !== 'page1') return false;
+      state = 'page2';
+      return true;
+    },
+  };
+  const { outputs } = runRecipeMock('toss-transactions', { maxScrolls: 3 }, phone);
+  assert.deepEqual(
+    plain(outputs.transactions.map((t) => `${t.date} ${t.rawLabel}`)),
+    ['12월 4일 이마트, -32,000원', '12월 4일 GS25, -3,200원', '12월 4일 GS25, -3,200원', '12월 4일 GS25, -3,200원', '12월 4일 교보문고, -15,000원'],
+  );
+});
+
 test('kakao-send-prepare and kakao-send-confirm enforce exact room matching (never partial match)', () => {
   const wrongRoomScreen = makeReading([
     { id: 'h1', role: 'header', label: '엄마 모임 4', frame: { x: 120, y: 54, w: 150, h: 28 } },

@@ -50,7 +50,7 @@ if (!openedTarget) {
 }
 
 // Rows still on screen after a scroll reappear at the top of the next page. Each page is an
-// ordered list of (date, rawLabel); only rows after the longest previous-suffix == current-prefix
+// ordered list of (date, rawLabel); only rows after the previous-suffix == current-prefix
 // overlap are new. Within one page every row is kept, so identical separate purchases both count.
 function readPage() {
   const cur = read();
@@ -69,9 +69,10 @@ function readPage() {
     if (SUMMARY_RE.test(text)) continue;
     const wm = text.match(WON_RE);
     if (!wm) continue;
-    rows.push({ date: dm ? dm[1] : pageDate, text, wm });
+    rows.push({ date: dm ? dm[1] : pageDate, text, wm, y: el.frame.y });
   }
-  return { rows, lastHeaderDate: pageDate };
+  const height = (cur.screen && Number(cur.screen.height)) || 844;
+  return { rows, lastHeaderDate: pageDate, height };
 }
 
 // Rows above this page's first date header have date null; they match on label alone.
@@ -79,13 +80,30 @@ function sameRow(prev, row) {
   return prev.text === row.text && (row.date === null || row.date === prev.date);
 }
 
-function overlapLength(prevRows, rows) {
+// One scroll step drags from 0.68h to 0.32h (src/geometry.rs scroll_step), so rows move up ~0.36h.
+// When several overlap lengths match (a run of identical rows at the boundary), take the one
+// whose row shift is closest to that; a page that did not move at all is all overlap.
+function overlapLength(prevRows, rows, expectedShift) {
+  const unmoved =
+    rows.length === prevRows.length && rows.every((r, i) => sameRow(prevRows[i], r) && Math.abs(prevRows[i].y - r.y) < 4);
+  if (unmoved) return rows.length;
+  let best = 0;
+  let bestMiss = Infinity;
   for (let k = Math.min(prevRows.length, rows.length); k > 0; k -= 1) {
     let ok = true;
-    for (let i = 0; i < k && ok; i += 1) ok = sameRow(prevRows[prevRows.length - k + i], rows[i]);
-    if (ok) return k;
+    let shift = 0;
+    for (let i = 0; i < k && ok; i += 1) {
+      const prev = prevRows[prevRows.length - k + i];
+      ok = sameRow(prev, rows[i]);
+      shift += prev.y - rows[i].y;
+    }
+    const miss = Math.abs(shift / k - expectedShift);
+    if (ok && miss < bestMiss) {
+      best = k;
+      bestMiss = miss;
+    }
   }
-  return 0;
+  return best;
 }
 
 const transactions = [];
@@ -94,8 +112,8 @@ let currentDate = null;
 let scrolls = 0;
 
 for (;;) {
-  const { rows, lastHeaderDate } = readPage();
-  const overlap = overlapLength(prevRows, rows);
+  const { rows, lastHeaderDate, height } = readPage();
+  const overlap = overlapLength(prevRows, rows, 0.36 * height);
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i];
     if (i < overlap) row.date = prevRows[prevRows.length - overlap + i].date;
