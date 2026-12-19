@@ -80,15 +80,17 @@ function sameRow(prev, row) {
   return prev.text === row.text && (row.date === null || row.date === prev.date);
 }
 
-// One scroll step drags from 0.68h to 0.32h (src/geometry.rs scroll_step), so rows move up ~0.36h.
-// When several overlap lengths match (a run of identical rows at the boundary), take the one
-// whose row shift is closest to that; a page that did not move at all is all overlap.
-function overlapLength(prevRows, rows, expectedShift) {
+// One scroll step drags from 0.68h to 0.32h (src/geometry.rs scroll_step), so rows move up ~0.36h,
+// or less when the list hits its end, never more. When several overlap lengths match (a run of
+// identical rows at the boundary), take the one whose row shift is closest to one step without
+// exceeding it; only when every match exceeds it, the closest. A page that did not move is all overlap.
+function overlapLength(prevRows, rows, stepShift, slack) {
   const unmoved =
     rows.length === prevRows.length && rows.every((r, i) => sameRow(prevRows[i], r) && Math.abs(prevRows[i].y - r.y) < 4);
   if (unmoved) return rows.length;
   let best = 0;
   let bestMiss = Infinity;
+  let bestTooFar = true;
   for (let k = Math.min(prevRows.length, rows.length); k > 0; k -= 1) {
     let ok = true;
     let shift = 0;
@@ -97,10 +99,13 @@ function overlapLength(prevRows, rows, expectedShift) {
       ok = sameRow(prev, rows[i]);
       shift += prev.y - rows[i].y;
     }
-    const miss = Math.abs(shift / k - expectedShift);
-    if (ok && miss < bestMiss) {
+    if (!ok) continue;
+    const tooFar = shift / k > stepShift + slack;
+    const miss = Math.abs(shift / k - stepShift);
+    if ((bestTooFar && !tooFar) || (tooFar === bestTooFar && miss < bestMiss)) {
       best = k;
       bestMiss = miss;
+      bestTooFar = tooFar;
     }
   }
   return best;
@@ -113,7 +118,7 @@ let scrolls = 0;
 
 for (;;) {
   const { rows, lastHeaderDate, height } = readPage();
-  const overlap = overlapLength(prevRows, rows, 0.36 * height);
+  const overlap = overlapLength(prevRows, rows, 0.36 * height, 0.01 * height);
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i];
     if (i < overlap) row.date = prevRows[prevRows.length - overlap + i].date;
