@@ -368,7 +368,7 @@ test('toss-transactions keeps a new identical purchase that lands next to the ov
 });
 
 // Page 1 ends with two GS25 charges; the final scroll hits the end of the list and moves only 220px.
-function tossShortFinalScrollFixture({ page2KeepsKimbap = false } = {}) {
+function tossShortFinalScrollFixture({ page2KeepsKimbap = false, width = 390, height = 844 } = {}) {
   const home = makeReading([
     { id: 'c1', role: 'cell', label: '이번 달 쓴 금액 320,000원', frame: { x: 16, y: 400, w: 358, h: 64 } },
   ]);
@@ -378,7 +378,7 @@ function tossShortFinalScrollFixture({ page2KeepsKimbap = false } = {}) {
     { id: 't2', role: 'cell', label: '김밥천국, -8,000원', frame: { x: 16, y: 400, w: 358, h: 56 } },
     { id: 't3', role: 'cell', label: 'GS25, -3,200원', frame: { x: 16, y: 600, w: 358, h: 56 } },
     { id: 't4', role: 'cell', label: 'GS25, -3,200원', frame: { x: 16, y: 700, w: 358, h: 56 } },
-  ]);
+  ], width, height);
   const page2 = makeReading([
     ...(page2KeepsKimbap
       ? [{ id: 't2', role: 'cell', label: '김밥천국, -8,000원', frame: { x: 16, y: 180, w: 358, h: 56 } }]
@@ -386,7 +386,7 @@ function tossShortFinalScrollFixture({ page2KeepsKimbap = false } = {}) {
     { id: 't3', role: 'cell', label: 'GS25, -3,200원', frame: { x: 16, y: 380, w: 358, h: 56 } },
     { id: 't4', role: 'cell', label: 'GS25, -3,200원', frame: { x: 16, y: 480, w: 358, h: 56 } },
     { id: 't5', role: 'cell', label: '교보문고, -15,000원', frame: { x: 16, y: 580, w: 358, h: 56 } },
-  ]);
+  ], width, height);
   let state = 'home';
   return {
     currentScreen: () => ({ home, page1, page2 })[state],
@@ -420,6 +420,14 @@ test('toss-transactions limit is not filled by a re-read charge after a short la
   const { outputs } = runRecipeMock('toss-transactions', { maxScrolls: 3, limit: 5 }, tossShortFinalScrollFixture());
   assert.equal(outputs.count, 5);
   assert.equal(outputs.transactions[4].rawLabel, '교보문고, -15,000원');
+});
+
+test('toss-transactions short last scroll on a taller screen still reads each charge once', () => {
+  // Real case: Toss app history list where the last scroll hits the end of the list and moves only 220px
+  // On 430x932 one step is ~335px, so the wrong 320px match fits within a step and the shift alone cannot tell.
+  const phone = tossShortFinalScrollFixture({ width: 430, height: 932 });
+  const { outputs } = runRecipeMock('toss-transactions', { maxScrolls: 3, limit: 5 }, phone);
+  assert.deepEqual(plain(outputs.transactions.map((t) => `${t.date} ${t.rawLabel}`)), SHORT_SCROLL_EXPECTED);
 });
 
 test('toss-transactions short last scroll that keeps an older row on screen still reads each charge once', () => {

@@ -52,10 +52,12 @@ if (!openedTarget) {
 // Rows still on screen after a scroll reappear at the top of the next page. Each page is an
 // ordered list of (date, rawLabel); only rows after the previous-suffix == current-prefix
 // overlap are new. Within one page every row is kept, so identical separate purchases both count.
+const TOP_Y = 120; // rows above this sit under the app's top bar and are not read
+
 function readPage() {
   const cur = read();
   const els = (cur.elements || [])
-    .filter((e) => e.on_screen !== false && e.frame && e.frame.y >= 120 && typeof e.label === 'string' && e.label.trim() !== '')
+    .filter((e) => e.on_screen !== false && e.frame && e.frame.y >= TOP_Y && typeof e.label === 'string' && e.label.trim() !== '')
     .sort((a, b) => a.frame.y - b.frame.y || a.frame.x - b.frame.x);
   const rows = [];
   let pageDate = null; // null until a date header is seen on this page
@@ -80,17 +82,19 @@ function sameRow(prev, row) {
   return prev.text === row.text && (row.date === null || row.date === prev.date);
 }
 
-// One scroll step drags from 0.68h to 0.32h (src/geometry.rs scroll_step), so rows move up ~0.36h,
-// or less when the list hits its end, never more. When several overlap lengths match (a run of
-// identical rows at the boundary), take the one whose row shift is closest to one step without
-// exceeding it; only when every match exceeds it, the closest. A page that did not move is all overlap.
+// When several overlap lengths match (a run of identical rows at the boundary), rank them by:
+// 1. The previous-page row just before the overlap must have scrolled out of the read area; a
+//    match that leaves it on screen, where nothing was read, ranks lower the lower it leaves it.
+// 2. One scroll step drags from 0.68h to 0.32h (src/geometry.rs scroll_step), so rows move up
+//    ~0.36h, or less when the list hits its end, never more: a longer shift ranks lower.
+// 3. The shift closest to one step.
+// A page that did not move is all overlap.
 function overlapLength(prevRows, rows, stepShift, slack) {
   const unmoved =
     rows.length === prevRows.length && rows.every((r, i) => sameRow(prevRows[i], r) && Math.abs(prevRows[i].y - r.y) < 4);
   if (unmoved) return rows.length;
   let best = 0;
-  let bestMiss = Infinity;
-  let bestTooFar = true;
+  let bestScore = null;
   for (let k = Math.min(prevRows.length, rows.length); k > 0; k -= 1) {
     let ok = true;
     let shift = 0;
@@ -100,15 +104,21 @@ function overlapLength(prevRows, rows, stepShift, slack) {
       shift += prev.y - rows[i].y;
     }
     if (!ok) continue;
-    const tooFar = shift / k > stepShift + slack;
-    const miss = Math.abs(shift / k - stepShift);
-    if ((bestTooFar && !tooFar) || (tooFar === bestTooFar && miss < bestMiss)) {
+    const step = shift / k;
+    const before = prevRows[prevRows.length - k - 1];
+    const unreadY = before ? Math.max(TOP_Y, before.y - step) : TOP_Y;
+    const score = [unreadY, step > stepShift + slack ? 1 : 0, Math.abs(step - stepShift)];
+    if (bestScore === null || lexLess(score, bestScore)) {
       best = k;
-      bestMiss = miss;
-      bestTooFar = tooFar;
+      bestScore = score;
     }
   }
   return best;
+}
+
+function lexLess(a, b) {
+  for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return a[i] < b[i];
+  return false;
 }
 
 const transactions = [];
