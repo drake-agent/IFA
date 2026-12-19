@@ -1,12 +1,42 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createAppApiMcpHandler, MCP_TOOLS } from '../lib/mcp.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MCP_SERVER_BIN = resolve(__dirname, '..', 'mcp-server.mjs');
+const FLEET_MODULE_URL = pathToFileURL(resolve(__dirname, '..', 'lib', 'fleet.mjs')).href;
+
+function spawnMcpServer(stateDir) {
+  return spawn(process.execPath, [MCP_SERVER_BIN], {
+    env: { ...process.env, IFA_FLEET_STATE_DIR: stateDir },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+}
+
+function collect(stream) {
+  const out = { text: '' };
+  stream.on('data', (c) => {
+    out.text += c.toString('utf8');
+  });
+  return out;
+}
+
+function waitForExit(child) {
+  return new Promise((resolveExit) => child.on('close', (code) => resolveExit(code)));
+}
+
+async function waitFor(check, what, timeoutMs = 10000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
 
 test('MCP handler exposes all 25 tools, returns inline PNG on som_observe/som_tap, and enforces KakaoTalk confirm gate', async () => {
   const taps = [];
@@ -183,23 +213,80 @@ test('MCP handler exposes all 25 tools, returns inline PNG on som_observe/som_ta
   assert.equal(JSON.parse(okConfirm.result.content[0].text).answer.sent, true);
 });
 
-test('stdio mcp-server.mjs process answers initialize and tools/list cleanly', async () => {
-  const child = spawn(process.execPath, [MCP_SERVER_BIN], { stdio: ['pipe', 'pipe', 'pipe'] });
-  let out = '';
-  child.stdout.on('data', (c) => {
-    out += c.toString('utf8');
+test('stdio mcp-server.mjs process answers initialize and tools/list, holds fleet.lock while running, and removes it on exit', async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'ifa-mcp-lock-free-'));
+  const lockPath = join(stateDir, 'fleet.lock');
+  const child = spawnMcpServer(stateDir);
+  try {
+    const out = collect(child.stdout);
+    const err = collect(child.stderr);
+    const exited = waitForExit(child);
+
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })}\n`);
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' })}\n`);
+    await waitFor(() => out.text.trim().split('\n').length >= 2, `two replies (stderr: ${err.text})`);
+
+    const lines = out.text.trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(lines[0].result.serverInfo.name, 'ifa-app-api');
+    assert.equal(lines[1].jsonrpc, '2.0');
+    assert.equal(lines[1].id, 2);
+    assert.equal(lines[1].result.tools.length, 25);
+    assert.equal(JSON.parse(readFileSync(lockPath, 'utf8')).pid, child.pid);
+
+    child.stdin.end();
+    assert.equal(await exited, 0);
+    assert.equal(existsSync(lockPath), false);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('stdio mcp-server.mjs refuses with fleet_state_locked and leaves state.json untouched when another process owns the fleet state', async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'ifa-mcp-lock-held-'));
+  const statePath = join(stateDir, 'state.json');
+  const ownerScript = `
+    import { FleetManager } from ${JSON.stringify(FLEET_MODULE_URL)};
+    const fleet = new FleetManager({ stateDir: process.env.IFA_FLEET_STATE_DIR, enforceProcessLock: true, autoStartWorkers: false });
+    fleet.registerDevice({ udid: 'IPHONE-OWNER-01', alias: 'owner-01', ready: true });
+    fleet.pauseDevice('owner-01', { reason: 'owner pause' });
+    const job = fleet.enqueue({ device: 'owner-01', workflow: { name: 'owner-job', recipe: 'noop' } });
+    process.stdout.write(JSON.stringify({ ready: true, jobId: job.jobId }) + '\\n');
+    process.stdin.resume();
+    process.stdin.on('end', () => { fleet.close(); process.exit(0); });
+  `;
+  const owner = spawn(process.execPath, ['--input-type=module', '-e', ownerScript], {
+    env: { ...process.env, IFA_FLEET_STATE_DIR: stateDir },
+    stdio: ['pipe', 'pipe', 'pipe'],
   });
+  const ownerOut = collect(owner.stdout);
+  const ownerErr = collect(owner.stderr);
+  const ownerExited = waitForExit(owner);
+  try {
+    await waitFor(() => ownerOut.text.includes('\n'), `lock owner ready (stderr: ${ownerErr.text})`);
+    const { jobId } = JSON.parse(ownerOut.text.trim());
+    const before = readFileSync(statePath);
+    const seeded = JSON.parse(before.toString('utf8'));
+    assert.ok(JSON.stringify(seeded).includes(jobId), 'owner job is in state.json');
+    assert.equal(JSON.parse(readFileSync(join(stateDir, 'fleet.lock'), 'utf8')).pid, owner.pid);
 
-  child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })}\n`);
-  child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' })}\n`);
-  child.stdin.end();
+    const mcp = spawnMcpServer(stateDir);
+    const err = collect(mcp.stderr);
+    mcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })}\n`);
+    mcp.stdin.end();
+    const code = await waitForExit(mcp);
 
-  const exitCode = await new Promise((resolveExit) => child.on('close', resolveExit));
-  assert.equal(exitCode, 0);
-  const lines = out.trim().split('\n').map((l) => JSON.parse(l));
-  assert.equal(lines.length, 2);
-  assert.equal(lines[0].result.serverInfo.name, 'ifa-app-api');
-  assert.equal(lines[1].result.tools.length, 25);
+    assert.notEqual(code, 0);
+    assert.match(err.text, /fleet_state_locked/);
+    assert.equal(JSON.parse(err.text.trim().split('\n').at(-1)).error.ownerPid, owner.pid);
+    assert.ok(readFileSync(statePath).equals(before), 'state.json is byte-identical');
+    assert.equal(JSON.parse(readFileSync(join(stateDir, 'fleet.lock'), 'utf8')).pid, owner.pid);
+  } finally {
+    owner.stdin.end();
+    setTimeout(() => owner.kill('SIGKILL'), 5000).unref();
+    await ownerExited;
+    rmSync(stateDir, { recursive: true, force: true });
+  }
 });
 
 test('MCP kakao_send_confirm leaves the confirmation in state unknown when kakao-send-confirm outcome is unknown', async () => {
