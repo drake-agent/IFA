@@ -306,6 +306,43 @@ async fn rules_app_keys_are_judged_as_controls_and_system_keys_as_typing() {
     assert!(fake.gestures().is_empty());
 }
 
+/// A form whose focused field "Amount" shows the iOS number pad: digit keys
+/// and no Return key.
+fn number_pad() -> Screen {
+    let mut amount = el("a", "text_field", Some("Amount"), (0.0, 100.0, 400.0, 44.0));
+    amount.identifier = Some("Amount".into());
+    amount.focused = true;
+    let mut els = vec![amount];
+    for (i, d) in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"].iter().enumerate() {
+        let (x, y) = ((i % 3) as f64 * 130.0, 450.0 + (i / 3) as f64 * 80.0);
+        els.push(el(&format!("k{d}"), "key", Some(d), (x, y, 130.0, 80.0)));
+    }
+    let mut s = screen("Notes", 400.0, 800.0, els);
+    s.apps[0].bundle_id = Some(NOTES.into());
+    s
+}
+
+#[tokio::test(start_paused = true)]
+async fn rules_number_pad_keys_type_into_the_focused_field() {
+    // Real case: a banking app's amount field shows the number pad, which has
+    // no Return key; its digits still type into the focused field.
+    let digit = json!({"target": {"label": "1", "role": "key"}, "no_wait": true});
+    let fake = Fake::showing(number_pad());
+    let mut c =
+        ctx_with(&fake, rules(&format!("[[rules]]\napp = \"{NOTES}\"\ndeny = [{{ identifier = \"Amount\" }}]\n")));
+    let e = refused(actions::tap(&mut c, digit.clone()).await);
+    assert_eq!(e.extra["element"]["id"], "a", "{e:?}");
+    assert!(fake.gestures().is_empty());
+    let fake = Fake::showing(number_pad());
+    let mut c = ctx_with(&fake, rules(&format!("[[rules]]\napp = \"{NOTES}\"\nallow = [\"Title\"]\n")));
+    refused(actions::tap(&mut c, digit.clone()).await);
+    assert!(fake.gestures().is_empty());
+    let fake = Fake::showing(number_pad());
+    let mut c = ctx_with(&fake, deny_delete(NOTES));
+    actions::tap(&mut c, digit).await.unwrap();
+    assert_eq!(fake.gestures().len(), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn rules_a_broken_selector_refuses_everything() {
     let fake = Fake::showing(notes(Some(NOTES)));

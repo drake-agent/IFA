@@ -609,10 +609,12 @@ pub(crate) fn is_submit_key(el: &Element) -> bool {
 }
 
 /// A key of the system's on-screen keyboard, which types into the focused
-/// field: a `key` shown beside the keyboard's submit key (Return, Go, …).
-/// An app's own keys (a calculator's digits) come with no submit key.
+/// field: a `key` shown while a field is focused (the keyboard is up only
+/// for one; a number pad has no Return) or beside the keyboard's submit key
+/// (Return, Go, …). An app's own keys (a calculator's digits) come with
+/// neither.
 pub(crate) fn is_system_keyboard_key(screen: &Screen, el: &Element) -> bool {
-    el.role == "key" && screen.elements.iter().any(|e| e.on_screen && is_submit_key(e))
+    el.role == "key" && screen.elements.iter().any(|e| e.on_screen && (e.focused || is_submit_key(e)))
 }
 
 /// What a touch at (x, y) presses, smallest first: the smallest element
