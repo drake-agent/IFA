@@ -370,3 +370,59 @@ test('kakao-send-prepare verify vs draft, overwrite protection, KakaoPay block, 
   assert.equal(sent.outputs.sent, true);
   assert.equal(sent.outputs.inputCleared, true);
 });
+
+test('kakao-send-confirm never overwrites an unapproved draft, types only into an empty composer, and sends an already-drafted approved message as-is', () => {
+  let drafted = '';
+  const makeRoom = () =>
+    makeReading([
+      { id: 'h1', role: 'header', label: '엄마', frame: { x: 150, y: 54, w: 90, h: 28 } },
+      { id: 'in1', role: 'text_field', label: '메시지 입력', value: drafted, frame: { x: 20, y: 760, w: 280, h: 40 } },
+      { id: 's1', role: 'button', label: '보내기', frame: { x: 312, y: 760, w: 66, h: 40 } },
+    ]);
+  const phone = (calls) => ({
+    currentScreen: makeRoom,
+    onType(text, opts) {
+      calls.push({ cmd: 'type', text, opts });
+      drafted = opts.clear ? text : drafted + text;
+      return { value: drafted };
+    },
+    onTap(target) {
+      calls.push({ cmd: 'tap', target });
+      if (target.x >= 310) drafted = '';
+      return { screen_changed: true };
+    },
+  });
+
+  // 1. A different, unapproved draft is in the composer: confirm aborts before any type or Send tap.
+  drafted = '사람이 쓰고 있던 글';
+  const prep = runRecipeMock('kakao-send-prepare', { room: '엄마', message: '지금 출발해요' }, { currentScreen: makeRoom });
+  assert.equal(prep.outputs.sent, false);
+  const seen = [];
+  assert.throws(
+    () => runRecipeMock('kakao-send-confirm', { confirmed: true, room: '엄마', message: '지금 출발해요' }, phone(seen)),
+    (err) => /작성 중인 다른 글/.test(err.message) && err.message.includes('사람이 쓰고 있던 글'),
+  );
+  assert.equal(seen.filter((c) => c.cmd === 'type').length, 0);
+  assert.equal(seen.some((c) => c.cmd === 'tap' && c.target.x >= 310), false);
+  assert.equal(drafted, '사람이 쓰고 있던 글');
+
+  // 2. Empty composer: types the approved message once (no submit), taps Send, reports sent.
+  drafted = '';
+  const emptyCalls = [];
+  const typed = runRecipeMock('kakao-send-confirm', { confirmed: true, room: '엄마', message: '도착했어요!' }, phone(emptyCalls));
+  const typeCalls = typed.calls.filter((c) => c.cmd === 'type');
+  assert.equal(typeCalls.length, 1);
+  assert.equal(typeCalls[0].payload.text, '도착했어요!');
+  assert.equal(typeCalls[0].payload.opts.submit, false);
+  assert.equal(typed.calls.some((c) => c.cmd === 'tap' && c.payload.target.x >= 310), true);
+  assert.equal(typed.outputs.sent, true);
+
+  // 3. Composer already holds exactly the approved message (draft-stage prepare): no typing, sends.
+  drafted = '';
+  runRecipeMock('kakao-send-prepare', { room: '엄마', message: '지금 출발해요', stage: 'draft' }, phone([]));
+  assert.equal(drafted, '지금 출발해요');
+  const asIs = runRecipeMock('kakao-send-confirm', { confirmed: true, room: '엄마', message: '지금 출발해요' }, phone([]));
+  assert.equal(asIs.calls.filter((c) => c.cmd === 'type').length, 0);
+  assert.equal(asIs.calls.some((c) => c.cmd === 'tap' && c.payload.target.x >= 310), true);
+  assert.equal(asIs.outputs.sent, true);
+});

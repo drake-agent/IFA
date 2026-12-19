@@ -120,7 +120,13 @@ if (!inputEl) {
 }
 
 const currentDraft = typeof inputEl.value === 'string' ? inputEl.value.trim() : '';
-if (currentDraft !== message) {
+if (currentDraft && currentDraft !== message) {
+  throw new Error(
+    `입력창에 작성 중인 다른 글("${currentDraft.slice(0, 30)}")이 있어 아무것도 입력하거나 전송하지 않고 중단합니다. ` +
+      '그 글을 지우거나 보낸 뒤 다시 승인해 주세요.',
+  );
+}
+if (!currentDraft) {
   tap(centerOf(inputEl), { timeout_ms: 0 });
   sleep(250);
   type(message, { clear: true, submit: false });
