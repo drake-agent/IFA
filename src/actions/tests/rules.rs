@@ -328,7 +328,8 @@ async fn rules_number_pad_keys_type_into_the_focused_field() {
     // no Return key; its digits still type into the focused field.
     let digit = json!({"target": {"label": "1", "role": "key"}, "no_wait": true});
     let fake = Fake::showing(number_pad());
-    let mut c = ctx_with(&fake, rules(&format!("[[rules]]\napp = \"{NOTES}\"\ndeny = [{{ identifier = \"Amount\" }}]\n")));
+    let mut c =
+        ctx_with(&fake, rules(&format!("[[rules]]\napp = \"{NOTES}\"\ndeny = [{{ identifier = \"Amount\" }}]\n")));
     let e = refused(actions::tap(&mut c, digit.clone()).await);
     assert_eq!(e.extra["element"]["id"], "a", "{e:?}");
     assert!(fake.gestures().is_empty());
