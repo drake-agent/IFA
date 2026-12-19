@@ -216,8 +216,8 @@ test('MCP handler exposes all 25 tools, returns inline PNG on som_observe/som_ta
 test('stdio mcp-server.mjs process answers initialize and tools/list, holds fleet.lock while running, and removes it on exit', async () => {
   const stateDir = mkdtempSync(join(tmpdir(), 'ifa-mcp-lock-free-'));
   const lockPath = join(stateDir, 'fleet.lock');
+  const child = spawnMcpServer(stateDir);
   try {
-    const child = spawnMcpServer(stateDir);
     const out = collect(child.stdout);
     const err = collect(child.stderr);
     const exited = waitForExit(child);
@@ -237,6 +237,7 @@ test('stdio mcp-server.mjs process answers initialize and tools/list, holds flee
     assert.equal(await exited, 0);
     assert.equal(existsSync(lockPath), false);
   } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
     rmSync(stateDir, { recursive: true, force: true });
   }
 });
@@ -282,6 +283,7 @@ test('stdio mcp-server.mjs refuses with fleet_state_locked and leaves state.json
     assert.equal(JSON.parse(readFileSync(join(stateDir, 'fleet.lock'), 'utf8')).pid, owner.pid);
   } finally {
     owner.stdin.end();
+    setTimeout(() => owner.kill('SIGKILL'), 5000).unref();
     await ownerExited;
     rmSync(stateDir, { recursive: true, force: true });
   }

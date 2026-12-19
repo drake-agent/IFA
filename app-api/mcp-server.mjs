@@ -10,7 +10,18 @@ import readline from 'node:readline';
 import { createAppApiMcpHandler } from './lib/mcp.mjs';
 
 const allowMcpConfirm = process.argv.includes('--allow-mcp-confirm');
-const { handleMessage, fleet } = createAppApiMcpHandler({ allowMcpConfirm });
+let handler;
+try {
+  // Single writer per fleet state dir: the HTTP server takes the same lock.
+  handler = createAppApiMcpHandler({ allowMcpConfirm, fleetOptions: { enforceProcessLock: true } });
+} catch (err) {
+  if (err?.code !== 'fleet_state_locked') throw err;
+  console.error(
+    JSON.stringify({ ok: false, error: { code: err.code, message: err.message, ownerPid: err.ownerPid } }),
+  );
+  process.exit(1);
+}
+const { handleMessage, fleet } = handler;
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 let pending = Promise.resolve();
