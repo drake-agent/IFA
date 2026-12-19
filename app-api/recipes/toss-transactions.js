@@ -49,35 +49,62 @@ if (!openedTarget) {
   throw new Error(`토스에서 "${account || '소비/내역'}" 화면을 찾을 수 없습니다 (홈 화면을 거래 내역으로 오인하지 않도록 중단합니다)`);
 }
 
-const transactions = [];
-const seen = new Set();
-let currentDate = null;
-let scrolls = 0;
-
-for (;;) {
+// Rows still on screen after a scroll reappear at the top of the next page. Each page is an
+// ordered list of (date, rawLabel); only rows after the longest previous-suffix == current-prefix
+// overlap are new. Within one page every row is kept, so identical separate purchases both count.
+function readPage() {
   const cur = read();
   const els = (cur.elements || [])
     .filter((e) => e.on_screen !== false && e.frame && e.frame.y >= 120 && typeof e.label === 'string' && e.label.trim() !== '')
     .sort((a, b) => a.frame.y - b.frame.y || a.frame.x - b.frame.x);
-
+  const rows = [];
+  let pageDate = null; // null until a date header is seen on this page
   for (const el of els) {
-    if (transactions.length >= limit) break;
     const text = el.label.trim();
     const dm = text.match(DATE_RE);
     if (dm && !WON_RE.test(text) && text.length <= 20) {
-      currentDate = dm[1];
+      pageDate = dm[1];
       continue;
     }
     if (SUMMARY_RE.test(text)) continue;
     const wm = text.match(WON_RE);
     if (!wm) continue;
-    // Include date + vertical slot on this scroll page so two distinct same-amount rows aren't collapsed.
-    const key = `${currentDate || ''}|${scrolls === 0 ? Math.round(el.frame.y / 20) : ''}|${text}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
+    rows.push({ date: dm ? dm[1] : pageDate, text, wm });
+  }
+  return { rows, lastHeaderDate: pageDate };
+}
 
-    const amountNum = Number(wm[1].replace(/[\s,]/g, ''));
-    const merchant = text
+// Rows above this page's first date header have date null; they match on label alone.
+function sameRow(prev, row) {
+  return prev.text === row.text && (row.date === null || row.date === prev.date);
+}
+
+function overlapLength(prevRows, rows) {
+  for (let k = Math.min(prevRows.length, rows.length); k > 0; k -= 1) {
+    let ok = true;
+    for (let i = 0; i < k && ok; i += 1) ok = sameRow(prevRows[prevRows.length - k + i], rows[i]);
+    if (ok) return k;
+  }
+  return 0;
+}
+
+const transactions = [];
+let prevRows = [];
+let currentDate = null;
+let scrolls = 0;
+
+for (;;) {
+  const { rows, lastHeaderDate } = readPage();
+  const overlap = overlapLength(prevRows, rows);
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    if (i < overlap) row.date = prevRows[prevRows.length - overlap + i].date;
+    else if (row.date === null) row.date = currentDate;
+    currentDate = row.date;
+    if (i < overlap || transactions.length >= limit) continue;
+
+    const amountNum = Number(row.wm[1].replace(/[\s,]/g, ''));
+    const merchant = row.text
       .replace(WON_RE, '')
       .replace(DATE_RE, '')
       .replace(/[,\s]+$/g, '')
@@ -85,15 +112,19 @@ for (;;) {
       .trim();
 
     transactions.push({
-      date: dm ? dm[1] : currentDate,
-      merchant: merchant || text,
+      date: row.date,
+      merchant: merchant || row.text,
       amount: Number.isFinite(amountNum) ? amountNum : null,
-      amountText: `${wm[1].replace(/\s+/g, '')}원`,
-      rawLabel: text,
+      amountText: `${row.wm[1].replace(/\s+/g, '')}원`,
+      rawLabel: row.text,
     });
   }
+  if (lastHeaderDate !== null) currentDate = lastHeaderDate; // a header below the last row
+  // A page made only of already-read rows means the list did not move: stop.
+  const stuck = rows.length > 0 && overlap === rows.length;
+  if (rows.length > 0) prevRows = rows;
 
-  if (transactions.length >= limit || scrolls >= maxScrolls) break;
+  if (transactions.length >= limit || scrolls >= maxScrolls || stuck) break;
   const moved = scroll('down');
   scrolls += 1;
   if (!moved.screen_changed) break;

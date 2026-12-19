@@ -291,7 +291,9 @@ function tossScrollFixture({ page2Same = false } = {}) {
   return { phone, scrollCalls: () => scrollCalls };
 }
 
-const pick = (tx) => tx.transactions.map((t) => ({ date: t.date, rawLabel: t.rawLabel }));
+// JSON round-trip: recipe objects come from the vm realm, so strict deepEqual sees other prototypes.
+const plain = (x) => JSON.parse(JSON.stringify(x));
+const pick = (tx) => plain(tx.transactions.map((t) => ({ date: t.date, rawLabel: t.rawLabel })));
 
 test('toss-transactions keeps rows still visible after a scroll once and keeps distinct identical purchases', () => {
   const { phone } = tossScrollFixture();
@@ -323,7 +325,7 @@ test('toss-transactions adds nothing when a scroll reports a change but shows th
   const { outputs } = runRecipeMock('toss-transactions', { maxScrolls: 3 }, phone);
   assert.equal(outputs.count, 4);
   assert.deepEqual(
-    outputs.transactions.map((t) => t.rawLabel),
+    plain(outputs.transactions.map((t) => t.rawLabel)),
     ['스타벅스, -5,600원', '이마트, -32,000원', '김밥천국, -8,000원', '교보문고, -15,000원'],
   );
   assert.ok(outputs.scrolls <= 3);
