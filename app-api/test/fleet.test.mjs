@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -844,5 +844,70 @@ test('fleet job state is only written by setJobState and no cancelled state rema
     const writes = src.split('\n').filter((line) => /\.state\s*=[^=]/.test(line));
     const allowed = name === 'fleet-job-state.mjs' ? ['  job.state = next;'] : [];
     assert.deepEqual(writes, allowed, `${name} writes job state outside setJobState`);
+  }
+});
+
+function makeFakeIfa(dir) {
+  const argvLog = join(dir, 'ifa-argv.log');
+  const bin = join(dir, 'fake-ifa.sh');
+  writeFileSync(bin, `#!/bin/sh\necho "$*" >> "${argvLog}"\necho '{"ok":true,"outcome":"done"}'\n`, { mode: 0o755 });
+  return { bin, argvLog };
+}
+
+function runLocalFleetCli(args, { bin, stateDir }) {
+  return new Promise((resolveCli) => {
+    const child = spawn(process.execPath, [FLEET_CLI, ...args], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, IFA_BIN: bin, IFA_FLEET_STATE_DIR: stateDir },
+    });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (c) => (out += c.toString('utf8')));
+    child.stderr.on('data', (c) => (err += c.toString('utf8')));
+    child.on('close', (code) => resolveCli({ code, out, err }));
+  });
+}
+
+const SOM_SCROLL_WORKFLOW = JSON.stringify({
+  name: 's',
+  steps: [{ id: 's1', kind: 'som', action: 'scroll', direction: 'down', observeAfter: false }],
+});
+
+function scrollCalls(argvLog, udid) {
+  if (!existsSync(argvLog)) return [];
+  return readFileSync(argvLog, 'utf8')
+    .split('\n')
+    .filter((line) => line.includes(udid) && /\bscroll\b/.test(line));
+}
+
+test('local fleet-cli runs a SoM scroll step on the runner and a paused phone blocks it', async () => {
+  const dir = makeTempDir();
+  try {
+    const stateDir = join(dir, 'state');
+    const fake = makeFakeIfa(dir);
+    const ctx = { bin: fake.bin, stateDir };
+
+    const reg = await runLocalFleetCli(['register', 'FAKE-01', '--alias', 'phone-01'], ctx);
+    assert.equal(reg.code, 0, reg.err || reg.out);
+    const run = await runLocalFleetCli(['enqueue', '--device', 'phone-01', '--workflow', SOM_SCROLL_WORKFLOW], ctx);
+    assert.doesNotMatch(run.out + run.err, /assertNotPaused|worker_exception/);
+    assert.equal(run.code, 0, run.err || run.out);
+    assert.equal(JSON.parse(run.out).job.state, 'done');
+    assert.ok(scrollCalls(fake.argvLog, 'FAKE-01').length > 0, 'fake ifa got no scroll call for FAKE-01');
+
+    const pausedDir = join(dir, 'paused');
+    mkdirSync(pausedDir);
+    const pausedFake = makeFakeIfa(pausedDir);
+    const pctx = { bin: pausedFake.bin, stateDir: join(pausedDir, 'state') };
+    assert.equal((await runLocalFleetCli(['register', 'FAKE-01', '--alias', 'phone-01'], pctx)).code, 0);
+    assert.equal((await runLocalFleetCli(['pause', 'phone-01'], pctx)).code, 0);
+    const blocked = await runLocalFleetCli(
+      ['enqueue', '--device', 'phone-01', '--workflow', SOM_SCROLL_WORKFLOW, '--wait-ms', '1500'],
+      pctx,
+    );
+    assert.notEqual(blocked.code, 0);
+    assert.deepEqual(scrollCalls(pausedFake.argvLog, 'FAKE-01'), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
