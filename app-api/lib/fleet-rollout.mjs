@@ -19,7 +19,7 @@ export async function runCanary({ device, workflow, runDoctor = true, requireVer
 
   let doctorResult = null;
   if (runDoctor && this.runner && typeof this.runner.doctor === 'function') {
-    doctorResult = await this.runner.doctor({ udid: dev.udid, noTouchTest: true });
+    doctorResult = await this.runner.doctor({ udid: dev.udid, noTouchTest: false });
     if (!doctorResult?.ok || doctorResult?.ready === false) {
       this._log(dev.udid, 'canary_failed', { stage: 'doctor', workflow: normalized.name });
       return {

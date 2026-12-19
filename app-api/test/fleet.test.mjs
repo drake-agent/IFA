@@ -221,11 +221,16 @@ test('network IP stability gate pauses ONLY the phone whose IP changes mid-sessi
 });
 
 test('canary gate requires 1-phone pass before rollout and one-change experiment pinpoints breaking change', async () => {
+  // Real case: an operator runs `fleet-cli canary` with default flags on a healthy unlocked iPhone;
+  // the Rust `ifa doctor` reports the required touch_input check as Skipped (so not ready) only when asked to skip it.
   const dir = makeTempDir();
   try {
+    const doctorCalls = [];
     const runner = {
-      async doctor() {
-        return { ok: true, ready: true };
+      async doctor(opts) {
+        doctorCalls.push(opts);
+        if (opts?.noTouchTest) return { ok: true, ready: false, failing: ['touch_input'] };
+        return { ok: true, ready: true, failing: [] };
       },
       async runRecipe(recipe, args) {
         if (args.locale === 'broken-XX') {
@@ -258,6 +263,9 @@ test('canary gate requires 1-phone pass before rollout and one-change experiment
     const canaryRes = await fleet.runCanary({ device: 'canary-01', workflow, requireVerify: true });
     assert.equal(canaryRes.ok, true);
     assert.ok(canaryRes.canary.canaryId);
+    assert.equal(doctorCalls.length, 1);
+    assert.equal(doctorCalls[0].udid, 'IPHONE-C1');
+    assert.equal(doctorCalls[0].noTouchTest, false);
 
     // Modifying workflow after canary fails with canary_hash_mismatch
     assert.throws(
@@ -296,6 +304,44 @@ test('canary gate requires 1-phone pass before rollout and one-change experiment
     assert.equal(exp.runs[0].ok, true);
     assert.equal(exp.runs[1].ok, true);
     assert.equal(exp.runs[2].ok, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('canary rejects a genuinely not-ready phone at doctor without enqueueing, and runDoctor:false skips doctor', async () => {
+  // Real case: the canary iPhone is locked, so `ifa doctor` reports ready:false with failing ['lock'] whatever the flags.
+  const dir = makeTempDir();
+  try {
+    let doctorCount = 0;
+    let recipeCount = 0;
+    const runner = {
+      async doctor() {
+        doctorCount += 1;
+        return { ok: true, ready: false, failing: ['lock'] };
+      },
+      async runRecipe() {
+        recipeCount += 1;
+        return { ok: true, outcome: 'done', outputs: { ok: true } };
+      },
+    };
+    const fleet = new FleetManager({ runner, stateDir: dir, captureScreenshotOnStuck: false });
+    fleet.registerDevice({ udid: 'IPHONE-L1', alias: 'locked-01', tags: ['canary'], ready: true });
+    const workflow = { name: 'locked-wf', steps: [{ id: 'act', kind: 'script', recipe: 'do-work' }] };
+
+    const res = await fleet.runCanary({ device: 'locked-01', workflow });
+    assert.equal(res.ok, false);
+    assert.equal(res.stage, 'doctor');
+    assert.equal(res.error.code, 'doctor_not_ready');
+    assert.equal(doctorCount, 1);
+    assert.equal(fleet.jobs.size, 0);
+    assert.equal(recipeCount, 0);
+
+    const skipped = await fleet.runCanary({ device: 'locked-01', workflow, runDoctor: false });
+    assert.equal(skipped.ok, true);
+    assert.equal(skipped.canary.doctorChecked, false);
+    assert.equal(doctorCount, 1);
+    assert.equal(recipeCount, 1);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
