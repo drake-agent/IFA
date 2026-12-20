@@ -19,6 +19,8 @@ IFA의 QuickJS 레시피(빠른 경로) + 선택적 AI fallback + 머니 가드�
 
 ## 1. 레시피 설치 (`ifa run` / MCP `ifa_run`에서 바로 쓰기)
 
+카카오톡 읽기·전송 레시피는 `ifa`에 내장된 `kakaoRooms`를 사용합니다. 레시피를 설치하기 전에 같은 소스 버전으로 빌드한 `ifa`를 사용하세요.
+
 ```bash
 ./app-api/install-recipes.sh
 ifa scripts
@@ -318,6 +320,6 @@ node --test app-api/test/*.test.mjs
 | 층 | 모듈 |
 | --- | --- |
 | 실행 스크립트 | `server.mjs`, `mcp-server.mjs`, `fleet-cli.mjs`, `som-cli.mjs`, `kakao-send.mjs` |
-| 표면 | `lib/http.mjs`, `lib/mcp.mjs`, `lib/http-fleet.mjs`, `lib/http-auth.mjs`, `lib/http-som.mjs` |
-| 서비스 | `lib/fleet.mjs`, `lib/fleet-rollout.mjs`, `lib/fleet-workflow.mjs`, `lib/fleet-store.mjs`, `lib/fleet-job-state.mjs`, `lib/queue.mjs`, `lib/confirmations.mjs`, `lib/pause.mjs`, `lib/fallback.mjs`, `lib/som-controller.mjs`, `lib/som.mjs`, `lib/som-render.mjs`, `lib/som-vision.mjs` |
+| 표면 | `lib/http.mjs`, `lib/app-services.mjs`, `lib/mcp.mjs`, `lib/http-fleet.mjs`, `lib/http-auth.mjs`, `lib/http-som.mjs` |
+| 서비스 | `lib/fleet.mjs`, `lib/fleet-worker.mjs`, `lib/fleet-rollout.mjs`, `lib/fleet-workflow.mjs`, `lib/fleet-store.mjs`, `lib/fleet-job-state.mjs`, `lib/queue.mjs`, `lib/confirmations.mjs`, `lib/pause.mjs`, `lib/fallback.mjs`, `lib/som-controller.mjs`, `lib/som.mjs`, `lib/som-render.mjs`, `lib/som-vision.mjs` |
 | 바닥 | `lib/ifa-runner.mjs`, `lib/settings.mjs` |

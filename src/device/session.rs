@@ -16,7 +16,6 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::apps_cache::AppCache;
-use super::gate::Intent;
 use crate::codes;
 use crate::config::Config;
 use crate::model::display::{ActiveDisplay, Canvas, Space};
@@ -59,6 +58,19 @@ pub struct Session {
 pub struct Pasted {
     saved: Clip,
     typed: Option<String>,
+}
+
+/// What is about to go out to the phone.
+pub enum Intent<'a> {
+    /// A touch or a hardware button.
+    Gesture(&'a Gesture),
+    /// Keys or text typed on `screen`; `submit` when Return, Enter or Space
+    /// goes with it.
+    Typing { screen: &'a Screen, submit: bool },
+    /// Return after text, judged on the screen the text left.
+    Submit { screen: &'a Screen },
+    /// An app brought to the front.
+    Launch,
 }
 
 impl Session {
@@ -442,5 +454,65 @@ impl Session {
     /// Orderly close before the daemon exits.
     pub async fn shutdown(&mut self) {
         self.link.shutdown().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::config::Config;
+    use crate::device::fake::Fake;
+    use crate::device::session::Session;
+    use crate::model::link::AppEntry;
+
+    fn notes() -> AppEntry {
+        AppEntry { bundle_identifier: "com.example.notes".into(), name: "Notes".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_link_keeps_no_list_of_its_own_by_default() {
+        assert!(!Fake::new().link().caches_apps());
+    }
+
+    #[tokio::test]
+    async fn a_session_keeps_an_uncached_links_list_until_a_refresh() {
+        let fake = Fake::new();
+        fake.with(|s| s.apps = vec![notes()]);
+        let mut session = Session::new(fake.link(), Arc::new(Config::default()));
+        assert!(!session.kept_apps());
+
+        // First miss fetches; the next call is a hit even though the phone changed.
+        assert_eq!(session.list_apps(false).await.unwrap(), vec![notes()]);
+        assert!(session.kept_apps());
+        fake.with(|s| s.apps = Vec::new());
+        assert_eq!(session.list_apps(false).await.unwrap(), vec![notes()]);
+        assert_eq!(fake.with(|s| s.app_lists), 1);
+
+        // A refresh fetches again and replaces the kept list.
+        assert_eq!(session.list_apps(true).await.unwrap(), Vec::<AppEntry>::new());
+        assert_eq!(fake.with(|s| s.app_lists), 2);
+
+        // An empty list is kept like any other.
+        fake.with(|s| s.apps = vec![notes()]);
+        assert_eq!(session.list_apps(false).await.unwrap(), Vec::<AppEntry>::new());
+        assert_eq!(fake.with(|s| s.app_lists), 2);
+    }
+
+    // Real case: an agent asks for a refresh right after installing an app, but the
+    // phone drops the request; the list it already had must still answer later calls.
+    #[tokio::test]
+    async fn a_failed_refresh_leaves_the_kept_list_usable() {
+        let fake = Fake::new();
+        fake.with(|s| s.apps = vec![notes()]);
+        let mut session = Session::new(fake.link(), Arc::new(Config::default()));
+        assert_eq!(session.list_apps(false).await.unwrap(), vec![notes()]);
+
+        fake.with(|s| s.fail_app_list = Some(crate::reply::Fail::invalid("phone unreachable".to_string())));
+        assert!(session.list_apps(true).await.is_err());
+        assert_eq!(fake.with(|s| s.app_lists), 2);
+
+        assert_eq!(session.list_apps(false).await.unwrap(), vec![notes()]);
+        assert_eq!(fake.with(|s| s.app_lists), 2);
     }
 }

@@ -6,6 +6,7 @@
 
 mod calls;
 mod hold;
+mod response;
 mod view;
 
 use std::path::PathBuf;
@@ -14,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::Notify;
 
 use crate::client::{Conn, Endpoint};
@@ -25,6 +26,7 @@ use crate::log;
 use crate::registry::Run;
 use crate::reply::{Fail, Fields, Res, envelope};
 use hold::{Held, Running, Watched};
+use response::{Back, final_reply, reply};
 
 /// Housekeeping period.
 const TICK: Duration = Duration::from_secs(5);
@@ -101,43 +103,6 @@ pub(crate) struct Setup {
     pub scripts: PathBuf,
     pub config: Arc<Config>,
     pub link: LinkMaker,
-}
-
-/// A second handle on a client's connection that a plain thread can write,
-/// and the one right to send that client its final reply.
-struct Back {
-    #[cfg(unix)]
-    s: std::os::unix::net::UnixStream,
-    answered: std::sync::atomic::AtomicBool,
-}
-
-impl Back {
-    #[cfg(unix)]
-    fn of(s: &tokio::net::UnixStream) -> Option<Arc<Back>> {
-        use std::os::fd::AsFd;
-        let fd = s.as_fd().try_clone_to_owned().ok()?;
-        let s = std::os::unix::net::UnixStream::from(fd);
-        s.set_nonblocking(true).ok()?;
-        Some(Arc::new(Back { s, answered: Default::default() }))
-    }
-
-    /// Take the right to send the final reply; `false` when it was taken
-    /// before (by the watchdog or by the request itself).
-    fn claim(&self) -> bool {
-        !self.answered.swap(true, std::sync::atomic::Ordering::SeqCst)
-    }
-
-    /// One write that never waits (the socket is non-blocking): a full or
-    /// closed socket drops the line, and the client sees the connection end.
-    fn say(&self, v: &Value) {
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            let _ = (&self.s).write(format!("{v}\n").as_bytes());
-        }
-        #[cfg(windows)]
-        let _ = v;
-    }
 }
 
 struct Daemon {
@@ -452,29 +417,6 @@ async fn accept_loop(mut server: Listener, daemon: Arc<Daemon>) {
         let d = daemon.clone();
         tokio::spawn(async move { serve(d, Box::new(conn), None).await });
     }
-}
-
-/// Write one line; `false` (logged) when the client is gone.
-async fn reply(conn: &mut Conn, v: &Value) -> bool {
-    let mut line = v.to_string();
-    line.push('\n');
-    let r = async {
-        conn.write_all(line.as_bytes()).await?;
-        conn.flush().await
-    }
-    .await;
-    if let Err(e) = &r {
-        log::line(&format!("connection error: {e}"));
-    }
-    r.is_ok()
-}
-
-/// Write a request's final reply unless the watchdog has answered it.
-async fn final_reply(conn: &mut Conn, back: Option<&Back>, v: &Value) -> bool {
-    if back.is_some_and(|b| !b.claim()) {
-        return false;
-    }
-    reply(conn, v).await
 }
 
 /// Wait for this request's turn at the session. While it waits, each time the

@@ -1,0 +1,27 @@
+{
+  "entryPrefixes": [
+    "app-api/fleet-cli.mjs",
+    "app-api/kakao-send.mjs",
+    "app-api/mcp-server.mjs",
+    "app-api/recipes/coupang-orders.js",
+    "app-api/recipes/coupang-product.js",
+    "app-api/recipes/coupang-search.js",
+    "app-api/recipes/kakao-chats.js",
+    "app-api/recipes/kakao-read.js",
+    "app-api/recipes/kakao-send-cancel.js",
+    "app-api/recipes/kakao-send-confirm.js",
+    "app-api/recipes/kakao-send-prepare.js",
+    "app-api/recipes/toss-accounts.js",
+    "app-api/recipes/toss-transactions.js",
+    "app-api/server.mjs",
+    "app-api/som-cli.mjs",
+    "app-api/som/render_som.py",
+    "app-api/som/vision_sidecar.py",
+    "src/script/examples/calculator-multiply.js",
+    "src/script/examples/clock-world-list.js",
+    "src/script/examples/settings-list.js",
+    "src/script/examples/settings-version.js",
+    "src/script/kakao-rooms.js",
+    "src/script/prelude.js"
+  ]
+}

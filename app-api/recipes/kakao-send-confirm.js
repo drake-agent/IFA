@@ -1,4 +1,5 @@
 // [2단계 승인 후 전송] 사용자가 명시적으로 확인한 뒤에만 카카오톡 메시지를 실제로 전송합니다
+const { screenSize, centerOf, findInputField, norm, rowRoomName, headerMatchesRoom } = kakaoRooms;
 const confirmed = args.confirmed === true || args.confirmed === 'true';
 if (!confirmed) {
   throw new Error('확인되지 않은 전송 요청입니다: args.confirmed = true 가 필요합니다');
@@ -12,32 +13,6 @@ const app = typeof args.app === 'string' && args.app.trim() ? args.app.trim() : 
 const MONEY_SCREEN_RE = /카카오페이|kakaopay|송금|이체|보낼까요|보낼\s*금액|얼마를\s*보낼까요|받는\s*분|받는\s*사람|결제|선물하기|정산하기|계좌번호|잔액|\d\s*원|₩\s*\d|\$\s*\d|\d\s*krw/i;
 const SAFE_SEND_LABELS = new Set(['전송', '메시지 전송', '보내기', 'send']);
 
-function screenSize(s) {
-  return {
-    width: (s && s.screen && s.screen.width) || (s && s.width) || 390,
-    height: (s && s.screen && s.screen.height) || (s && s.height) || 844,
-  };
-}
-
-function centerOf(el) {
-  return { x: Math.round(el.frame.x + el.frame.w / 2), y: Math.round(el.frame.y + el.frame.h / 2) };
-}
-
-function norm(s) {
-  return String(s || '').replace(/\s+/g, '').toLowerCase();
-}
-
-function cleanHeaderTitle(label) {
-  return String(label || '')
-    .trim()
-    .replace(/\s*(?:\(\d+\)|\d+)$/, '')
-    .trim();
-}
-
-function rowRoomName(label) {
-  return cleanHeaderTitle(String(label || '').split(',')[0].trim());
-}
-
 function assertNotMoneyScreen(screen) {
   const hit = (screen.elements || []).find((e) => {
     if (e.on_screen === false || e.role === 'application') return false;
@@ -47,32 +22,6 @@ function assertNotMoneyScreen(screen) {
   if (hit) {
     throw new Error(`안전 차단: 금융/카카오페이 화면이 감지되어 전송을 중단합니다 (${hit.label || hit.value || ''})`);
   }
-}
-
-function headerMatchesRoom(screen, targetRoom) {
-  const wanted = norm(targetRoom);
-  return (screen.elements || []).find((e) => {
-    if (e.on_screen === false || !e.frame || typeof e.label !== 'string') return false;
-    const isTopBar = e.role === 'header' || e.frame.y < 105;
-    if (!isTopBar) return false;
-    return norm(e.label) === wanted || norm(cleanHeaderTitle(e.label)) === wanted;
-  });
-}
-
-function findInputField(screen) {
-  const { height } = screenSize(screen);
-  return (
-    (screen.elements || []).find(
-      (e) =>
-        e.on_screen !== false &&
-        e.frame &&
-        e.frame.y > height * 0.4 &&
-        (e.role === 'text_field' || e.role === 'search_field' || (e.traits || []).includes('text_field')),
-    ) ||
-    (screen.elements || []).find(
-      (e) => e.on_screen !== false && e.frame && e.frame.y > height * 0.4 && typeof e.label === 'string' && /메시지\s*입력|입력창/.test(e.label),
-    )
-  );
 }
 
 function findSafeSendButton(screen) {
