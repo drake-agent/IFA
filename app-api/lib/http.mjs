@@ -1,17 +1,13 @@
 import http from 'node:http';
 import { networkInterfaces as osNetworkInterfaces } from 'node:os';
-import { CallQueue } from './queue.mjs';
-import { ConfirmationStore, confirmAndSend } from './confirmations.mjs';
-import { createIfaRunner, validateUdid } from './ifa-runner.mjs';
-import { PauseController } from './pause.mjs';
-import { SomController } from './som-controller.mjs';
-import { FleetManager } from './fleet.mjs';
+import { createAppServices } from './app-services.mjs';
+import { confirmAndSend } from './confirmations.mjs';
+import { validateUdid } from './ifa-runner.mjs';
 import { createRequestAuth } from './http-auth.mjs';
 import { handleFleetRoute } from './http-fleet.mjs';
 import { handleSomRoute } from './http-som.mjs';
 import {
   checkReadOnlyInstruction,
-  createCommandFallback,
   validateAnswerAgainstShape,
   validateAnswerShapeSchema,
 } from './fallback.mjs';
@@ -84,44 +80,8 @@ function classifyIfaFailure(result) {
  * Create the PhoneUse-style HTTP App API server backed by `ifa`.
  */
 export function createAppApiServer(options = {}) {
-  const runner = options.runner || createIfaRunner(options.ifa);
-  const queue = options.queue || new CallQueue();
-  const confirmations = options.confirmations || new ConfirmationStore(options.confirmationsOptions);
-  const pauseController = options.pauseController || new PauseController();
-  const somController =
-    options.somController ||
-    new SomController({
-      runner,
-      pauseController,
-      ...(options.somOptions || {}),
-    });
-  const aiFallback = options.aiFallback !== undefined ? options.aiFallback : createCommandFallback();
-  const defaultVisionHandler =
-    typeof aiFallback === 'function'
-      ? async ({ udid, step, error, observation }) => {
-          const fb = await aiFallback({
-            app: 'fleet',
-            action: 'vision_recover',
-            udid,
-            instruction:
-              step.visionInstruction ||
-              `Recover from screen failure (${error.code}: ${error.message}) so step "${step.id}" can proceed.`,
-            observation,
-            readOnly: false,
-          });
-          return fb && fb.ok ? { ok: true, retryStep: fb.retryStep !== false, output: fb.answer } : { ok: false, message: fb?.error?.message };
-        }
-      : null;
-  const fleet =
-    options.fleet ||
-    new FleetManager({
-      runner,
-      callQueue: queue,
-      pauseController,
-      somController,
-      visionHandler: defaultVisionHandler,
-      ...(options.fleetOptions || {}),
-    });
+  const { runner, queue, confirmations, pauseController, somController, fleet, aiFallback } =
+    createAppServices(options, { http: true });
   const apiToken = options.apiToken !== undefined ? options.apiToken : env('APP_API_TOKEN');
   // Separate human-approval secret for /confirm so an agent holding only APP_API_TOKEN cannot self-approve sends.
   const confirmToken =

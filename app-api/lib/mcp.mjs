@@ -1,9 +1,6 @@
-import { CallQueue } from './queue.mjs';
-import { ConfirmationStore, confirmAndSend } from './confirmations.mjs';
-import { createIfaRunner, validateUdid } from './ifa-runner.mjs';
-import { PauseController } from './pause.mjs';
-import { SomController } from './som-controller.mjs';
-import { FleetManager } from './fleet.mjs';
+import { createAppServices } from './app-services.mjs';
+import { confirmAndSend } from './confirmations.mjs';
+import { validateUdid } from './ifa-runner.mjs';
 import { env, LIMITS } from './settings.mjs';
 
 const DEFAULT_KAKAO_BUNDLE = 'com.iwilab.KakaoTalk';
@@ -388,26 +385,8 @@ function stripImageAndFormatToolResult(payload, isError = false) {
  * Create a JSON-RPC 2.0 MCP message handler exposing SoM + Coupang/Toss/KakaoTalk + Pause/Resume.
  */
 export function createAppApiMcpHandler(options = {}) {
-  const runner = options.runner || createIfaRunner(options.ifa);
-  const queue = options.queue || new CallQueue();
-  const confirmations = options.confirmations || new ConfirmationStore(options.confirmationsOptions);
-  const pauseController = options.pauseController || new PauseController();
-  const somController =
-    options.somController ||
-    new SomController({
-      runner,
-      pauseController,
-      ...(options.somOptions || {}),
-    });
-  const fleet =
-    options.fleet ||
-    new FleetManager({
-      runner,
-      callQueue: queue,
-      pauseController,
-      somController,
-      ...(options.fleetOptions || {}),
-    });
+  const { runner, queue, confirmations, pauseController, somController, fleet } =
+    createAppServices(options);
   const confirmToken =
     options.confirmToken !== undefined ? options.confirmToken : env('APP_API_CONFIRM_TOKEN');
   const allowMcpConfirm = options.allowMcpConfirm === true;

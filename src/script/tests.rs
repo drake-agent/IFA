@@ -66,6 +66,20 @@ fn fail_json(r: Res<Fields>) -> Value {
 }
 
 #[tokio::test]
+async fn kakao_read_uses_the_embedded_room_helpers() {
+    let mut fake = Fake::default().answer(
+        "read",
+        json!({"ok": true, "elements": [{"role": "header", "label": "Family (4)", "frame": {"y": 50}}]}),
+    );
+    fake = fake.answer("launch", json!({"ok": true, "outcome": "done", "foreground": true, "pid": 73}));
+    fake.front = Some((vec![73], vec!["KakaoTalk".into()]));
+    let code = include_str!("../../app-api/recipes/kakao-read.js");
+    let r = go(&mut fake, code, json!({"room": "Family"})).await.unwrap();
+    assert_eq!(r["outputs"]["verifiedHeader"], "Family (4)");
+    assert_eq!(fake.names(), ["launch", "read"]);
+}
+
+#[tokio::test]
 async fn scripting_t01_outputs_logs_counts() {
     let mut fake = Fake::default();
     let code = "const page = read();\noutput('readable', page.ok);\nlog('seen', { city: args.city });\nreturn { city: args.city };";

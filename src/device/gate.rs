@@ -19,18 +19,7 @@ use crate::{
     rules::{Applied, Rules, cannot_judge},
 };
 
-/// What is about to go out to the phone.
-pub enum Intent<'a> {
-    /// A touch or a hardware button.
-    Gesture(&'a Gesture),
-    /// Keys or text typed on `screen`; `submit` when Return, Enter or Space
-    /// goes with it.
-    Typing { screen: &'a Screen, submit: bool },
-    /// Return after text, judged on the screen the text left.
-    Submit { screen: &'a Screen },
-    /// An app brought to the front.
-    Launch,
-}
+pub use super::session::Intent;
 
 /// What the money guard judged a gesture on.
 enum Judged {

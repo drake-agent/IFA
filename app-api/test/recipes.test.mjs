@@ -84,8 +84,11 @@ function runRecipeMock(recipeName, args, phone) {
     },
   };
 
+  const rooms = fs.readFileSync(path.resolve(RECIPES_DIR, '../../src/script/kakao-rooms.js'), 'utf8');
+  const context = vm.createContext(sandbox);
+  vm.runInContext(rooms, context);
   const wrapped = `(function(args) { "use strict";\n${code}\n})(args)`;
-  const result = vm.runInNewContext(wrapped, sandbox, { filename: `${recipeName}.js` });
+  const result = vm.runInContext(wrapped, context, { filename: `${recipeName}.js` });
   const merged = result && typeof result === 'object' ? { ...outputs, ...result } : outputs;
   return { outputs: merged, calls, logs };
 }
