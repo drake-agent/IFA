@@ -195,12 +195,14 @@ async fn batch_kinds_send_the_right_calls() {
 #[tokio::test]
 async fn batch_is_not_sent_only_before_any_input() {
     let missing = json!({"ok": false, "outcome": "not_sent", "error": {"code": "not_found", "message": "no element"}});
+    let searched = json!({"ok": false, "outcome": "done", "error": {"code": "not_found", "message": "no element"}});
     for (steps, outcome, sent) in [
         (json!([{"wait_for": "a"}, {"fly": "away"}]), Outcome::NotSent, None),
         (json!([{"key": "return"}, {"fly": "away"}]), Outcome::Unknown, Some(1)),
+        (json!([{"scroll_until": {"selector": "a", "max": 1}}]), Outcome::Unknown, Some(1)),
         (json!([{"key": "return"}, {"swipe": "up"}, {"read_field": {"selector": "a"}}]), Outcome::Unknown, Some(2)),
     ] {
-        let mut fake = Fake::default().answer("read_field", missing.clone());
+        let mut fake = Fake::default().answer("read_field", missing.clone()).answer("scroll", searched.clone());
         let e = go(&mut fake, steps.clone()).await.unwrap_err();
         assert_eq!((e.outcome, e.extra.get("inputs_sent").and_then(Value::as_u64)), (outcome, sent), "{steps}");
         assert_eq!(e.hint.is_some(), outcome == Outcome::Unknown, "{steps}");

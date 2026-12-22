@@ -133,7 +133,9 @@ impl Batch {
         );
         f.hint = at.hint.or(inner.hint);
         if self.inputs_sent > 0 {
-            f = f.after_input();
+            // A step's `done` says how that step ended, not the batch.
+            f.outcome = Outcome::Unknown;
+            f.hint = f.hint.or_else(|| Some(crate::reply::may_have_gone_out()));
         }
         f.extra.insert(
             "failed_step".into(),
