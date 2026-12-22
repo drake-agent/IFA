@@ -30,6 +30,9 @@ use response::{Back, final_reply, reply};
 
 /// Housekeeping period.
 const TICK: Duration = Duration::from_secs(5);
+/// How soon housekeeping tries again when something holds the session. Not a
+/// multiple of the script-recording poll, so the two do not keep colliding.
+const BUSY_RETRY: Duration = Duration::from_millis(100);
 /// Reason a capture or recording ends with when the daemon is stopped.
 pub const STOPPED_REASON: &str = "the daemon was stopped (ifa stop, or replaced by a newer build)";
 /// Reason when it exits for idleness.
@@ -726,6 +729,7 @@ async fn housekeeping(daemon: Arc<Daemon>) {
         every.tick().await;
         // Queued requests count from here, as behind a request of the default budget.
         let Some(mut state) = daemon.session.try_take(Duration::from_secs(crate::registry::DEFAULT_BUDGET_SECS)) else {
+            every.reset_after(BUSY_RETRY);
             continue;
         };
         if let Some(ctx) = state.ctx.as_mut() {
