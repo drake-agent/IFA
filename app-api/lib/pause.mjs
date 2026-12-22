@@ -1,7 +1,7 @@
 /**
  * Per-phone human takeover (`pause` / `resume`) controller.
- * When paused, all mutating actions (`tap`, `type`, `scroll`, `kakao/confirm`)
- * return `409 paused_for_human` without touching the device so the user can
+ * While a phone is paused, `CallQueue` ends every call that could touch it with
+ * `paused_for_human`; only screen observation and `wait_auth` still run. The user can
  * act directly on their iPhone (Face ID, OTP, CAPTCHA, payment, etc.).
  */
 export class PauseController {
@@ -44,8 +44,14 @@ export class PauseController {
     return { ...entry };
   }
 
+  /**
+   * Without a UDID a pause or a call may mean any phone, so an unnamed pause stops calls to
+   * every phone, and an unnamed call is stopped by any pause. `pause.udid` names the one to resume.
+   */
   assertNotPaused(udid = null) {
-    const entry = this.pausedDevices.get(this._key(udid));
+    const entry =
+      this.pausedDevices.get(this._key(udid)) ||
+      (udid ? this.pausedDevices.get(this._key(null)) : this.pausedDevices.values().next().value);
     if (!entry) return { ok: true };
     return {
       ok: false,
@@ -55,4 +61,9 @@ export class PauseController {
       pause: { ...entry },
     };
   }
+}
+
+/** The call result for a refused `assertNotPaused` check. */
+export function pausedOutcome({ code, message, pause }) {
+  return { state: 'needs_user_control', path: 'pause', error: { code, message, pause } };
 }

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { pausedOutcome } from './pause.mjs';
 import { LIMITS } from './settings.mjs';
 
 /** Which confirmation state may follow which. States with no entry after them are terminal. */
@@ -244,28 +245,30 @@ export class ConfirmationStore {
 }
 
 /**
- * Run one approved KakaoTalk send: claim -> pause check -> phone queue -> re-validate -> send
+ * Run one approved KakaoTalk send: claim -> phone queue -> pause check -> re-validate -> send
  * -> mark sent / unknown / failed. `send(pending)` performs `kakao-send-confirm` and resolves to
  * `{ state, path, answer?, error?, outcome? }`; the send counts as `unknown` (input may have
  * reached the phone, check KakaoTalk before retrying) when `outcome` or `error.outcome` is
  * `'unknown'`.
  *
- * Resolves to `{ ok: false, claim }` when the claim is refused, `{ ok: false, pause }` when the
- * phone is paused for a human (the confirmation is marked failed), or `{ ok: true, call }` with
- * the queue call record.
+ * Resolves to `{ ok: false, claim }` when the claim is refused, or `{ ok: true, call }` with the
+ * queue call record. On a phone paused for a human the call ends `needs_user_control` and the
+ * confirmation is marked failed.
  */
 export async function confirmAndSend({ store, queue, pause, confirmationId, approval, waitMs, send }) {
   const claimed = store.claimForConfirm(confirmationId, approval);
   if (!claimed.ok) return { ok: false, claim: claimed };
 
   const pending = claimed.item;
-  const pauseCheck = pause.assertNotPaused(pending.udid);
-  if (!pauseCheck.ok) {
-    store.markFailed(confirmationId, { code: pauseCheck.code, message: pauseCheck.message });
-    return { ok: false, pause: pauseCheck };
-  }
+  // The worker checks the pause itself, so a refused send also settles its confirmation.
+  const meta = { app: 'kakao', action: 'send_confirm', udid: pending.udid, waitMs, runWhilePaused: true };
+  const call = await queue.enqueue(meta, async () => {
+    const pauseCheck = pause.assertNotPaused(pending.udid);
+    if (!pauseCheck.ok) {
+      const refused = pausedOutcome(pauseCheck);
+      return { ...refused, confirmation: store.markFailed(confirmationId, refused.error) };
+    }
 
-  const call = await queue.enqueue({ app: 'kakao', action: 'send_confirm', udid: pending.udid, waitMs }, async () => {
     const validNow = store.checkValidBeforeSend(confirmationId);
     if (!validNow.ok) {
       return {
