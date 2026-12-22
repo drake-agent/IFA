@@ -665,11 +665,6 @@ export function createAppApiServer(options = {}) {
           sendJson(res, status, { error: { code, message } });
           return;
         }
-        if (confirmed.pause) {
-          const { code, message, pause } = confirmed.pause;
-          sendJson(res, 409, { state: 'needs_user_control', error: { code, message, pause } });
-          return;
-        }
         const { call } = confirmed;
         respondCall(res, call);
         return;

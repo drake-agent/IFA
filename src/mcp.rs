@@ -7,6 +7,7 @@
 //! `udid`. Calls are queued per phone, so calls to one phone run one at a
 //! time in arrival order while calls to different phones run side by side.
 
+mod rows;
 pub mod tools;
 
 use std::collections::HashMap;
@@ -24,7 +25,8 @@ use crate::reply::{Fail, Res, envelope};
 const DEFAULT_PROTOCOL: &str = "2025-06-18";
 
 const INSTRUCTIONS: &str = "This server drives a real iPhone through its accessibility tree. \
-Read the screen with ifa_read, then act with ifa_tap, ifa_type and ifa_scroll; every result carries \
+Read the screen with ifa_read, then act with ifa_tap, ifa_type and ifa_scroll; each entry of `elements` \
+is one element: [id] role \"label\" value=\"...\" #identifier hint=\"...\" x,y widthxheight, then its flags; every result carries \
 screen_changed, so check it. After typing, also check value_changed and warning (verified only means the \
 value was read back), and never retype on your own when a warning comes back. For a sequence you already \
 know, prefer one ifa_script call (or a saved script through ifa_run) over many single calls. An outcome of \
@@ -364,8 +366,9 @@ async fn select(phone: &Phone) -> Phone {
     }
 }
 
-/// The `tools/call` reply around a result object.
-fn tool_reply(id: Value, result: Value) -> Value {
+/// The `tools/call` reply around a result object, its screen elements as rows.
+fn tool_reply(id: Value, mut result: Value) -> Value {
+    rows::compact(&mut result);
     let is_error = result.get("ok") != Some(&Value::Bool(true));
     rpc_result(id, json!({"content": [{"type": "text", "text": result.to_string()}], "isError": is_error}))
 }

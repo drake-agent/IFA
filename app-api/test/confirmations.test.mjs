@@ -179,8 +179,8 @@ test('confirmAndSend stops before sending on a bad claim, a pause or an expiry i
 
   const paused = harness({ paused: true, sendResult: null });
   const p = await paused.run();
-  assert.equal(p.ok, false);
-  assert.equal(p.pause.code, 'paused_for_human');
+  assert.equal(p.call.state, 'needs_user_control');
+  assert.equal(p.call.error.code, 'paused_for_human');
   assert.equal(paused.store.get(paused.confirmationId).state, 'failed');
 
   const late = harness({ queueDelayMs: 120_000, sendResult: null });

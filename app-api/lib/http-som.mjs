@@ -10,7 +10,7 @@ export async function handleSomRoute({ method, pathname, req, res, queue, somCon
     const body = await readJsonBody(req);
     const udid = validateUdid(body.udid);
     const call = await queue.enqueue(
-      { app: 'som', action: 'observe', udid, waitMs: body.waitMs },
+      { app: 'som', action: 'observe', udid, waitMs: body.waitMs, runWhilePaused: true },
       () =>
         somController.observe({
           udid,
@@ -124,7 +124,7 @@ export async function handleSomRoute({ method, pathname, req, res, queue, somCon
     const body = await readJsonBody(req);
     const udid = validateUdid(body.udid);
     const call = await queue.enqueue(
-      { app: 'som', action: 'wait_auth', udid, waitMs: body.waitMs ?? 35_000 },
+      { app: 'som', action: 'wait_auth', udid, waitMs: body.waitMs ?? 35_000, runWhilePaused: true },
       () =>
         somController.waitAuth({
           udid,

@@ -8,9 +8,9 @@ import { createCommandFallback } from './fallback.mjs';
 
 export function createAppServices(options, { http = false } = {}) {
   const runner = options.runner || createIfaRunner(options.ifa);
-  const queue = options.queue || new CallQueue();
-  const confirmations = options.confirmations || new ConfirmationStore(options.confirmationsOptions);
   const pauseController = options.pauseController || new PauseController();
+  const queue = options.queue || new CallQueue({ pauseController });
+  const confirmations = options.confirmations || new ConfirmationStore(options.confirmationsOptions);
   const somController =
     options.somController ||
     new SomController({

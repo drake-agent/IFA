@@ -401,7 +401,7 @@ export function createAppApiMcpHandler(options = {}) {
     }
 
     if (name === 'som_observe') {
-      const res = await queue.enqueue({ app: 'som', action: 'observe', udid }, () =>
+      const res = await queue.enqueue({ app: 'som', action: 'observe', udid, runWhilePaused: true }, () =>
         somController.observe({
           udid,
           som: args.som !== false,
@@ -471,7 +471,7 @@ export function createAppApiMcpHandler(options = {}) {
     }
 
     if (name === 'som_wait_auth') {
-      const res = await queue.enqueue({ app: 'som', action: 'wait_auth', udid, waitMs: LIMITS.maxWaitMs }, () =>
+      const res = await queue.enqueue({ app: 'som', action: 'wait_auth', udid, waitMs: LIMITS.maxWaitMs, runWhilePaused: true }, () =>
         somController.waitAuth({
           udid,
           timeoutMs: args.timeout_ms ?? LIMITS.defaultWaitMs,
@@ -565,13 +565,14 @@ export function createAppApiMcpHandler(options = {}) {
       if (!cancelled.ok) {
         return stripImageAndFormatToolResult({ ok: false, error: cancelled }, true);
       }
+      let clearResult = null;
       if (!cancelled.alreadyCancelled && before && before.stage === 'draft') {
-        await queue.enqueue({ app: 'kakao', action: 'send_cancel', udid: before.udid }, async () => {
+        clearResult = await queue.enqueue({ app: 'kakao', action: 'send_cancel', udid: before.udid }, async () => {
           await runner.runRecipe('kakao-send-cancel', { room: before.room, message: before.message, clearInput: true }, { udid: before.udid });
           return { state: 'succeeded', path: 'recipe', answer: { cancelled: true } };
         });
       }
-      return stripImageAndFormatToolResult({ ok: true, confirmation: cancelled.item }, false);
+      return stripImageAndFormatToolResult({ ok: true, confirmation: cancelled.item, clearResult }, false);
     }
 
     if (name === 'kakao_send_confirm') {
@@ -624,9 +625,6 @@ export function createAppApiMcpHandler(options = {}) {
       });
       if (confirmed.claim) {
         return stripImageAndFormatToolResult({ ok: false, error: confirmed.claim }, true);
-      }
-      if (confirmed.pause) {
-        return stripImageAndFormatToolResult({ ok: false, state: 'needs_user_control', error: confirmed.pause }, true);
       }
       const res = confirmed.call;
       return stripImageAndFormatToolResult(res, res.state !== 'succeeded');

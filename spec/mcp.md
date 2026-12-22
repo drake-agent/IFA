@@ -70,6 +70,17 @@ have gone out, so read the screen and never resend.
  "isError": <true unless the result object has "ok": true>}
 ```
 
+**Element rows.** In a tool result the top-level `elements` array holds one line of text per element, not the element
+object of `accessibility.md` §5.6 (the CLI and scripts keep the object):
+
+```
+[<id>] <role> "<label>" value="<value>" #<identifier> hint="<hint>" <x>,<y> <w>x<h> <traits> <flags> pid=<pid>
+```
+
+An absent part is left out. Frame numbers are rounded to 0.1 pt. `<traits>` leaves out the one the role repeats and
+those a flag says. Flags: `selected`, `focused`, `disabled`, `offscreen`. `pid` appears only when it is not the front
+app's (`apps[0]`). `parent` and `depth` are not shown; `within=` in a selector still uses them.
+
 So `isError` is `true` for every `ok: false`, including the one `ok: false` with `outcome: "done"` (`ifa_scroll` with
 `until` that did not find its target).
 
@@ -141,8 +152,8 @@ launch and dnd. The argument parsing of syslog, record, record_script and doctor
 |---|---|---|---|---|
 | `ifa_devices` | — | none | List the phones (see "Several phones"). | as `ifa devices` (`count`, `selected`, `devices`, `discovery_error`, `discovery_warnings`) plus `default` |
 | `ifa_connect` | `ip` | `ip` string; link-local IPv6 needs `%<numeric interface index>` | Verify a paired phone at that address (paired session + reported UDID) and save the address for later commands. Does not repair discovery. Details: `device-protocol.md`, `cli.md` (`ifa connect`). | per `cli.md` |
-| `ifa_read` | — | `app` bool (only the front app's elements), `all` bool (include off-screen), `full` bool (wait for identifiers, ~0.6 s more), `max_age_ms` int (accept a cached reading this young; absent = always a fresh reading, ~1.2 s) | Read the screen. | `screen {width, height}`, `apps`, `count`, `pass` (`"full"` or `"initial"`), `seq`, `elements`, optional `warning` (`display_unknown`). Element shape: `accessibility.md`. |
-| `ifa_find` | `selector` | `selector`, `all` bool | Fresh reading, then every element the selector matches (no ambiguity error). | `selector` (normalized description), `count`, `elements` (full element objects); `note` when the selector uses `id` but the reading carried no identifiers: `this reading came without identifiers, so id= could not match; try again` |
+| `ifa_read` | — | `app` bool (only the front app's elements), `all` bool (include off-screen), `full` bool (wait for identifiers, ~0.6 s more), `max_age_ms` int (accept a cached reading this young; absent = always a fresh reading, ~1.2 s) | Read the screen. | `screen {width, height}`, `apps`, `count`, `pass` (`"full"` or `"initial"`), `seq`, `elements`, optional `warning` (`display_unknown`). Element shape: "Element rows" above. |
+| `ifa_find` | `selector` | `selector`, `all` bool | Fresh reading, then every element the selector matches (no ambiguity error). | `selector` (normalized description), `count`, `elements` (element rows); `note` when the selector uses `id` but the reading carried no identifiers: `this reading came without identifiers, so id= could not match; try again` |
 | `ifa_tap` | `target` | `target` = selector or `"x,y"`; `long_ms` int 1..60000 (hold); `double` bool; `no_wait` bool | One tap (see `scripting.md` "Tap"). Does not wait for the target to appear (scripts and batches do). | `sent`, `verified`, `screen_changed`, `x`, `y`, `element`?, `app_changed`/`app`?, `note`?; unless `no_wait`: `screen`, `apps`, `count`, `seq`, `elements` of the settled screen |
 | `ifa_swipe` | — | `direction` ∈ up/down/left/right, or `from`+`to` (each `[x, y]`); `duration_ms` default 250, clamped 50..10000; `drag` bool (ease to a stop instead of a flick) | One-finger swipe. | `sent`, `verified`, `screen_changed`, `from`, `to`, `note`? |
 | `ifa_pinch` | — | `direction` in/out (= scale 0.5 / 2), or `scale` 0.25..4; `rotate` degrees -180..180, clockwise positive; `at` selector or `"x,y"` (default: middle of the screen); `duration_ms` default 500, clamped 100..10000 | Two-finger pinch/spread/rotate. | `sent`, `verified`, `screen_changed`, `center [x, y]`, `scale`, `rotate`, `span [start, end]`, `note`? |
@@ -262,6 +273,7 @@ REAL-PHONE: Control Center layout, labels and the 800 ms hold opening the list w
 14. `ifa_scripts` → `count` ≥ 4 and the four built-in names present with non-empty descriptions.
 15. A successful tool result → `content[0].type == "text"`, its text parses to an object with `ok: true`,
     `isError: false`.
+    A result with `elements` lists them as rows ("Element rows" above); other fields are unchanged.
 16. `ifa_pinch` schema properties are exactly `at, direction, duration_ms, rotate, scale, udid`, none required,
     `direction` enum `["in","out"]`.
 17. `ifa_syslog` schema requires only `action` with enum `start, read, stop, status` and has `after, grep, max,
