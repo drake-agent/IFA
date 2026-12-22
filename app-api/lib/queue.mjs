@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { pausedOutcome } from './pause.mjs';
 import { LIMITS } from './settings.mjs';
 
 /**
@@ -6,7 +7,8 @@ import { LIMITS } from './settings.mjs';
  * Calls targeting the same UDID run strictly one at a time; different UDIDs run in parallel.
  */
 export class CallQueue {
-  constructor({ maxStoredCalls = 500 } = {}) {
+  constructor({ pauseController, maxStoredCalls = 500 }) {
+    this.pauseController = pauseController;
     this.maxStoredCalls = maxStoredCalls;
     this.calls = new Map();
     this.deviceTails = new Map();
@@ -53,8 +55,11 @@ export class CallQueue {
   /**
    * Enqueue a job on a specific phone queue and optionally wait up to `waitMs`.
    * The worker returns `{ state?, path?, answer?, confirmation?, error? }`.
+   * If the phone is paused when its turn comes, the worker does not run and the call ends
+   * `needs_user_control`. `runWhilePaused` is for workers that only look at the screen or
+   * check the pause themselves.
    */
-  async enqueue({ app, action, udid = null, waitMs = LIMITS.defaultWaitMs }, worker) {
+  async enqueue({ app, action, udid = null, waitMs = LIMITS.defaultWaitMs, runWhilePaused = false }, worker) {
     const callId = `call_${randomUUID()}`;
     const key = (udid || 'default').toLowerCase();
     const record = {
@@ -86,7 +91,8 @@ export class CallQueue {
         record.state = 'running';
         record.startedAt = new Date().toISOString();
         try {
-          const outcome = await worker(record);
+          const pause = runWhilePaused ? { ok: true } : this.pauseController.assertNotPaused(udid);
+          const outcome = pause.ok ? await worker(record) : pausedOutcome(pause);
           record.path = outcome.path ?? record.path ?? 'recipe';
           record.state = outcome.state || 'succeeded';
           if (outcome.answer !== undefined) record.answer = outcome.answer;

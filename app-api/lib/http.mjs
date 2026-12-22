@@ -317,7 +317,8 @@ export function createAppApiServer(options = {}) {
             action: body.action || 'retry',
             confirmUnknown: body.confirmUnknown === true,
           });
-          sendJson(res, 200, fleetResumed || pauseController.resume(udid));
+          const resumed = pauseController.resume(udid);
+          sendJson(res, 200, fleetResumed || resumed);
           return;
         }
       }
@@ -663,11 +664,6 @@ export function createAppApiServer(options = {}) {
         if (confirmed.claim) {
           const { status, code, message } = confirmed.claim;
           sendJson(res, status, { error: { code, message } });
-          return;
-        }
-        if (confirmed.pause) {
-          const { code, message, pause } = confirmed.pause;
-          sendJson(res, 409, { state: 'needs_user_control', error: { code, message, pause } });
           return;
         }
         const { call } = confirmed;

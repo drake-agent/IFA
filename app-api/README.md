@@ -237,6 +237,12 @@ claude mcp add ifa-apps -- node /절대경로/app-api/mcp-server.mjs
 
 - `kakao_send_confirm`은 AI 자가 승인을 막기 위해 **기본 비활성화**되어 있으며, `APP_API_CONFIRM_TOKEN` 환경변수를 설정한 경우에만 해당 `confirm_token`으로 승인 실행할 수 있습니다.
 
+`device_pause`(HTTP는 `/v1/devices/:udid/pause`)로 멈춘 폰에서는 쿠팡·토스·카톡 기능, `/ask`, SoM 조작이 모두 `paused_for_human`으로 끝나고, 화면 관찰(`som_observe`)과 `som_wait_auth`만 실행됩니다.
+
+- 멈추기 전에 줄 서 있던 호출도 차례가 오면 거절됩니다. 이미 실행 중이던 호출은 끝까지 갑니다.
+- UDID 없이 멈추면 모든 폰의 호출이 멈춥니다. 플릿 작업은 폰의 UDID로 멈춰야 합니다.
+- 이 서버를 거치지 않고 `ifa`를 직접 부르는 명령은 막지 않습니다.
+
 ### HTTP API 엔드포인트
 
 ```bash
