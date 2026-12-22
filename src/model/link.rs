@@ -89,6 +89,8 @@ pub struct LaunchRequest {
     pub restart: bool,
     pub arguments: Vec<String>,
     pub environment: Vec<(String, String)>,
+    /// A link for the app to open.
+    pub url: Option<String>,
 }
 
 /// What the clipboard held, as far as ifa may know.

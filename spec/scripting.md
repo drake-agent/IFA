@@ -56,7 +56,7 @@ argument; the positional argument wins on a clash.
 | `type(text, opts)` | `type`, `{...opts, text: String(text)}` (`clear`, `submit`) | result |
 | `key(name, opts)` | `key`, `{...opts, key: name}` | result |
 | `button(name, opts)` | `button`, `{...opts, button: name}` | result |
-| `launch(app, opts)` | `launch`, `{...opts, app}` (`restart`, `arguments`, `environment`) | result |
+| `launch(app, opts)` | `launch`, `{...opts, app}` (`restart`, `url`, `arguments`, `environment`) | result |
 | `apps()` | `apps`, `{}` | result |
 | `waitFor(selector, opts)` | `wait_for`, `{...opts, selector}` (`timeout_ms`, default 8000) | result with `element` (brief) |
 | `readField(spec)` | `read_field`, spec (`selector`, `take`, `regex`, `timeout_ms`) | **the text value only** (a string) |
@@ -356,7 +356,7 @@ runs once more.
 
 | Kind | Body | Behavior | Record fields |
 |---|---|---|---|
-| `launch` | app string, or `{app, restart, arguments, environment}` (strict) | `launch`; `foreground` not true → `unknown` `launch_not_verified` `<app> was launched but is not in front` | `bundle_id`, `pid` |
+| `launch` | app string, or `{app, restart, url, arguments, environment}` (strict) | `launch`; `foreground` not true → `unknown` `launch_not_verified` `<app> was launched but is not in front` | `bundle_id`, `pid` |
 | `wait_for` | selector, or `{selector, timeout_ms}` (default 8000) | §6.1 | `element` |
 | `assert` | selector or `{selector}` | wait up to 1500 ms (§6.1); failure becomes `assert_failed` `expected <selector description> on screen` (outcome `not_sent`) | `element` |
 | `tap` | selector, or `{selector, timeout_ms (5000), settle (true), long_ms, double, no_wait}` | wait for it (§6.1), settle unless `settle: false` (§6.2), tap (§4.3). A `"x,y"` string here is read as a label, not a point. | `screen_changed`, `element` |

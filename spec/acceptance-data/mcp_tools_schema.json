@@ -296,6 +296,9 @@
         "restart": {
           "type": "boolean"
         },
+        "url": {
+          "type": "string"
+        },
         "arguments": {
           "type": "array",
           "items": {

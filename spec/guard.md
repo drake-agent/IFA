@@ -34,7 +34,7 @@ must not be able to skip it: build it so a touch, key, typed text or launch cann
 | `ifa key` (any key or combo) | Refused in a finance app (`check_typing`). Return, keypad Enter or Space additionally go through the submit check (`check_submit`) |
 | `ifa type` text | Refused in a finance app (`check_typing`). With submit (Return after typing): submit check before anything is typed, and again on a fresh reading after the paste, before Return goes out |
 | Keyboard key **tapped** on screen (an element with role `key` whose label is a submit key) | Point check, plus the submit check (§1.7) |
-| `ifa launch` | Never refused; it marks the screen as changed (§1.9) |
+| `ifa launch` | Refused only with a link (`url`) for a finance app, by bundle id or installed name: what the link does cannot be judged. It marks the screen as changed (§1.9) |
 
 A refusal sends nothing to the phone (outcome `not_sent`), except where a list of taps or a typed text already went out
 (see §1.8).
@@ -239,7 +239,8 @@ and it disagree, `src/rules.rs` wins.
 
 **Where they are judged.** In the one gate (§1.1), after the money guard passed the input, for: tap, long press,
 double tap, drag / swipe / scroll, pinch, `ifa key`, `ifa type` and Return after typing. Also with
-`[guard] enabled = false`. **Never judged:** hardware buttons and `ifa launch`. Reads and screenshots send no input,
+`[guard] enabled = false`. A launch with a link is refused when any rule applies to the
+app it launches. **Never judged:** hardware buttons and `ifa launch` without a link. Reads and screenshots send no input,
 so rules never touch them; a read that scrolls the screen sends a drag, which is judged like any other.
 
 **Which app.** The front app's bundle id, else the one installed app whose name is exactly the shown name, looked up

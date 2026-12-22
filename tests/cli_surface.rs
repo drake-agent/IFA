@@ -62,7 +62,7 @@ fn cli2_every_command_shows_its_flags() {
         ("type", "ifa type [OPTIONS] <TEXT>", &["--clear", "--submit"]),
         ("key", "ifa key [OPTIONS] <KEY>", &[]),
         ("button", "ifa button [OPTIONS] <BUTTON>", &[]),
-        ("launch", "ifa launch [OPTIONS] <APP> [-- <ARGUMENTS>...]", &["--restart", "--env <K=V>"]),
+        ("launch", "ifa launch [OPTIONS] <APP> [-- <ARGUMENTS>...]", &["--restart", "--url <URL>", "--env <K=V>"]),
         ("apps", "ifa apps [OPTIONS]", &[]),
         ("screenshot", "ifa screenshot [OPTIONS]", &["-o, --output <OUTPUT>"]),
         ("record", "ifa record [OPTIONS] <ACTION>", &["-o, --output <OUTPUT>", "--display <DISPLAY>"]),
@@ -217,13 +217,28 @@ fn cli10_launch_environment() {
         assert_eq!(code(&o), 1);
     }
     assert_eq!(fake.connections(), 0);
-    let o = sb.run(&["launch", "a", "--env", "TZ=UTC", "--env", "TOKEN=a=b", "--env", "EMPTY=", "--", "-k", "v"]);
+    let o = sb.run(&[
+        "launch",
+        "a",
+        "--url",
+        "https://example.com",
+        "--env",
+        "TZ=UTC",
+        "--env",
+        "TOKEN=a=b",
+        "--env",
+        "EMPTY=",
+        "--",
+        "-k",
+        "v",
+    ]);
     assert_eq!(code(&o), 0);
     let r = &fake.requests()[0];
     assert_eq!(r["cmd"], "launch");
     assert_eq!(r["args"]["environment"], json!({"TZ": "UTC", "TOKEN": "a=b", "EMPTY": ""}));
     assert_eq!(r["args"]["arguments"], json!(["-k", "v"]));
     assert_eq!(r["args"]["restart"], false);
+    assert_eq!(r["args"]["url"], "https://example.com");
 }
 
 /// `run` takes the name of a saved script, never a file or a path.

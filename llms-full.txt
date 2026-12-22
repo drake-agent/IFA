@@ -753,7 +753,7 @@ Full CLI specification: [`spec/cli.md`](../../spec/cli.md).
 | `ifa_type` | `text` | `clear`, `submit` | Paste text via clipboard into the focused field. |
 | `ifa_key` | `key` | — | Press a key or modifier combo (`cmd+a`). |
 | `ifa_button` | `button` | — | Press `home`, `lock`, `volume_up`, or `volume_down`. |
-| `ifa_launch` | `app` | `restart`, `arguments`, `environment` | Launch an app by bundle ID or display name. |
+| `ifa_launch` | `app` | `restart`, `url`, `arguments`, `environment` | Launch an app by bundle ID or display name, optionally opening a link in it. |
 | `ifa_apps` | — | — | List installed apps. |
 | `ifa_dnd` | `action` | — | Toggle or check Do Not Disturb (`on`/`off`/`status`). |
 | `ifa_syslog` | `action` | `app`, `process`, `pid`, `level`, `buffer_entries`, `buffer_mb`, `output`, `max_mb`, `after`, `grep`, `max` | Start, read, stop, or inspect background syslog capture. |

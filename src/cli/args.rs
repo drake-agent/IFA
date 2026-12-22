@@ -228,6 +228,8 @@ commands! {
             app: String,
             /// Quit the running app first
             restart: bool => (long),
+            /// A link for the app to open
+            url: Option<String> => (long),
             /// An environment variable for the new process (repeatable)
             env: Vec<String> => (long, value_name = "K=V"),
             /// Launch arguments for the new process
