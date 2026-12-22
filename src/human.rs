@@ -490,7 +490,7 @@ mod tests {
     #[test]
     fn failure_lines() {
         let v = json!({
-            "ok": false, "outcome": "not_sent",
+            "ok": false, "outcome": "unknown",
             "error": {"code": "ambiguous", "message": "2 match", "hint": "be precise"},
             "candidates": [{"id": "a1", "role": "button", "label": "OK", "frame": {"x": 1, "y": 2.5, "w": 3, "h": 4}}],
             "failed_call": {"cmd": "tap", "line": 3},
@@ -500,7 +500,7 @@ mod tests {
         });
         let text = render("script", &v);
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[0], "✗ ambiguous (not_sent): 2 match");
+        assert_eq!(lines[0], "✗ ambiguous (unknown): 2 match");
         assert_eq!(lines[1], "  → be precise");
         assert_eq!(lines[2], "  · button        \"OK\"  @1,2.5 3x4  [a1]");
         assert_eq!(lines[3], "  line 3: tap");

@@ -8,13 +8,23 @@ use serde_json::{Map, Value, json};
 pub enum Outcome {
     /// Ran to the end.
     Done,
-    /// Nothing reached the phone; safe to retry.
+    /// Nothing reached the phone.
     NotSent,
-    /// Input may have reached the phone; read the screen, do not resend.
+    /// Input may have reached the phone.
     Unknown,
 }
 
 impl Outcome {
+    /// What a caller may rely on, in the words the help and the docs use
+    /// (`tests/docs_drift.rs`).
+    pub const fn meaning(self) -> &'static str {
+        match self {
+            Self::Done => "ran to the end",
+            Self::NotSent => "nothing reached the phone; safe to retry",
+            Self::Unknown => "input may have reached the phone; read the screen before trying again",
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         [Self::Done, Self::NotSent, Self::Unknown].iter().copied().find(|o| o.as_str() == s)
     }
@@ -67,6 +77,14 @@ impl Fail {
     }
     pub fn outcome(self, outcome: Outcome) -> Self {
         Fail { outcome, ..self }
+    }
+    /// This failure, after input already went out: `not_sent` no longer holds.
+    pub fn after_input(self) -> Self {
+        if self.outcome != Outcome::NotSent {
+            return self;
+        }
+        let hint = self.hint.or_else(|| Some(may_have_gone_out()));
+        Fail { outcome: Outcome::Unknown, hint, ..self }
     }
     pub fn with(self, key: &str, value: impl Into<Value>) -> Self {
         let mut extra = self.extra;
@@ -126,6 +144,14 @@ impl std::fmt::Display for Fail {
         f.write_str(": ")?;
         f.write_str(&self.message)
     }
+}
+
+/// The hint for a failure after input may have gone out.
+pub(crate) fn may_have_gone_out() -> String {
+    crate::i18n::t(
+        "`ifa read`로 현재 화면부터 확인하고 같은 입력은 다시 보내지 마세요. 앞선 입력이 이미 전달됐을 수 있습니다.",
+        "Check the screen with `ifa read` before doing anything else, and do not send the input again. It may already have gone through.",
+    )
 }
 
 /// A success envelope: `{ok: true, outcome: "done", elapsed_ms, ...fields}`.

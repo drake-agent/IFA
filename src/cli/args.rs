@@ -3,14 +3,21 @@
 use clap::{Parser, Subcommand};
 
 use crate::addr::parse_ip;
+use crate::reply::Outcome;
 
-const AFTER_HELP: &str = "\
+fn after_help() -> String {
+    format!(
+        "\
 Output is one JSON object per call (pretty on a terminal, one line otherwise); add --human for plain text.
 
 Exit codes:
   0  ok
-  1  failed, and nothing was sent to the phone (safe to retry)
-  2  outcome unknown: input may have reached the phone; read the screen before trying again";
+  1  failed: {} (when `outcome` is `not_sent`)
+  2  outcome unknown: {}",
+        Outcome::NotSent.meaning(),
+        Outcome::Unknown.meaning()
+    )
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -18,7 +25,7 @@ Exit codes:
     version,
     about = "Read and operate a real iPhone: accessibility tree, touch, keys, media, logs, scripts"
 )]
-#[command(after_help = AFTER_HELP)]
+#[command(after_help = after_help())]
 pub struct Cli {
     /// The phone to use (default: IFA_UDID, then `udid` in config.toml, then the only connected phone)
     #[arg(long, global = true, value_name = "UDID", display_order = 900)]

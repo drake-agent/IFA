@@ -24,7 +24,7 @@ use crate::model::link::{
     AppEntry, AxProbe, Battery, Clip, Fresh, LaunchRequest, Link, Reading, Reset, SyslogFeed, VideoFeed,
 };
 use crate::model::tree::{BuildOptions, Screen};
-use crate::reply::{Fail, Res};
+use crate::reply::{Fail, Outcome, Res};
 
 /// Readings taken when one comes back without an application frame.
 const SIZE_TRIES: usize = 3;
@@ -46,6 +46,8 @@ pub struct Session {
     pub known: Option<Known>,
     /// When input last went out (readings from before it are stale).
     pub changed_at: Option<Instant>,
+    /// Inputs that reached the phone, or may have.
+    inputs: u64,
     /// Only for links that keep no list of their own (`Link::caches_apps`).
     apps: AppCache,
     /// `config.rules` compiled; why not, when a selector there fails.
@@ -83,6 +85,7 @@ impl Session {
             guard_system_seen: None,
             known: None,
             changed_at: None,
+            inputs: 0,
             apps: AppCache::default(),
             rules,
         }
@@ -259,12 +262,31 @@ impl Session {
 
     // ---- input: each checks with the gate first ----
 
+    /// How many inputs reached the phone, or may have.
+    pub fn inputs(&self) -> u64 {
+        self.inputs
+    }
+
+    /// A command's result, `before` being `inputs()` when it started: a
+    /// failure is `not_sent` only when the command sent nothing.
+    pub fn settle<T>(&self, before: u64, result: Res<T>) -> Res<T> {
+        if self.inputs == before { result } else { result.map_err(Fail::after_input) }
+    }
+
+    /// Count an input by how sending it ended.
+    fn count<T>(&mut self, sent: Res<T>) -> Res<T> {
+        if !matches!(&sent, Err(f) if f.outcome == Outcome::NotSent) {
+            self.inputs += 1;
+        }
+        sent
+    }
+
     /// Send a gesture as it is. Only `press` in the gate calls this, after
     /// its check.
     pub(super) async fn send_gesture(&mut self, gesture: Gesture) -> Res<()> {
         let sent = self.link.send_gesture(&gesture).await;
         self.invalidate_readings();
-        sent
+        self.count(sent)
     }
 
     /// Keys on a temporary keyboard, judged on `screen` (`submit` when
@@ -283,6 +305,7 @@ impl Session {
             return Err(Fail::not_sent(codes::KEYBOARD_FAILED, f.message));
         }
         let pressed = self.link.keyboard_press(keys).await;
+        self.inputs += 1;
         let detached = self.link.keyboard_detach().await;
         self.invalidate_readings();
         if let Err(f) = pressed {
@@ -323,7 +346,9 @@ impl Session {
             return Err(Fail::not_sent(codes::CLIPBOARD_FAILED, f.message));
         }
         let pasted = Pasted { saved, typed: (!clear_only).then(|| text.to_string()) };
-        if let Err(f) = self.link.keyboard_press(keys).await {
+        let pressed = self.link.keyboard_press(keys).await;
+        self.inputs += 1;
+        if let Err(f) = pressed {
             let _ = self.link.keyboard_detach().await;
             self.link.close_input().await;
             self.invalidate_readings();
@@ -371,7 +396,9 @@ impl Session {
     /// (`unknown` `input_failed` with `sent_hint`).
     pub async fn press_return(&mut self, screen: &Screen, sent_hint: fn() -> String) -> Res<Res<()>> {
         self.check(Intent::Submit { screen }).await?;
-        match self.link.keyboard_press(&[KeyCombo::plain(0x28)]).await {
+        let pressed = self.link.keyboard_press(&[KeyCombo::plain(0x28)]).await;
+        self.inputs += 1;
+        match pressed {
             Ok(()) => Ok(Ok(())),
             Err(e) => {
                 self.link.close_input().await;
@@ -383,7 +410,8 @@ impl Session {
     /// Bring an app to the front; its pid. A failure is the link's own.
     pub async fn launch_app(&mut self, req: &LaunchRequest) -> Res<i64> {
         self.check(Intent::Launch(req)).await?;
-        self.link.launch(req).await
+        let launched = self.link.launch(req).await;
+        self.count(launched)
     }
 
     // ---- media and logs ----

@@ -405,6 +405,42 @@ async fn scripting_s4_6_scroll_until_ends_done_not_found() {
     assert_eq!(f["scrolls"], 1);
 }
 
+// Real case: an agent scrolls to a label that turns out to be there twice.
+#[tokio::test(start_paused = true)]
+async fn scripting_s4_6_scroll_until_two_matches() {
+    let twice = list_screen(&["개발자", "개발자"]);
+    let args = json!({"direction": "down", "until": "개발자"});
+
+    let fake = Fake::showing(twice.clone());
+    let e = script_call(&mut ctx(&fake), "scroll", args.clone()).await.unwrap_err();
+    assert_eq!((e.code.as_str(), e.outcome), ("ambiguous_selector", Outcome::NotSent));
+
+    let fake = Fake::showing(list_screen(&["일반"]));
+    fake.with(|s| s.on_input.push_back(Some(twice)));
+    let e = script_call(&mut ctx(&fake), "scroll", args).await.unwrap_err();
+    assert_eq!(
+        (e.code.as_str(), e.outcome),
+        ("ambiguous_selector", Outcome::Done),
+        "it scrolled, then read the screen"
+    );
+    assert_eq!(e.extra["scrolls"], 1);
+}
+
+// Real case: the phone stops answering readings between two inputs of one
+// command (`dnd`, `type --submit`), and the reading's own failure says nothing
+// was sent.
+#[tokio::test(start_paused = true)]
+async fn a_failure_after_input_is_never_not_sent() {
+    let fake = Fake::showing(list_screen(&["일반"]));
+    let mut c = ctx(&fake);
+    let fail = || Err::<(), _>(crate::reply::Fail::not_sent("ax_timeout", "no answer"));
+    let before = c.session.inputs();
+    assert_eq!(c.session.settle(before, fail()).unwrap_err().outcome, Outcome::NotSent);
+    script_call(&mut c, "tap", json!({"target": "일반"})).await.unwrap();
+    let e = c.session.settle(before, fail()).unwrap_err();
+    assert_eq!((e.outcome, e.hint.is_some()), (Outcome::Unknown, true));
+}
+
 #[tokio::test(start_paused = true)]
 async fn scripting_s4_8_s4_9_key_and_button() {
     let fake = Fake::showing(screen("메모", 400.0, 800.0, vec![]));

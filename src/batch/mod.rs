@@ -132,6 +132,11 @@ impl Batch {
             format!("step {} ({}) failed: {}", at.index, at.kind, inner.message),
         );
         f.hint = at.hint.or(inner.hint);
+        if self.inputs_sent > 0 {
+            // A step's `done` says how that step ended, not the batch.
+            f.outcome = Outcome::Unknown;
+            f.hint = f.hint.or_else(|| Some(crate::reply::may_have_gone_out()));
+        }
         f.extra.insert(
             "failed_step".into(),
             json!({"index": at.index, "kind": at.kind, "step": at.step,
@@ -141,7 +146,7 @@ impl Batch {
         f.extra.insert("screen_summary".into(), inner.extra.get("screen_summary").cloned().unwrap_or(Value::Null));
         f.extra.insert("steps".into(), Value::Array(self.records));
         f.extra.insert("outputs".into(), Value::Object(self.outputs));
-        if at.ran {
+        if at.ran || self.inputs_sent > 0 {
             f.extra.insert("inputs_sent".into(), json!(self.inputs_sent));
         }
         for (k, v) in inner.extra {

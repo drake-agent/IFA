@@ -384,11 +384,11 @@ Success: `{steps: [records], outputs: {...}}`.
 
 Failure: `error.code: "step_failed"`, message `step <index> (<kind>) failed: <inner message>` (kind `?` when the step
 could not be parsed; index = number of steps and kind `end` for the final front-app check), `error.hint` = the step's
-`hint` if given, else the inner hint. **`outcome` = the failing step's own outcome** (it is not raised to `unknown`
-because earlier steps sent input).
+`hint` if given, else the inner hint. `outcome` = the failing step's own outcome when `inputs_sent` is 0, else `unknown`
+(with a hint to read the screen when there is no other).
 Extra fields: `failed_step: {index, kind, step (the step as written, before substitution; null for the end check),
 elapsed_ms}`, `reason: {code, message}`, `screen_summary` (or `null`), `steps` (records so far), `outputs` (so far),
-`inputs_sent` (only when the step itself ran and failed), and the inner failure's other extra fields.
+`inputs_sent` (when the step itself ran and failed, or when it is above 0), and the inner failure's other extra fields.
 
 ---
 
@@ -564,7 +564,7 @@ Without `until`: one step → `{sent, verified, screen_changed, scrolls: 1}`.
 With `until` (selector; `max` default 10, clamped 1..100):
 1. Reading ≤ 1.5 s old (full if the selector needs identifiers).
 2. De-duplicated matches (§3.4). If any match has a touchable point (§4.2): with more than one match →
-   `not_sent` `ambiguous_selector` (`candidates` = all, `scrolls`); else success
+   `ambiguous_selector` (`candidates` = all, `scrolls`), `not_sent` before the first scroll and `done` after; else success
    `{found: true, scrolls, screen_changed: scrolls > 0, element}`.
 3. If `scrolls ≥ max` → `ok: false`, **`outcome: "done"`**, `not_found`,
    `<description> not found after <n> scrolls`, `found: false`, `scrolls`, `screen_summary`.
@@ -657,8 +657,8 @@ keyboard, so any language and emoji work.
    `warning` is `{code, message, hint}`; the hint says not to retype automatically and to check with `ifa read` or a
    screenshot (for `value_unchanged` it also points at Settings → Apps → the app → Paste from Other Apps → Allow).
 9. Submit: only when `submit` and there is no warning. A fresh reading is taken and the submit guard runs again on it
-   (the text may have brought up a pay button); a guard failure becomes the result, with `text_typed: true` and
-   `return_sent: false`. Then Return is pressed. Return failing → `submit_sent: null`, `unknown` `input_failed`.
+   (the text may have brought up a pay button); a guard failure becomes the result, `unknown`, with `text_typed: true`
+   and `return_sent: false`. Then Return is pressed. Return failing → `submit_sent: null`, `unknown` `input_failed`.
    With a warning, Return is withheld: `ok: false`, `unknown`, `type_not_verified`
    `the input was sent, but its effect is uncertain; Return was not sent`.
 10. Detach the keyboard; discard older readings (the on-screen keyboard comes back); a full reading taken 200 ms later

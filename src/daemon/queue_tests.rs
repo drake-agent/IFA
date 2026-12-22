@@ -453,3 +453,21 @@ async fn a_view_queued_behind_a_healthy_long_request_replies_and_streams() {
     assert!(stops(&d).is_empty(), "the watchdog stopped a healthy daemon");
     assert!(d.ep.sock.exists() && d.ep.pid.exists(), "the daemon's files were removed");
 }
+
+// Real case: the script-recording watcher polls on the same beat as
+// housekeeping, so it can hold the session for an instant at every tick; an
+// idle daemon must still exit right after, not lose the tick each time.
+#[tokio::test(start_paused = true)]
+async fn housekeeping_that_finds_the_session_busy_runs_soon_after() {
+    let dir = short_dir();
+    let d = daemon_with(dir.path(), &recordable(), |d| {
+        d.last = std::sync::Mutex::new(Instant::now().checked_sub(Duration::from_secs(3600)).unwrap());
+    });
+    let keeping = tokio::spawn(housekeeping(d.clone()));
+    let held = d.session.take(Duration::from_secs(90), None).await;
+    tokio::time::sleep(TICK + Duration::from_millis(10)).await;
+    assert!(!keeping.is_finished(), "ran while the session was held");
+    drop(held);
+    tokio::time::timeout(TICK / 5, keeping).await.expect("the busy tick was lost").unwrap();
+    assert!(!d.ep.sock.exists(), "the idle daemon left its socket");
+}

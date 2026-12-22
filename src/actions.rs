@@ -14,13 +14,13 @@ use tokio::time::Instant;
 
 use crate::codes;
 use crate::ctx::Ctx;
-pub(crate) use crate::device::phone::input::may_have_gone_out;
 use crate::env::reuse;
 use crate::model::display::Canvas;
 use crate::model::link::{Fresh, Reading};
 use crate::model::tree::{BuildOptions, Screen};
 use crate::reply::Fields;
-use crate::reply::{Fail, Outcome, Res};
+pub(crate) use crate::reply::may_have_gone_out;
+use crate::reply::{Fail, Res};
 
 mod apps;
 mod motion;
@@ -268,15 +268,4 @@ pub(crate) fn screen_fields(r: &Reading) -> Fields {
     f.insert("seq".into(), json!(r.seq));
     f.insert("elements".into(), json!(s.elements));
     f
-}
-
-/// A failure after some input already went out: outcome `unknown`.
-pub(crate) fn partway(f: Fail) -> Fail {
-    if f.outcome == Outcome::NotSent && f.code != codes::INVALID_ARGUMENT {
-        let hinted = f.hint.is_some();
-        let f = f.outcome(Outcome::Unknown);
-        if hinted { f } else { f.hint(may_have_gone_out()) }
-    } else {
-        f
-    }
 }

@@ -318,11 +318,18 @@ pub fn script_handler(name: &str) -> Option<Handler> {
     }
 }
 
+/// Run a phone command; its outcome is settled on the input it sent.
+pub async fn on_phone(ctx: &mut Ctx, handler: Handler, args: Value) -> Res<Fields> {
+    let before = ctx.session.inputs();
+    let result = handler(ctx, args).await;
+    ctx.session.settle(before, result)
+}
+
 /// A call from a script or a batch step: any command with a script global,
 /// run by its script handler.
 pub async fn script_call(ctx: &mut Ctx, cmd: &str, args: Value) -> Res<Fields> {
     let r = match script_handler(cmd) {
-        Some(handler) => handler(ctx, args).await,
+        Some(handler) => on_phone(ctx, handler, args).await,
         None => Err(crate::reply::Fail::invalid(format!("unknown command `{cmd}`"))),
     };
     // A call may have reconnected: end at once what ran on the dropped
