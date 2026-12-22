@@ -122,3 +122,40 @@ test('a pause or call without a UDID covers every phone; named phones stay indep
   pause.pause();
   assert.equal(pause.assertNotPaused('PHONE-B').ok, false);
 });
+
+test('an unnamed resume ends only the unnamed pause while a fleet phone stays paused by name', async (t) => {
+  const runner = recordingRunner();
+  const { handleMessage, fleet } = createAppApiMcpHandler({ runner, fleetOptions: tempState(t) });
+  t.after(() => fleet.close());
+  const { server, fleet: httpFleet, pauseController } = createAppApiServer({
+    runner,
+    fleetOptions: tempState(t),
+    apiToken: 'api',
+    confirmToken: 'confirm',
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => server.close(r)));
+  const udid = 'PHONE-A';
+  fleet.registerDevice({ udid });
+  httpFleet.registerDevice({ udid });
+
+  const call = async (name, args = {}) => {
+    const res = await handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });
+    return JSON.parse(res.result.content[0].text);
+  };
+  await call('device_pause', { udid });
+  await call('device_pause');
+  await call('device_resume');
+  assert.equal((await call('coupang_search', { udid, query: '생수' })).error.code, 'paused_for_human');
+  assert.equal((await call('coupang_search', { udid: 'PHONE-B', query: '생수' })).state, 'succeeded');
+
+  pauseController.pause(udid);
+  pauseController.pause();
+  await fetch(`http://127.0.0.1:${server.address().port}/v1/devices/default/resume`, {
+    method: 'POST',
+    headers: { authorization: 'Bearer api', 'content-type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(pauseController.status().paused, false);
+  assert.equal(pauseController.status(udid).paused, true);
+});

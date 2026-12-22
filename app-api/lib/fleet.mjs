@@ -639,6 +639,8 @@ export class FleetManager extends FleetWorker {
   handleExternalResume(udid, { action = 'retry', confirmUnknown = false } = {}) {
     let targetUdid = udid;
     if (!targetUdid) {
+      // An unnamed resume ends an unnamed pause first; a phone paused by name stays paused.
+      if (this.pauseController.status(null).paused) return null;
       // If called on 'default' (no udid) and exactly one Fleet device is registered/paused, resolve it.
       const pausedKeys = Array.from(this.devices.values()).filter(
         (d) => this.pauseController.status(d.udid).paused || this.activeJobs.has(this._key(d.udid)),

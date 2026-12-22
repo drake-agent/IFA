@@ -317,8 +317,7 @@ export function createAppApiServer(options = {}) {
             action: body.action || 'retry',
             confirmUnknown: body.confirmUnknown === true,
           });
-          const resumed = pauseController.resume(udid);
-          sendJson(res, 200, fleetResumed || resumed);
+          sendJson(res, 200, fleetResumed || pauseController.resume(udid));
           return;
         }
       }

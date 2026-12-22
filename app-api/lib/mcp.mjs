@@ -491,8 +491,7 @@ export function createAppApiMcpHandler(options = {}) {
     if (name === 'device_resume') {
       try {
         const fleetResumed = fleet.handleExternalResume(udid, { action: 'retry', confirmUnknown: false });
-        const resumed = pauseController.resume(udid);
-        return stripImageAndFormatToolResult({ ok: true, control: fleetResumed || resumed }, false);
+        return stripImageAndFormatToolResult({ ok: true, control: fleetResumed || pauseController.resume(udid) }, false);
       } catch (err) {
         return stripImageAndFormatToolResult({ ok: false, error: { code: err.code || 'resume_failed', message: err.message } }, true);
       }
