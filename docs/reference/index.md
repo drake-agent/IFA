@@ -19,8 +19,8 @@ Quick lookup for CLI commands, MCP tools, selectors, configuration keys, environ
 | Exit Code | Meaning |
 |---|---|
 | `0` | Success (`ok: true`), `--help`, `--version`, `stop`, normal `daemon`/`mcp` end, or `setup` ready. |
-| `1` | Failed with `outcome: "not_sent"` (safe to retry) or `scroll --until` not found (`outcome: "done"`). Also `setup` not ready or `daemon`/`mcp` errors. |
-| `2` | Failed with `outcome: "unknown"` (input may have reached the phone; run `ifa read` before retrying), or CLI parse error (empty stdout, usage on stderr). |
+| `1` | Failed with `outcome: "not_sent"` (nothing reached the phone; safe to retry), or `scroll --until` did not end on one matching element (`outcome: "done"`). Also `setup` not ready or `daemon`/`mcp` errors. |
+| `2` | Failed with `outcome: "unknown"` (input may have reached the phone; read the screen before trying again), or CLI parse error (empty stdout, usage on stderr). |
 
 ### Phone selection precedence
 

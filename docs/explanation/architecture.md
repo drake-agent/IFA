@@ -116,9 +116,11 @@ Stock `jktcp 0.1.8` abandons a TCP connection after 5 retransmissions (~12.6 s w
 
 IFA separates *command success* (`ok`) from *whether input may have reached the phone* (`outcome`):
 
-- **`done`**: Execution completed cleanly (or a `scroll --until` reached the end of the list without finding its target).
-- **`not_sent`** (exit `1`): Validation, phone selection, selector lookup, or the money guard failed before sending input. Safe for an agent to fix and retry.
-- **`unknown`** (exit `2`): Input may have reached the phone (for example, daemon connection closed mid-call, command exceeded its time budget, or a script failed after `inputs_sent > 0`).
+- **`done`**: Execution completed cleanly (or a `scroll --until` scrolled without ending on one matching element).
+- **`not_sent`** (exit `1`): Nothing reached the phone; safe to retry. Validation, phone selection, selector lookup, or the money guard failed before any input.
+- **`unknown`** (exit `2`): Input may have reached the phone; read the screen before trying again. Examples: the daemon connection closed mid-call, the command exceeded its time budget, or a batch, script or `type --submit` failed after some input went out.
+
+`Session` (`src/device/session.rs`) counts every input that leaves, and `registry::on_phone` settles each command's outcome on that count, so no command can answer `not_sent` after it sent input.
 
 **No automatic replay:** Once a request is written to the daemon or an input leaves for the iPhone, IFA never resends it automatically. The only automatic retry is `daemon_outdated`, which the daemon guarantees happens before any work runs.
 

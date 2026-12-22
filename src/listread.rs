@@ -15,7 +15,7 @@ use crate::i18n::t;
 use crate::model::link::{Fresh, Reading};
 use crate::model::tree::{Element, Screen};
 use crate::reply::Fields;
-use crate::reply::{Fail, Outcome, Res};
+use crate::reply::{Fail, Res};
 use crate::selector::{Selector, inside, take_regex, take_text};
 use lineup::{
     EndCheck, FIRST_LAG, LineUp, Row, Stride, end_check_with_readings, heading_above, heading_number, line_up,
@@ -452,9 +452,8 @@ impl Walk<'_> {
         self.drag(ctx, screen, from, to, SCROLL_STEP_MS).await
     }
 
-    /// A failure partway: drags went out, so the outcome is unknown.
+    /// A failure partway, with the rows read so far.
     fn partway(&self, f: Fail) -> Fail {
-        let f = if self.scrolls > 0 && f.outcome == Outcome::NotSent { f.outcome(Outcome::Unknown) } else { f };
         f.with("rows_so_far", json!(self.got.finish(self.a))).with("scrolls", self.scrolls)
     }
 

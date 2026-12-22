@@ -207,6 +207,61 @@ fn count_figures_match_the_real_counts() {
     assert!(problems.is_empty(), "count figures drifted: {problems:#?}");
 }
 
+/// The pages that explain what an outcome lets a caller do.
+const OUTCOME_PAGES: [&str; 6] = [
+    "README.md",
+    "llms.txt",
+    "docs/reference/index.md",
+    "docs/tutorials/getting-started.md",
+    "docs/explanation/architecture.md",
+    "spec/cli.md",
+];
+
+/// Every hand-written page for users and agents.
+fn pages() -> Vec<String> {
+    let mut out = vec!["README.md".to_string(), "llms.txt".to_string()];
+    let mut folders = vec!["docs".to_string(), "spec".to_string()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(Path::new(ROOT).join(&folder)).unwrap() {
+            let entry = entry.unwrap();
+            let rel = format!("{folder}/{}", entry.file_name().to_string_lossy());
+            if entry.file_type().unwrap().is_dir() {
+                folders.push(rel);
+            } else if rel.ends_with(".md") {
+                out.push(rel);
+            }
+        }
+    }
+    out
+}
+
+fn prose(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+// Real case: a page promises a retry is safe in its own words, and stays
+// behind when the promise changes.
+#[test]
+fn outcomes_are_explained_in_the_words_of_the_code() {
+    use ifa::reply::Outcome;
+    let mut problems = Vec::new();
+    for page in OUTCOME_PAGES {
+        for outcome in [Outcome::NotSent, Outcome::Unknown] {
+            if !prose(&read(page)).contains(outcome.meaning()) {
+                problems.push(format!("{page}: does not say `{}` for `{}`", outcome.meaning(), outcome.as_str()));
+            }
+        }
+    }
+    for page in pages() {
+        let text = prose(&read(&page));
+        let promises = text.matches("safe to retry").count() + text.matches("safe to try again").count();
+        if promises != text.matches(Outcome::NotSent.meaning()).count() {
+            problems.push(format!("{page}: promises a safe retry in other words than Outcome::meaning"));
+        }
+    }
+    assert!(problems.is_empty(), "outcome texts drifted from src/reply.rs: {problems:#?}");
+}
+
 #[test]
 fn cited_paths_exist() {
     let link = Regex::new(r#"\]\(([^)\s]+)(?:\s+"[^"]*")?\)"#).unwrap();

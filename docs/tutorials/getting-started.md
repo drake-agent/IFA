@@ -113,7 +113,7 @@ Check the output fields:
 
 - `screen_changed`: tells you whether the accessibility tree changed after the tap.
 - `ok`: `true` on success.
-- `outcome`: `"done"`, `"not_sent"` (safe to retry), or `"unknown"` (input may have reached the phone; read the screen before retrying).
+- `outcome`: `"done"`, `"not_sent"` (nothing reached the phone; safe to retry), or `"unknown"` (input may have reached the phone; read the screen before trying again).
 
 ## 6. Capture a screenshot
 

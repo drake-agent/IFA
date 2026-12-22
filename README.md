@@ -66,9 +66,9 @@ Most commands print one JSON object. Add `--human` for plain text. `setup`, `mcp
 | Code | Outcome | Meaning |
 |---|---|---|
 | `0` | `done` | It worked. |
-| `1` | `not_sent` | The command failed, and the failing step sent nothing to the phone. If the result has `inputs_sent` above 0 or `text_typed: true`, earlier input did reach the phone: run `ifa read` before you try again. |
-| `1` | `done` | `scroll --until` scrolled but did not find its target. |
-| `2` | `unknown` | The input may have reached the phone. Run `ifa read` to check the screen before you try again. |
+| `1` | `not_sent` | The command failed: nothing reached the phone; safe to retry. |
+| `1` | `done` | `scroll --until` scrolled but did not end on one matching element. |
+| `2` | `unknown` | The command failed: input may have reached the phone; read the screen before trying again (`ifa read`). |
 
 A mistyped command or flag also exits with `2`. The error goes to stderr, and stdout stays empty.
 

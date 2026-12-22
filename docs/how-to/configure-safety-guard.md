@@ -91,7 +91,7 @@ When the guard refuses an action, nothing reaches the iPhone (`outcome: "not_sen
 > [!IMPORTANT]
 > Two partial-send cases exist:
 > - If a **tap list** (`tap([...])`) is refused on a later target after earlier taps ran, `outcome` becomes `"unknown"` and exit code is `2`.
-> - If `ifa type --submit` pastes text that reveals a payment button, Return is withheld and the `guarded_action` refusal includes `"text_typed": true` and `"return_sent": false`.
+> - If `ifa type --submit` pastes text that reveals a payment button, Return is withheld. The `guarded_action` refusal then has `outcome` `"unknown"`, `"text_typed": true` and `"return_sent": false`, and the exit code is `2`.
 
 ## 5. Private files and never-overwrite outputs
 
