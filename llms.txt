@@ -4,7 +4,7 @@
 
 - Build: `cargo build --release` (outputs `target/release/ifa`)
 - First-time device setup: `ifa setup` then `ifa doctor --human`
-- CLI contract: one JSON object per call (`--human` for plain text); exit codes `0` (ok), `1` (`not_sent`, safe to retry), `2` (`unknown`, read screen before retrying, or CLI parse error)
+- CLI contract: one JSON object per call (`--human` for plain text); exit codes `0` (ok), `1` (`not_sent`: nothing reached the phone; safe to retry), `2` (`unknown`: input may have reached the phone; read the screen before trying again, or a CLI parse error)
 - MCP server: `ifa mcp [--tools <LIST>] [--udid <UDID>]` over JSON-RPC 2.0 stdio; exposes 24 tools (`ifa_devices` lists connected phones; pass `udid` on phone tools for concurrent multi-phone control)
 - Safety: every touch, key, typed string, and submit passes one input gate with a money guard enabled by default (`[guard]` in `config.toml`; cannot be disabled by CLI flags, env vars, MCP args, or scripts)
 - Full single-file doc bundle: [`llms-full.txt`](llms-full.txt)

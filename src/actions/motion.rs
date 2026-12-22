@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     PINCH_ARGS, SCROLL_ARGS, SWIPE_ARGS, after, blind_canvas, blind_fields, changed, check_display, flag, fresh, get,
-    partway, recent, sent_fields, sized, strict, text, uint,
+    recent, sent_fields, sized, strict, text, uint,
 };
 use crate::ctx::Ctx;
 use crate::geometry::{
@@ -16,7 +16,7 @@ use crate::model::gesture::Gesture;
 use crate::model::link::Reading;
 use crate::model::tree::{Element, Screen};
 use crate::reply::Fields;
-use crate::reply::{Fail, Res};
+use crate::reply::{Fail, Outcome, Res};
 use crate::selector::{Selector, Target};
 
 fn point_arg(m: &Map<String, Value>, key: &str) -> Res<Option<(f64, f64)>> {
@@ -173,8 +173,11 @@ pub async fn scroll(ctx: &mut Ctx, args: Value) -> Res<Fields> {
     };
     let mut scrolls = 0u64;
     scroll_until(ctx, &sel, down, max, &mut scrolls).await.map_err(|f| {
+        // The search ended on a screen it read: the caller can narrow the
+        // selector and go on.
+        let ended = scrolls > 0 && f.code == crate::codes::AMBIGUOUS_SELECTOR;
         let f = f.with("scrolls", scrolls);
-        if scrolls > 0 && f.code != crate::codes::AMBIGUOUS_SELECTOR { partway(f) } else { f }
+        if ended { f.outcome(Outcome::Done) } else { f }
     })
 }
 

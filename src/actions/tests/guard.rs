@@ -270,9 +270,9 @@ async fn guard_t20_type_submit_refused_after_the_paste() {
         s.on_input.push_back(Some(after));
     });
     let mut c = ctx(&fake);
-    let e = crate::typing::run(&mut c, json!({"text": "100", "submit": true})).await.unwrap_err();
+    let e = script_call(&mut c, "type", json!({"text": "100", "submit": true})).await.unwrap_err();
     assert_eq!(e.code, "guarded_action");
-    assert_eq!(e.outcome, Outcome::NotSent);
+    assert_eq!(e.outcome, Outcome::Unknown);
     assert_eq!(e.extra["text_typed"], true);
     assert_eq!(e.extra["return_sent"], false);
     assert_eq!(fake.with(|s| s.key_presses.len()), 1, "only the paste went out");
@@ -291,7 +291,7 @@ async fn guard_t21_tap_list_second_refused_is_unknown() {
     );
     let fake = Fake::showing(s);
     let mut c = ctx(&fake);
-    let e = actions::tap(&mut c, json!({"target": ["다음", "결제하기"]})).await.unwrap_err();
+    let e = script_call(&mut c, "tap", json!({"target": ["다음", "결제하기"]})).await.unwrap_err();
     assert_eq!(e.code, "guarded_action");
     assert_eq!(e.outcome, Outcome::Unknown);
     assert_eq!(e.extra["taps_sent"], 1);

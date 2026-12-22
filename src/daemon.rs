@@ -630,7 +630,7 @@ async fn dispatch(
     deadline: tokio::time::Instant,
 ) -> Res<Fields> {
     match run {
-        Run::Phone(handler) => handler(ctx_of(daemon, state), args).await,
+        Run::Phone(handler) => crate::registry::on_phone(ctx_of(daemon, state), handler, args).await,
         Run::Status => Ok(status(daemon, state).await),
         Run::DropTunnel => {
             let closed = ctx_of(daemon, state).session.debug_drop_tunnel().await;

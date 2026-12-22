@@ -222,8 +222,11 @@ Failure:
  "elapsed_ms": <int>, ...extra fields}
 ```
 
-- `outcome` describes the input, not success: `done` = ran to the end; `not_sent` = nothing reached the phone, safe to
-  retry; `unknown` = input may have reached the phone, do not resend, read the screen.
+- `outcome` describes the input, not success: `done` = ran to the end; `not_sent` = nothing reached the phone; safe to
+  retry; `unknown` = input may have reached the phone; read the screen before trying again.
+- A failure is `not_sent` only when the whole command sent nothing. When an earlier input of the same command went out,
+  a `not_sent` failure becomes `unknown`, keeping its `code`, `message`, `hint` (or a hint to read the screen) and
+  extra fields. This holds for every command, `batch`, `script` and `run` included.
 - `hint` is present only when there is one; it is localized (section 8). `code` and `message` are English.
 - Extra failure fields sit at the top level next to `error` (for example `candidates`, `devices`, `screen_summary`,
   `failed_step`, `failed_call`, `inputs_sent`, `expected_udid`).
@@ -237,11 +240,11 @@ Failure:
 | Exit | When |
 |---|---|
 | 0 | `ok: true`. Also `--help`, `--version`, `stop` once a phone is selected, a normal `daemon`/`mcp` end, `setup` that reached ready. |
-| 1 | `ok: false` with `outcome` other than `unknown` (`not_sent`, or the one `done` failure: `scroll --until` that did not find its target, `error.code: "not_found"`, `found: false`). Also `setup` not ready, `daemon`/`mcp` errors, and a refused nested `diagnose` command. |
+| 1 | `ok: false` with `outcome` other than `unknown` (`not_sent`, or a `done` failure of `scroll --until`: `not_found` with `found: false`, or `ambiguous_selector` after it scrolled). Also `setup` not ready, `daemon`/`mcp` errors, and a refused nested `diagnose` command. |
 | 2 | `ok: false` with `outcome: "unknown"`. |
 | 2 | A command-line parse error (unknown flag, missing argument, bad number, out-of-range `--duration`, bad `--ip`). The parser prints its usage error to stderr and nothing to stdout. This collides with "outcome unknown"; callers tell them apart by the empty stdout. |
 
-`batch`, `script` and `run` follow the same table: a run refused before any input went out exits 1 with `not_sent`; a
+`batch`, `script` and `run` follow the same table: a run that fails before any input went out exits 1 with `not_sent`; a
 script that returns without sending input exits 0.
 
 ## 5. Phone selection

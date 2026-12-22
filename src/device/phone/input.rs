@@ -14,7 +14,7 @@ use tokio::time::{Instant, sleep, sleep_until};
 use crate::i18n::t;
 use crate::model::display::{ActiveDisplay, Canvas, Space};
 use crate::model::gesture::{Gesture, PinchPlan};
-use crate::reply::{Fail, Res};
+use crate::reply::{Fail, Res, may_have_gone_out};
 
 /// Least time between a release and the next touch.
 pub const TOUCH_GAP: Duration = Duration::from_millis(150);
@@ -275,14 +275,6 @@ fn failed(error: &str, sent: bool) -> Fail {
         error.to_string(),
     );
     if sent { f.hint(may_have_gone_out()) } else { f }
-}
-
-/// The hint for a failure after input may have gone out.
-pub(crate) fn may_have_gone_out() -> String {
-    t(
-        "`ifa read`로 현재 화면부터 확인하고 같은 입력은 다시 보내지 마세요. 앞선 입력이 이미 전달됐을 수 있습니다.",
-        "Check the screen with `ifa read` before doing anything else, and do not send the input again. It may already have gone through.",
-    )
 }
 
 /// Send a gesture; when nothing went out, once more on a new session

@@ -125,7 +125,7 @@ async fn scripting_t25_step_failure_shape() {
     let e = go(&mut fake, steps).await.unwrap_err();
     assert_eq!(e.code, "step_failed");
     assert_eq!(e.message, "step 2 (tap) failed: label=\"x\" did not appear within 5000 ms");
-    assert_eq!(e.outcome, Outcome::NotSent);
+    assert_eq!(e.outcome, Outcome::Unknown, "the first step already sent input");
     assert_eq!(e.hint.as_deref(), Some("look at the phone"));
     assert_eq!(e.extra["failed_step"]["step"], json!({"tap": "{{today.year}}", "hint": "look at the phone"}));
     assert_eq!(e.extra["failed_step"]["index"], 2);
@@ -188,6 +188,25 @@ async fn batch_kinds_send_the_right_calls() {
     );
     assert!(r["steps"][9].as_object().unwrap().contains_key("warning"));
     assert_eq!(r["steps"].as_array().unwrap().len(), 13);
+}
+
+// Real case: an agent sends a list of steps and a later one is misspelled or
+// does not find its element after an earlier tap went out.
+#[tokio::test]
+async fn batch_is_not_sent_only_before_any_input() {
+    let missing = json!({"ok": false, "outcome": "not_sent", "error": {"code": "not_found", "message": "no element"}});
+    let searched = json!({"ok": false, "outcome": "done", "error": {"code": "not_found", "message": "no element"}});
+    for (steps, outcome, sent) in [
+        (json!([{"wait_for": "a"}, {"fly": "away"}]), Outcome::NotSent, None),
+        (json!([{"key": "return"}, {"fly": "away"}]), Outcome::Unknown, Some(1)),
+        (json!([{"scroll_until": {"selector": "a", "max": 1}}]), Outcome::Unknown, Some(1)),
+        (json!([{"key": "return"}, {"swipe": "up"}, {"read_field": {"selector": "a"}}]), Outcome::Unknown, Some(2)),
+    ] {
+        let mut fake = Fake::default().answer("read_field", missing.clone()).answer("scroll", searched.clone());
+        let e = go(&mut fake, steps.clone()).await.unwrap_err();
+        assert_eq!((e.outcome, e.extra.get("inputs_sent").and_then(Value::as_u64)), (outcome, sent), "{steps}");
+        assert_eq!(e.hint.is_some(), outcome == Outcome::Unknown, "{steps}");
+    }
 }
 
 #[tokio::test]

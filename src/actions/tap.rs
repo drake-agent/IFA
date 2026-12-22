@@ -21,7 +21,7 @@ use crate::model::gesture::Gesture;
 use crate::model::link::Reading;
 use crate::model::tree::{Element, Screen};
 use crate::reply::Fields;
-use crate::reply::{Fail, Outcome, Res};
+use crate::reply::{Fail, Res};
 use crate::selector::Target;
 
 /// How a tap presses.
@@ -219,7 +219,7 @@ async fn tap_list(ctx: &mut Ctx, targets: &[Target]) -> Res<Fields> {
             if i == 0 {
                 return Err(f);
             }
-            let f = f.outcome(Outcome::Unknown).with("taps_sent", i);
+            let f = f.with("taps_sent", i);
             return Err(f.hint(t(
                 "앞의 탭은 이미 폰에 닿았습니다. 다시 보내지 말고 `ifa read`로 화면을 확인하세요.",
                 "The taps before this one already went out. Do not resend; check the screen with `ifa read`.",

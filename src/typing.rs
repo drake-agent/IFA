@@ -15,7 +15,7 @@ use crate::i18n::t;
 use crate::model::gesture::KeyCombo;
 use crate::model::link::Fresh;
 use crate::model::tree::{BuildOptions, Element, Screen};
-use crate::reply::{Fail, Fields, Outcome, Res};
+use crate::reply::{Fail, Fields, Res};
 
 /// The keys `type` takes.
 pub const ARGS: &[&str] = &["text", "clear", "submit"];
@@ -234,11 +234,7 @@ async fn submit(ctx: &mut Ctx, f: &mut Fields) -> Res<()> {
     let now = match ctx.session.reading(Fresh::Force, false, BuildOptions::default()).await {
         Ok(r) => r,
         Err(e) => {
-            return Err(e
-                .outcome(Outcome::Unknown)
-                .hint(already_sent())
-                .with("text_typed", true)
-                .with("return_sent", false));
+            return Err(e.hint(already_sent()).with("text_typed", true).with("return_sent", false));
         }
     };
     let pressed = match ctx.session.press_return(&now.screen, already_sent).await {

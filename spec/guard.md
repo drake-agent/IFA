@@ -175,7 +175,7 @@ went out: the refusal's `outcome` becomes `unknown` and its hint says part of th
 `error.code` stays `guarded_action`.
 
 **`ifa type` with submit, refused after the paste:** the text was typed but Return was not sent. The result is the
-`guarded_action` failure (outcome `not_sent`, as built by the guard) with extra top-level fields `"text_typed": true`
+`guarded_action` failure (outcome `unknown`: the text went out) with extra top-level fields `"text_typed": true`
 and `"return_sent": false`.
 
 ### 1.9 Readings go stale after any input
@@ -206,7 +206,7 @@ The refusal is the common failure envelope (see `cli.md`):
 - `element` — the element that caused it, in the same brief form tap results use (`id`, `role`, and `label`,
   `value`, `identifier`, `frame` when present). Absent for double tap, typing, blind, aim, numbers, finance submit and
   sideways drag.
-- **Exit code:** 1 (any `not_sent` failure); 2 if a list of taps was cut short (`unknown`). `ifa batch` and
+- **Exit code:** 1 (any `not_sent` failure); 2 if input of the same command had already gone out (`unknown`). `ifa batch` and
   `ifa script` exit with the outcome of the run as usual.
 - **MCP:** the tool call returns a normal JSON-RPC result (not a JSON-RPC error):
   `{"content":[{"type":"text","text":"<the envelope above as JSON>"}],"isError":true}`.
