@@ -159,3 +159,165 @@ test('an unnamed resume ends only the unnamed pause while a fleet phone stays pa
   assert.equal(pauseController.status().paused, false);
   assert.equal(pauseController.status(udid).paused, true);
 });
+
+/** A runner that records `<udid>:<step>`; `hold(name)` keeps that run open until the returned release is called. */
+function fleetRunner(resultFor = () => ({ ok: true, outcome: 'done', outputs: {} })) {
+  const runs = [];
+  const gates = new Map();
+  return {
+    runs,
+    hold(name) {
+      let release;
+      gates.set(name, new Promise((r) => (release = r)));
+      return release;
+    },
+    async runRecipe(recipe, args, { udid }) {
+      const name = `${udid}:${args.step || recipe}`;
+      runs.push(name);
+      await gates.get(name);
+      return resultFor(name);
+    },
+    listDevices: async () => ({ ok: true, devices: [{ udid: 'PHONE-A', ready: true }, { udid: 'PHONE-B', ready: true }] }),
+  };
+}
+
+const steps = (...ids) => ({
+  name: ids.join('-'),
+  steps: ids.map((id) => ({ id, kind: 'script', recipe: 'coupang-search', args: { step: id } })),
+});
+
+const settle = () => new Promise((r) => setTimeout(r, 40));
+
+async function until(check) {
+  for (let i = 0; i < 200 && !check(); i += 1) await new Promise((r) => setTimeout(r, 5));
+  assert.ok(check(), `timed out: ${check}`);
+}
+
+/** MCP calls against a fleet with PHONE-A and PHONE-B registered. */
+async function mcpFleet(t, runner) {
+  const { handleMessage, fleet } = createAppApiMcpHandler({
+    runner,
+    fleetOptions: { ...tempState(t), captureScreenshotOnStuck: false },
+  });
+  t.after(() => fleet.close());
+  const call = async (name, args = {}) => {
+    const res = await handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });
+    return JSON.parse(res.result.content[0].text);
+  };
+  const enqueue = async (device, workflow) => (await call('fleet_enqueue', { device, workflow })).job.jobId;
+  await call('fleet_sync_devices');
+  return { call, enqueue, fleet };
+}
+
+// Real case: an agent calls device_pause without a udid for Face ID, then another agent enqueues a fleet job.
+test('an unnamed pause holds a new fleet job until the unnamed resume', async (t) => {
+  const runner = fleetRunner();
+  const { call, enqueue, fleet } = await mcpFleet(t, runner);
+  await call('device_pause', { reason: 'Face ID' });
+  const jobId = await enqueue('PHONE-A', steps('one'));
+  await settle();
+  assert.equal(fleet.getJob(jobId).state, 'queued');
+  assert.deepEqual(runner.runs, []);
+  const board = await call('fleet_status');
+  assert.deepEqual(board.devices.map((d) => [d.state, d.pause?.reason]), [['paused', 'Face ID'], ['paused', 'Face ID']]);
+  assert.equal(fleet.pickFreeDevice(), null);
+  await call('device_resume');
+  await until(() => fleet.getJob(jobId).state === 'done');
+  assert.deepEqual(runner.runs, ['PHONE-A:one']);
+});
+
+// Real case: the user pauses for an OTP while a multi-step fleet job is on its first step.
+test('an unnamed pause mid-job stops at the next step and resume runs the rest once', async (t) => {
+  const runner = fleetRunner();
+  const release = runner.hold('PHONE-A:1');
+  const { call, enqueue, fleet } = await mcpFleet(t, runner);
+  const jobId = await enqueue('PHONE-A', steps('1', '2', '3'));
+  await until(() => runner.runs.length === 1);
+  await call('device_pause');
+  release();
+  await settle();
+  assert.deepEqual(runner.runs, ['PHONE-A:1']);
+  await call('device_resume');
+  await until(() => fleet.getJob(jobId).state === 'done');
+  assert.deepEqual(runner.runs, ['PHONE-A:1', 'PHONE-A:2', 'PHONE-A:3']);
+});
+
+// Real case: a fleet step is waiting behind a direct Coupang search when the user pauses that phone.
+test('a fleet step waiting its turn does not run on a phone paused meanwhile', async (t) => {
+  const runner = fleetRunner();
+  const release = runner.hold('PHONE-A:coupang-search');
+  const { call, enqueue, fleet } = await mcpFleet(t, runner);
+  const direct = call('coupang_search', { udid: 'PHONE-A', query: '생수' });
+  await until(() => runner.runs.length === 1);
+  const jobId = await enqueue('PHONE-A', steps('fleet'));
+  await settle();
+  await call('device_pause', { udid: 'PHONE-A' });
+  release();
+  assert.equal((await direct).state, 'succeeded');
+  await settle();
+  assert.deepEqual(runner.runs, ['PHONE-A:coupang-search']);
+  await call('device_resume', { udid: 'PHONE-A' });
+  await until(() => fleet.getJob(jobId).state === 'done');
+  assert.deepEqual(runner.runs, ['PHONE-A:coupang-search', 'PHONE-A:fleet']);
+});
+
+// Real case: one phone is paused by name for a payment while everything is paused and resumed for Face ID.
+test('an unnamed resume over MCP or HTTP leaves the fleet job of a phone paused by name waiting', async (t) => {
+  const runner = fleetRunner();
+  const { call, enqueue, fleet } = await mcpFleet(t, runner);
+  const httpRunner = fleetRunner();
+  const { server, fleet: httpFleet } = createAppApiServer({
+    runner: httpRunner,
+    fleetOptions: tempState(t),
+    apiToken: 'api',
+    confirmToken: 'confirm',
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => server.close(r)));
+  const post = async (path, body = {}) => {
+    const res = await fetch(`http://127.0.0.1:${server.address().port}${path}`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer api', 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    return res.json();
+  };
+  const http = {
+    control: (action, udid) => post(`/v1/devices/${udid || 'default'}/${action}`),
+    enqueue: async (device) => (await post('/v1/fleet/jobs', { device, workflow: steps('one') })).job.jobId,
+  };
+  const mcp = {
+    control: (action, udid) => call(`device_${action}`, udid ? { udid } : {}),
+    enqueue: (device) => enqueue(device, steps('one')),
+  };
+  for (const [api, manager, { runs }] of [[mcp, fleet, runner], [http, httpFleet, httpRunner]]) {
+    await api.control('pause', 'PHONE-A');
+    await api.control('pause');
+    const jobA = await api.enqueue('PHONE-A');
+    const jobB = await api.enqueue('PHONE-B');
+    await settle();
+    assert.deepEqual(runs, []);
+    await api.control('resume');
+    await until(() => manager.getJob(jobB).state === 'done');
+    await settle();
+    assert.equal(manager.getJob(jobA).state, 'queued');
+    assert.deepEqual(runs, ['PHONE-B:one']);
+    await api.control('resume', 'PHONE-A');
+    await until(() => manager.getJob(jobA).state === 'done');
+    assert.deepEqual(runs, ['PHONE-B:one', 'PHONE-A:one']);
+  }
+});
+
+// Real case: a payment-like step ended with an unknown outcome, then the user pauses and resumes for something else.
+test('an unnamed pause and resume does not re-run a step with an unknown outcome', async (t) => {
+  const runner = fleetRunner(() => ({ ok: false, outcome: 'unknown', error: { code: 'timeout', message: 'no answer' } }));
+  const { call, enqueue, fleet } = await mcpFleet(t, runner);
+  const jobId = await enqueue('PHONE-A', steps('pay'));
+  await until(() => fleet.getJob(jobId).state === 'paused_stuck');
+  await call('device_pause');
+  await call('device_resume');
+  await settle();
+  assert.deepEqual(runner.runs, ['PHONE-A:pay']);
+  assert.equal(fleet.getJob(jobId).stuckOutcomeUnknown, true);
+  assert.equal((await call('device_resume', { udid: 'PHONE-A' })).error.code, 'unknown_outcome_confirmation_required');
+});
