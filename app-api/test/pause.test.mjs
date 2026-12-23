@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createAppApiMcpHandler } from '../lib/mcp.mjs';
 import { createAppApiServer } from '../lib/http.mjs';
+import { FleetManager } from '../lib/fleet.mjs';
 import { PauseController } from '../lib/pause.mjs';
 import { CallQueue } from '../lib/queue.mjs';
 
@@ -306,6 +307,38 @@ test('an unnamed resume over MCP or HTTP leaves the fleet job of a phone paused 
     await until(() => manager.getJob(jobA).state === 'done');
     assert.deepEqual(runs, ['PHONE-B:one', 'PHONE-A:one']);
   }
+});
+
+// Real case: the server restarts while an unnamed pause holds a job between two steps.
+test('a restart does not turn an unnamed pause into a pause by name', async (t) => {
+  const { stateDir } = tempState(t);
+  const runner = fleetRunner();
+  const release = runner.hold('PHONE-A:1');
+  const before = new FleetManager({ runner, stateDir });
+  before.registerDevice({ udid: 'PHONE-A' });
+  const { jobId } = before.enqueue({ device: 'PHONE-A', workflow: steps('1', '2') });
+  await until(() => runner.runs.length === 1);
+  before.pauseController.pause();
+  release();
+  await until(() => before.getJob(jobId).state === 'paused_stuck');
+  await settle();
+
+  const after = new FleetManager({ runner, stateDir });
+  assert.equal(after.pauseController.status('PHONE-A').paused, false);
+  await until(() => after.getJob(jobId).state === 'done');
+  assert.deepEqual(runner.runs, ['PHONE-A:1', 'PHONE-A:2']);
+});
+
+// Real case: an operator starts a canary, whose doctor sends a test touch, while the user is on Face ID.
+test('a canary sends no doctor touch to a paused phone', async (t) => {
+  let touched = false;
+  const runner = { ...fleetRunner(), doctor: async () => ((touched = true), { ok: true }) };
+  const { call } = await mcpFleet(t, runner);
+  await call('device_pause');
+  const res = await call('fleet_canary', { device: 'PHONE-A', workflow: steps('one') });
+  assert.equal(res.error.code, 'paused_for_human');
+  assert.equal(touched, false);
+  assert.deepEqual(runner.runs, []);
 });
 
 // Real case: a payment-like step ended with an unknown outcome, then the user pauses and resumes for something else.

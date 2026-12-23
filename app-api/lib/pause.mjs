@@ -45,13 +45,20 @@ export class PauseController {
   }
 
   /**
-   * Without a UDID a pause or a call may mean any phone, so an unnamed pause stops calls to
-   * every phone, and an unnamed call is stopped by any pause. `pause.udid` names the one to resume.
+   * The pause that stops work on this phone, or null; `status` reads only the pause made with
+   * exactly this UDID. Without a UDID a pause or a call may mean any phone, so an unnamed pause
+   * stops every phone, and an unnamed call is stopped by any pause. `udid` names the one to resume.
    */
-  assertNotPaused(udid = null) {
-    const entry =
+  activePause(udid = null) {
+    return (
       this.pausedDevices.get(this._key(udid)) ||
-      (udid ? this.pausedDevices.get(this._key(null)) : this.pausedDevices.values().next().value);
+      (udid ? this.pausedDevices.get(this._key(null)) : this.pausedDevices.values().next().value) ||
+      null
+    );
+  }
+
+  assertNotPaused(udid = null) {
+    const entry = this.activePause(udid);
     if (!entry) return { ok: true };
     return {
       ok: false,

@@ -19,7 +19,13 @@ export async function runCanary({ device, workflow, runDoctor = true, requireVer
 
   let doctorResult = null;
   if (runDoctor && this.runner && typeof this.runner.doctor === 'function') {
-    doctorResult = await this.runner.doctor({ udid: dev.udid, noTouchTest: false });
+    // This doctor sends a test touch, so it takes the phone's turn and respects a pause like a step.
+    doctorResult = await this._runWithDeviceLock(dev.udid, () => {
+      const pause = this.pauseController.assertNotPaused(dev.udid);
+      return pause.ok
+        ? this.runner.doctor({ udid: dev.udid, noTouchTest: false })
+        : { ok: false, error: { code: pause.code, message: pause.message } };
+    });
     if (!doctorResult?.ok || doctorResult?.ready === false) {
       this._log(dev.udid, 'canary_failed', { stage: 'doctor', workflow: normalized.name });
       return {
@@ -111,7 +117,7 @@ export function rollout({ canaryId, workflow, devices = null, tag = null, skipCa
     rawTargets = Array.from(this.devices.values()).filter((d) => {
       if (!d.ready) return false;
       if (tag && !(d.tags || []).includes(tag)) return false;
-      if (this.pauseController.status(d.udid).paused) return false;
+      if (this.pauseController.activePause(d.udid)) return false;
       return true;
     });
   }
@@ -166,7 +172,7 @@ export async function runExperiment({ device, workflow, changes = [], stopOnFail
   }
   const key = this._key(dev.udid);
   if (
-    this.pauseController.status(dev.udid).paused ||
+    this.pauseController.activePause(dev.udid) ||
     this.activeJobs.has(key) ||
     (this.deviceQueues.get(key)?.length || 0) > 0
   ) {
