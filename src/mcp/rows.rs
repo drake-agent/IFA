@@ -15,6 +15,15 @@ pub fn compact(result: &mut Value) {
     }
 }
 
+/// JSON quoting leaves Unicode line breaks literal.
+fn quoted(text: &str) -> String {
+    serde_json::to_string(text)
+        .expect("a string is valid JSON data")
+        .replace('\u{85}', "\\u0085")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
 /// `[id] role "label" value="…" #identifier hint="…" x,y wxh flags`.
 fn row(e: &Value, front: Option<i64>) -> String {
     let text = |k: &str| e.get(k).and_then(Value::as_str);
@@ -22,16 +31,21 @@ fn row(e: &Value, front: Option<i64>) -> String {
     let mut s = format!("[{}] {role}", text("id").unwrap_or_default());
     // Writing to a String cannot fail.
     if let Some(l) = text("label") {
-        let _ = write!(s, " \"{l}\"");
+        let _ = write!(s, " {}", quoted(l));
     }
     if let Some(v) = text("value") {
-        let _ = write!(s, " value=\"{v}\"");
+        let _ = write!(s, " value={}", quoted(v));
     }
     if let Some(i) = text("identifier") {
-        let _ = write!(s, " #{i}");
+        s.push_str(" #");
+        if i.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\')) {
+            s.push_str(&quoted(i));
+        } else {
+            s.push_str(i);
+        }
     }
     if let Some(h) = text("hint") {
-        let _ = write!(s, " hint=\"{h}\"");
+        let _ = write!(s, " hint={}", quoted(h));
     }
     if let Some(f) = e.get("frame") {
         let n = |k: &str| (f.get(k).and_then(Value::as_f64).unwrap_or_default() * 10.0).round() / 10.0;
@@ -99,6 +113,22 @@ mod tests {
                 "[e4] text_field value=\"\" hint=\"Search\" updates_frequently focused disabled offscreen pid=9",
             ]})
         );
+    }
+
+    #[test]
+    fn identifiers_with_delimiters_are_one_quoted_field() {
+        for (id, expected) in [
+            ("App A", r#"#"App A""#),
+            ("App\tA", r#"#"App\tA""#),
+            ("App\"A", r#"#"App\"A""#),
+            ("App\\A", r#"#"App\\A""#),
+            ("App\0A", r#"#"App\u0000A""#),
+            ("App\u{85}A", r#"#"App\u0085A""#),
+            ("App\u{2028}A", r#"#"App\u2028A""#),
+        ] {
+            let element = json!({"id": "e1", "role": "button", "identifier": id});
+            assert_eq!(row(&element, None), format!("[e1] button {expected}"));
+        }
     }
 
     #[test]

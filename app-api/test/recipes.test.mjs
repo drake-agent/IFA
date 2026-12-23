@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+import { createAppApiMcpHandler } from '../lib/mcp.mjs';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -18,7 +19,7 @@ function makeReading(elements, width = 390, height = 844) {
 
 function runRecipeMock(recipeName, args, phone) {
   const code = fs.readFileSync(path.join(RECIPES_DIR, `${recipeName}.js`), 'utf8');
-  const calls = [];
+  const calls = phone.calls ?? [];
   const logs = [];
   const outputs = {};
 
@@ -84,9 +85,11 @@ function runRecipeMock(recipeName, args, phone) {
     },
   };
 
-  const rooms = fs.readFileSync(path.resolve(RECIPES_DIR, '../../src/script/kakao-rooms.js'), 'utf8');
   const context = vm.createContext(sandbox);
-  vm.runInContext(rooms, context);
+  for (const name of ['coupang.js', 'kakao-rooms.js', 'list-overlap.js', 'prelude.js']) {
+    const source = fs.readFileSync(path.resolve(RECIPES_DIR, '../../src/script', name), 'utf8');
+    vm.runInContext(source, context, { filename: name });
+  }
   const wrapped = `(function(args) { "use strict";\n${code}\n})(args)`;
   const result = vm.runInContext(wrapped, context, { filename: `${recipeName}.js` });
   const merged = result && typeof result === 'object' ? { ...outputs, ...result } : outputs;
@@ -297,6 +300,183 @@ function tossScrollFixture({ page2Same = false } = {}) {
 // JSON round-trip: recipe objects come from the vm realm, so strict deepEqual sees other prototypes.
 const plain = (x) => JSON.parse(JSON.stringify(x));
 const pick = (tx) => plain(tx.transactions.map((t) => ({ date: t.date, rawLabel: t.rawLabel })));
+
+// No stable element IDs between reads. Only the ordered labels and frames identify the overlap.
+function readList(recipe, args, ...pages) {
+  let page = recipe === 'toss-transactions' ? -1 : 0;
+  const phone = {
+    currentScreen() {
+      const rows = page < 0 ? [['소비 내역', 300]] : pages[page];
+      return makeReading(rows.map(([label, y]) => ({ label, role: 'cell', frame: { x: 16, y, w: 350, h: 56 } })));
+    },
+    onTap() { page = 0; },
+    onScroll() {
+      if (page + 1 >= pages.length) return false;
+      page += 1;
+      return true;
+    },
+  };
+  return plain(runRecipeMock(recipe, args, phone).outputs);
+}
+
+// Two scrolls move the list by one row each. Fixed controls can drift a pixel between reads.
+function pinnedPages(labels, fixed) {
+  return [0, 1, 2].map((page) => [
+    ...fixed.map(([label, y]) => [label, y + page]),
+    ...labels.slice(page, page + 3).map((label, i) => [label, 200 + i * 220]),
+  ]);
+}
+
+test('toss-transactions keeps each charge once under a pinned date header', () => {
+  const labels = [1, 2, 3, 4, 5].map((n) => `가게 ${n}, -100원`);
+  const result = readList('toss-transactions', {}, ...pinnedPages(labels, [['오늘', 130]]));
+  assert.equal(result.count, labels.length);
+  assert.deepEqual(pick(result), labels.map((rawLabel) => ({ date: '오늘', rawLabel })));
+});
+
+test('toss-transactions follows sticky date headers as they move, pin and replace one another', () => {
+  const labels = Array.from({ length: 8 }, (_, i) => `가게 ${i}, -100원`);
+  const [a, b, c, d, e, f, g, h] = labels;
+  const result = readList('toss-transactions', {},
+    [['오늘', 160], [a, 220], [b, 350], [c, 490], ['어제', 610], [d, 670], [e, 790]],
+    [['오늘', 120], [c, 190], ['어제', 310], [d, 370], [e, 490], [f, 650], ['12월 1일', 780]],
+    [['어제', 120], [e, 190], [f, 350], ['12월 1일', 480], [g, 540], [h, 700]],
+  );
+  const dates = ['오늘', '오늘', '오늘', '어제', '어제', '어제', '12월 1일', '12월 1일'];
+  assert.equal(result.count, labels.length);
+  assert.deepEqual(pick(result), labels.map((rawLabel, i) => ({ date: dates[i], rawLabel })));
+});
+
+test('toss-transactions carries a trailing date past the overlapping rows on the next page', () => {
+  const a = '가게 A, -100원';
+  const b = '가게 B, -200원';
+  const result = readList('toss-transactions', {},
+    [[a, 600], ['오늘', 150], ['어제', 800]],
+    [[a, 300], [b, 620]],
+  );
+  assert.deepEqual(pick(result), [{ date: '오늘', rawLabel: a }, { date: '어제', rawLabel: b }]);
+});
+
+test('toss-transactions keeps every fourth identical charge at the same y after a 304pt scroll', () => {
+  const labels = Array.from({ length: 17 }, (_, i) => i > 0 && i % 4 === 0 ? '버스, -1,500원' : `가게 ${i}, -100원`);
+  const pages = [0, 304, 608].map((offset) => labels
+    .map((label, i) => [label, 180 + i * 76 - offset])
+    .filter(([, y]) => y >= 120 && y <= 844));
+  const result = readList('toss-transactions', { limit: 40 }, ...pages);
+  assert.equal(result.count, labels.length);
+  assert.deepEqual(result.transactions.map((row) => row.rawLabel), labels);
+});
+
+for (const [position, y] of [['top', 100], ['bottom', 780]]) {
+  test(`toss-accounts counts a pinned ${position} bar and scrolling accounts once`, () => {
+    const labels = [1, 2, 3, 4, 5].map((n) => `예금 ${n}, 100원`);
+    const total = '합계 500원';
+    const result = readList('toss-accounts', {}, ...pinnedPages(labels, [[total, y]]));
+    const expected = labels.slice();
+    expected.splice(position === 'top' ? 0 : 3, 0, total);
+    assert.equal(result.count, expected.length);
+    assert.deepEqual(result.accounts.map((row) => row.rawLabel), expected);
+  });
+}
+
+test('kakao-chats keeps pinned folder chips and each scrolling room once', () => {
+  const labels = [1, 2, 3, 4, 5].map((n) => `모임 ${n}, 공지, 어제`);
+  const result = readList('kakao-chats', {}, ...pinnedPages(labels, [['전체', 100], ['즐겨찾기', 100]]));
+  assert.equal(result.count, 7);
+  assert.deepEqual(result.chats.map((row) => row.rawLabel), ['전체', '즐겨찾기', ...labels]);
+});
+
+test('toss-transactions keeps both repeated charges once after a 100px final scroll, including at the limit', () => {
+  const charge = '가게 A, -3,200원';
+  const next = '가게 B, -5,000원';
+  for (const args of [{}, { limit: 3 }]) {
+    const result = readList('toss-transactions', args,
+      [[charge, 390], [charge, 590]],
+      [[charge, 290], [charge, 490], [next, 770]],
+    );
+    assert.deepEqual(result.transactions.map((row) => row.rawLabel), [charge, charge, next]);
+    assert.equal(result.count, 3);
+  }
+});
+
+test('coupang-orders counts identical purchases on the same day and under different date headings', () => {
+  const product = '배송완료, 상품 A, 8,900원';
+  const result = readList('coupang-orders', { maxScrolls: 0, limit: 3 }, [
+    ['2026. 12. 03 주문', 150], [product, 220], [product, 320],
+    ['2026. 12. 02 주문', 420], [product, 490], ['배송중, 상품 B, 5,000원', 650],
+  ]);
+  assert.deepEqual(result.orders.map((o) => o.date), ['2026.12.03', '2026.12.03', '2026.12.02']);
+  assert.ok(result.orders.every((o) => o.rawLabel === product));
+});
+
+test('coupang-orders skips the overlapping order before counting a repeat purchase on another day', () => {
+  const product = '배송완료, 상품 A, 8,900원';
+  const result = readList('coupang-orders', { limit: 2 },
+    [['2026. 12. 03 주문', 150], [product, 550]],
+    [[product, 250], ['2026. 12. 02 주문', 580], [product, 650]],
+  );
+  assert.deepEqual(result.orders.map((o) => o.date), ['2026.12.03', '2026.12.02']);
+});
+
+test('coupang-orders carries a trailing date heading to the first order on the next page', () => {
+  const product = '배송완료, 상품 A, 8,900원';
+  const result = readList('coupang-orders', { limit: 2 },
+    [['2026. 12. 03 주문', 150], [product, 680], ['2026. 12. 02 주문', 780]],
+    [[product, 600]],
+  );
+  assert.deepEqual(result.orders.map((o) => o.date), ['2026.12.03', '2026.12.02']);
+});
+
+test('coupang-orders matches a scrolled heading and its order in screen order and keeps a new same-day repeat', () => {
+  const product = '배송완료, 상품 A, 8,900원';
+  const date = '2026. 12. 02 주문';
+  const result = readList('coupang-orders', { limit: 2 },
+    [[product, 680], [date, 590]],
+    [[product, 380], [date, 290], [product, 640]],
+  );
+  assert.deepEqual(result.orders.map((o) => o.date), ['2026.12.02', '2026.12.02']);
+});
+
+test('toss-accounts preserves identical deposits on one screen and only drops the one scrolled into view again', () => {
+  const label = '은행 A 예금, 10,000,000원';
+  const first = [[label, 170], [label, 460]];
+  const account = { name: '은행 A 예금', balance: 10000000, balanceText: '10,000,000원', rawLabel: label };
+  assert.deepEqual(readList('toss-accounts', { maxScrolls: 0 }, first), {
+    app: 'toss', readOnly: true, count: 2, scrolls: 0, accounts: [account, account],
+  });
+  assert.deepEqual(readList('toss-accounts', { maxScrolls: 1 }, first, [[label, 160], [label, 690]]), {
+    app: 'toss', readOnly: true, count: 3, scrolls: 1, accounts: [account, account, account],
+  });
+});
+
+test('toss-accounts requires a consistent upward shift and only compares adjacent screens', () => {
+  const a = '예금 A, 1,000원';
+  const b = '예금 B, 2,000원';
+  const result = readList('toss-accounts', { maxScrolls: 4 },
+    [[a, 400], [b, 600]], [[a, 150], [b, 500]], [[b, 700]], [], [[b, 400]],
+  );
+  assert.deepEqual(result.accounts.map((row) => row.rawLabel), [a, b, a, b, b, b]);
+});
+
+test('kakao-chats applies the limit after keeping rooms with the same name and displayed day', () => {
+  const result = readList('kakao-chats', { limit: 2 }, [
+    ['모임, 공지, 어제', 160], ['모임, 일정, 어제, 읽지 않은 메시지 3', 280], ['동아리, 소식, 12월 1일', 400],
+  ]);
+  assert.deepEqual(result.chats.map((c) => [c.room, c.unreadCount]), [['모임', 0], ['모임', 3]]);
+});
+
+test('kakao-chats matches the normalized full label across a scroll before applying the limit', () => {
+  const result = readList('kakao-chats', { limit: 3 },
+    [['모임, 공지, 어제', 150], ['모임, 일정, 어제, 읽지 않은 메시지 3', 490]],
+    [['모임,   일정, 어제, 읽지 않은 메시지 3', 190], ['모임, 자료, 어제, 읽지 않은 메시지 1', 650]],
+  );
+  assert.deepEqual(result.chats.map((c) => c.unreadCount), [0, 3, 1]);
+});
+
+test('kakao-chats does not match different messages just because the room and day match across pages', () => {
+  const result = readList('kakao-chats', {}, [['모임, 공지, 어제', 490]], [['모임, 일정, 어제', 190]]);
+  assert.deepEqual(result.chats.map((c) => c.lastMessage), ['공지', '일정']);
+});
 
 test('toss-transactions keeps rows still visible after a scroll once and keeps distinct identical purchases', () => {
   const { phone } = tossScrollFixture();
@@ -524,23 +704,16 @@ test('kakao-send-prepare verify vs draft, overwrite protection, KakaoPay block, 
     /안전 차단/,
   );
 
-  // Confirm checks post-send effect (throws if neither screen_changed nor inputCleared).
+  // A tap without evidence of delivery is terminal and uncertain.
   drafted = '도착했어요!';
   clearedOnSend = false;
-  assert.throws(
-    () =>
-      runRecipeMock(
-        'kakao-send-confirm',
-        { confirmed: true, room: '엄마', message: '도착했어요!' },
-        {
-          currentScreen: makeRoom,
-          onTap() {
-            return { screen_changed: false };
-          },
-        },
-      ),
-    /확인되지 않았습니다/,
+  const uncertain = runRecipeMock(
+    'kakao-send-confirm',
+    { confirmed: true, room: '엄마', message: drafted },
+    { currentScreen: makeRoom, onTap: () => ({ screen_changed: false }) },
   );
+  assert.equal(uncertain.outputs.outcome, 'unknown');
+  assert.equal(uncertain.outputs.sent, false);
 
   // Happy path confirm clears input and reports sent: true.
   clearedOnSend = true;
@@ -613,4 +786,255 @@ test('kakao-send-confirm never overwrites an unapproved draft, types only into a
   assert.equal(asIs.calls.filter((c) => c.cmd === 'type').length, 0);
   assert.equal(asIs.calls.some((c) => c.cmd === 'tap' && c.payload.target.x >= 310), true);
   assert.equal(asIs.outputs.sent, true);
+});
+
+const draftArgs = { room: 'Room A', message: 'hello', stage: 'draft' };
+const approved = { room: 'Room A', message: 'hello', confirmed: true };
+
+function chat(value = '') {
+  return {
+    calls: [], room: 'Room A', value, history: [],
+    currentScreen() {
+      const elements = [
+        { role: 'header', label: this.room, frame: { x: 120, y: 54, w: 150, h: 28 } },
+        { role: 'button', label: 'Send', frame: { x: 312, y: 760, w: 66, h: 40 } },
+        ...this.history.map((label, i) => ({ role: 'text', label, frame: { x: 30, y: 220 + i * 50, w: 240, h: 40 } })),
+      ];
+      if (!this.missing) elements.push({
+        role: 'text_field', label: '메시지 입력', value: this.value, focused: this.focused,
+        frame: { x: 20, y: 760, w: 280, h: 40 },
+      });
+      return makeReading(elements);
+    },
+    onType(text) { this.value = text; },
+    onTap(target) { if (target.x > 310) this.value = ''; },
+    writes() { return this.calls.filter((c) => c.cmd === 'type'); },
+    sends() { return this.calls.filter((c) => c.cmd === 'tap' && c.payload.target.x > 310); },
+  };
+}
+
+test('room digits belong to the name unless separated as a member count', () => {
+  const phone = chat('hello');
+  phone.room = 'RoomA2';
+  const args = { ...approved, room: 'RoomA' };
+  assert.throws(() => runRecipeMock('kakao-send-confirm', args, phone));
+  assert.throws(() => runRecipeMock('kakao-send-prepare', { ...args, stage: 'draft' }, phone));
+  assert.equal(runRecipeMock('kakao-send-cancel', args, phone).outputs.skippedReason, 'room_mismatch');
+  assert.equal(phone.calls.some((c) => c.cmd === 'tap'), false);
+  for (const header of ['RoomA 3', 'RoomA (4)']) {
+    phone.room = header;
+    assert.equal(runRecipeMock('kakao-send-prepare', args, phone).outputs.verifiedHeader, header);
+  }
+  phone.history = ['12,000원'];
+  assert.equal(runRecipeMock('kakao-read', args, phone).outputs.hasMoneyUi, true);
+});
+
+test('cancel requires a room and exact expected message before any phone command', () => {
+  const phone = chat('hello');
+  for (const args of [{}, { room: 'Room A' }, { message: 'hello' }, { ...approved, room: ' ' },
+    { ...approved, message: '\n' }, { ...approved, expectedMessage: ' ' }, { ...approved, expectedMessage: 1 }]) {
+    assert.throws(() => runRecipeMock('kakao-send-cancel', args, phone), /required/);
+    assert.equal(phone.calls.length, 0);
+    assert.equal(phone.value, 'hello');
+  }
+  assert.equal(runRecipeMock('kakao-send-cancel', { clearInput: false }, phone).outputs.cleared, false);
+  assert.equal(runRecipeMock('kakao-send-cancel', { ...approved, expectedMessage: 'hello ' }, phone).outputs.skippedReason, 'draft_mismatch');
+  assert.equal(phone.writes().length, 0);
+  assert.equal(runRecipeMock('kakao-send-cancel', { room: 'Room A', expectedMessage: 'hello' }, phone).outputs.cleared, true);
+  assert.equal(phone.value, '');
+});
+
+for (const action of ['prepare', 'cancel', 'confirm']) {
+  test('kakao-send-' + action + ' rechecks room, focus and exact value after tapping', () => {
+    for (const change of [{ value: 'test message' }, { value: '\n' }, { value: null }, { missing: true },
+      { room: 'Room A2' }, { focused: false }]) {
+      const phone = chat(action === 'cancel' ? 'hello' : '');
+      phone.onTap = () => { Object.assign(phone, change); };
+      const run = () => runRecipeMock('kakao-send-' + action, action === 'confirm' ? approved : draftArgs, phone);
+      if (action === 'cancel') {
+        const { outputs } = run();
+        assert.equal(outputs.cleared, false);
+        assert.equal(outputs.skippedReason, change.room ? 'room_mismatch' : 'draft_mismatch');
+      } else {
+        assert.throws(run);
+      }
+      assert.equal(phone.writes().length, 0);
+      assert.equal(phone.sends().length, 0);
+    }
+  });
+}
+
+test('prepare and confirm never clear an empty field or silently normalize a draft', () => {
+  for (const [recipe, args] of [['kakao-send-prepare', draftArgs], ['kakao-send-confirm', approved]]) {
+    const phone = chat();
+    const message = ' hello\n';
+    runRecipeMock(recipe, { ...args, message }, phone);
+    assert.equal(phone.writes()[0].payload.text, message);
+    assert.notEqual(phone.writes()[0].payload.opts.clear, true);
+    const edited = chat('hello\n');
+    assert.throws(() => runRecipeMock(recipe, args, edited));
+    assert.equal(edited.writes().length + edited.sends().length, 0);
+  }
+});
+
+test('cancel requires an observed empty field in the same room without a clear warning', () => {
+  for (const change of [{ value: 'hello' }, { value: ' ' }, { missing: true }, { value: null },
+    { room: 'Room A2', value: '' }, { warning: { code: 'clear_not_observed' }, value: '' }]) {
+    const phone = chat('hello');
+    phone.onType = () => { Object.assign(phone, change); return change; };
+    const { outputs } = runRecipeMock('kakao-send-cancel', draftArgs, phone);
+    assert.equal(outputs.cleared, false);
+    assert.equal(outputs.outcome, 'unknown');
+    assert.equal(phone.writes().length, 1);
+  }
+});
+
+test('confirm requires exact fresh pre-send evidence for typed and previously present drafts', () => {
+  for (const change of [{ value: '' }, { missing: true }, { value: null }, { value: 'hello\n' }, { room: 'Room A2' }]) {
+    for (const existing of [true, false]) {
+      const phone = chat(existing ? 'hello' : '');
+      const read = phone.currentScreen.bind(phone);
+      let reads = 0;
+      phone.currentScreen = () => {
+        if (existing ? ++reads > 1 : phone.writes().length) Object.assign(phone, change);
+        return read();
+      };
+      assert.throws(() => runRecipeMock('kakao-send-confirm', approved, phone));
+      assert.equal(phone.sends().length, 0);
+    }
+  }
+});
+
+test('confirm requires composer clearance or a new exact transcript entry in the approved room', () => {
+  for (const change of [{ missing: true }, { value: null }, { value: 'hello' }, { value: ' ' },
+    { value: '', room: 'Room A2' }, { missing: true, history: ['hello', 'hello'] }]) {
+    const phone = chat('hello');
+    phone.history = ['hello'];
+    phone.onTap = () => { Object.assign(phone, change); return { screen_changed: !change.missing }; };
+    const { outputs } = runRecipeMock('kakao-send-confirm', approved, phone);
+    assert.equal(outputs.sent, Boolean(change.history));
+    if (!outputs.sent) assert.equal(outputs.outcome, 'unknown');
+    assert.equal(phone.sends().length, 1);
+  }
+});
+
+function chatMcp(phone) {
+  const runner = {
+    async runRecipe(name, args) {
+      try {
+        return { ok: true, outcome: 'done', outputs: runRecipeMock(name, args, phone).outputs };
+      } catch (err) {
+        return { ok: false, outcome: err.outcome, error: { message: err.message } };
+      }
+    },
+  };
+  const mcp = createAppApiMcpHandler({ runner, fleet: {}, allowMcpConfirm: true, confirmToken: null });
+  const call = async (name, args) => {
+    const { result } = await mcp.handleMessage({ id: 1, method: 'tools/call', params: { name, arguments: args } });
+    return JSON.parse(result.content[0].text);
+  };
+  return { call, store: mcp.confirmations };
+}
+
+test('failed or unreadable paste cannot create a confirmation even with a successful type response', async () => {
+  for (const change of [{ value: '', warning: { code: 'value_unchanged' } }, { missing: true },
+    { value: null }, { value: 'hello\n' }, { value: 'hello', room: 'Room A2' }]) {
+    const phone = chat();
+    phone.onType = () => { Object.assign(phone, change); return { value: 'hello', warning: change.warning }; };
+    const { call, store } = chatMcp(phone);
+    const result = await call('kakao_send_prepare', draftArgs);
+    assert.equal(result.state, 'failed');
+    assert.equal(store.list().length, 0);
+  }
+});
+
+test('money text is blocked before launch, leaves no confirmation, and does not poison the next draft', async () => {
+  const phone = chat();
+  const { call, store } = chatMcp(phone);
+  const args = { ...draftArgs, message: '12,000원' };
+  assert.equal((await call('kakao_send_prepare', args)).state, 'failed');
+  assert.throws(() => runRecipeMock('kakao-send-confirm', { ...args, confirmed: true }, phone), /안전 차단/);
+  assert.equal(phone.calls.length, 0);
+  assert.equal(phone.value, '');
+  assert.equal(store.list().length, 0);
+  assert.equal(runRecipeMock('kakao-send-prepare', { ...args, stage: 'verify' }, phone).outputs.prepared, true);
+  const next = await call('kakao_send_prepare', draftArgs);
+  assert.equal(next.confirmation.wroteDraft, true);
+  assert.equal(phone.value, 'hello');
+});
+
+test('pre-existing identical text is never retyped or owned by the confirmation', async () => {
+  const phone = chat('hello');
+  const { call } = chatMcp(phone);
+  const { confirmation } = await call('kakao_send_prepare', draftArgs);
+  assert.equal(confirmation.preview.wroteDraft, false);
+  assert.equal(confirmation.wroteDraft, false);
+  assert.equal(phone.writes().length, 0);
+  const before = phone.calls.length;
+  const result = await call('kakao_send_cancel', { confirmation_id: confirmation.confirmationId });
+  assert.equal(result.confirmation.state, 'cancelled');
+  assert.equal(phone.calls.length, before);
+  assert.equal(phone.value, 'hello');
+});
+
+for (const recipe of ['coupang-search', 'coupang-product']) {
+  test(recipe + ' requires a search field before writing and submitting', () => {
+    const field = { role: 'text_field', value: 'test message', frame: { x: 20, y: 150, w: 300, h: 40 } };
+    const search = { ...field, placeholder: '검색' };
+    const run = (phone) => runRecipeMock(recipe, { query: 'hello', maxScrolls: 0 }, phone);
+    for (const start of [field, search]) {
+      const phone = {
+        calls: [], field: start, currentScreen() { return makeReading([this.field]); },
+        onTap() { this.field = field; },
+      };
+      assert.throws(() => run(phone), /검색/);
+      assert.equal(phone.calls.filter((c) => ['type', 'key'].includes(c.cmd)).length, 0);
+    }
+    const valid = run({ currentScreen: () => makeReading([search]) });
+    assert.ok(valid.calls.some((c) => c.cmd === 'type' && c.payload.text === 'hello'));
+    if (recipe === 'coupang-product') {
+      assert.equal(valid.calls.find((c) => c.cmd === 'type').payload.opts.submit, true);
+      assert.equal(valid.calls.some((c) => c.cmd === 'key'), false);
+    }
+  });
+}
+
+test('a read failure after clear or send leaves the outcome unknown without repeating input', () => {
+  for (const action of ['cancel', 'confirm']) {
+    const phone = chat('hello');
+    const read = phone.currentScreen.bind(phone);
+    phone.currentScreen = () => {
+      if (phone.writes().length || phone.sends().length) throw new Error('read failed');
+      return read();
+    };
+    const result = runRecipeMock('kakao-send-' + action, approved, phone);
+    assert.equal(result.outputs.outcome, 'unknown');
+    assert.equal(result.outputs.sent, false);
+    if (action === 'cancel') assert.equal(result.outputs.cleared, false);
+    assert.equal(phone.writes().length + phone.sends().length, 1);
+  }
+});
+
+test('confirm never recreates an approved draft that was removed after preparation', async () => {
+  const phone = chat();
+  const { call } = chatMcp(phone);
+  const { confirmation } = await call('kakao_send_prepare', draftArgs);
+  phone.value = '';
+  const result = await call('kakao_send_confirm', {
+    confirmation_id: confirmation.confirmationId, approve: true, expected_room: 'Room A', expected_message: 'hello',
+  });
+  assert.equal(result.state, 'failed');
+  assert.equal(phone.writes().length, 1);
+  assert.equal(phone.sends().length, 0);
+});
+
+test('Coupang refuses Return if focus moves away from search after typing', () => {
+  const search = { role: 'search_field', frame: { x: 20, y: 100, w: 300, h: 40 } };
+  const unrelated = { role: 'text_field', value: 'test message', focused: true, frame: { x: 20, y: 150, w: 300, h: 40 } };
+  const phone = {
+    calls: [], currentScreen() { return makeReading(this.typed ? [search, unrelated] : [search]); },
+    onType() { this.typed = true; },
+  };
+  assert.throws(() => runRecipeMock('coupang-search', { query: 'hello' }, phone), /검색/);
+  assert.equal(phone.calls.some((c) => c.cmd === 'key' || c.payload.opts?.submit), false);
 });

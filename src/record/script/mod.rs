@@ -336,12 +336,12 @@ impl Slot {
         })
     }
 
-    /// End the recording: one last reading (where the person ended),
-    /// launches by bundle id, the final draft written, then published once
+    /// Before expiry, take one last reading and look up bundle ids. After
+    /// expiry, keep the settled steps and app names. Publish the final draft once
     /// as `<dir>/<name>.js` (`name`, else the start name, else a free one)
     /// without replacing anything, and the draft removed. A taken name or a
     /// publish that fails is refused: the draft and the recording stay.
-    pub async fn save(&mut self, phone: &mut Session, name: Option<String>) -> Res<Saved> {
+    pub async fn save(&mut self, phone: &mut Session, name: Option<String>, max: Duration) -> Res<Saved> {
         let live = self.running()?;
         let name = name.or_else(|| live.name.clone());
         if let Some(n) = &name
@@ -349,20 +349,20 @@ impl Slot {
         {
             return Err(taken(&live.dir, n));
         }
-        let last = phone.reading(Fresh::Force, false, Default::default()).await.ok();
-        let live = self.running()?;
-        if let Some(r) = last {
+        if self.holds_daemon(max)
+            && let Ok(r) = phone.reading(Fresh::Force, false, Default::default()).await
+        {
+            let live = self.running()?;
             live.note(&r.screen, false);
             if infer::changed(&live.settled, &r.screen) {
                 live.settle(r.screen);
             }
+            // Persist the last reading and any newly hidden values before listing apps.
+            if self.write(&[], None).is_none() {
+                return Err(self.failed.take().expect("the failed write"));
+            }
         }
-        // What the last reading settled or must hide is on disk before
-        // anything else is awaited.
-        if self.write(&[], None).is_none() {
-            return Err(self.failed.take().expect("the failed write"));
-        }
-        let apps = phone.list_apps(false).await.unwrap_or_default();
+        let apps = if self.holds_daemon(max) { phone.list_apps(false).await.unwrap_or_default() } else { Vec::new() };
         let live = self.running()?;
         let name = name.unwrap_or_else(|| free_name(&live.dir));
         let Some(counts) = self.write(&apps, Some(&name)) else {

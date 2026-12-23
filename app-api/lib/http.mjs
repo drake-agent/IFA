@@ -1,8 +1,9 @@
 import http from 'node:http';
 import { networkInterfaces as osNetworkInterfaces } from 'node:os';
 import { createAppServices } from './app-services.mjs';
-import { confirmAndSend } from './confirmations.mjs';
-import { validateUdid } from './ifa-runner.mjs';
+import { confirmAndSend, DEFAULT_KAKAO_BUNDLE, runKakaoAction } from './confirmations.mjs';
+import { pausedCall } from './pause.mjs';
+import { recipeCall, runnerError, runnerSucceeded, validateUdid } from './ifa-runner.mjs';
 import { createRequestAuth } from './http-auth.mjs';
 import { handleFleetRoute } from './http-fleet.mjs';
 import { handleSomRoute } from './http-som.mjs';
@@ -15,7 +16,6 @@ import { env } from './settings.mjs';
 
 const SUPPORTED_APPS = new Set(['coupang', 'toss', 'kakao']);
 const MAX_BODY_BYTES = 64 * 1024;
-const DEFAULT_KAKAO_BUNDLE = 'com.iwilab.KakaoTalk';
 
 function sendJson(res, status, body) {
   const payload = JSON.stringify(body);
@@ -66,16 +66,6 @@ async function readJsonBody(req) {
   });
 }
 
-function classifyIfaFailure(result) {
-  // Script-internal action refusals put `guarded_action` under `result.reason.code`
-  // while `result.error.code` is `script_failed`.
-  const causeCode = result?.reason?.code || result?.error?.code || 'recipe_failed';
-  if (causeCode === 'guarded_action') {
-    return { state: 'needs_user_control', code: 'guarded_action' };
-  }
-  return { state: 'failed', code: causeCode };
-}
-
 /**
  * Create the PhoneUse-style HTTP App API server backed by `ifa`.
  */
@@ -102,109 +92,54 @@ export function createAppApiServer(options = {}) {
     args,
     udid,
     fallbackPayload = null,
-    allowFallback = true,
   }) {
     const res = await runner.runRecipe(recipe, args, { udid });
-    if (res.ok) {
+    const call = recipeCall(res);
+    if (call.state === 'succeeded') return call;
+    // A launch can leave the script outcome unknown. Only read-only observation is safe here.
+    if (typeof aiFallback !== 'function' ||
+        ['guarded_action', 'no_device', 'multiple_devices', 'tunnel_failed'].includes(call.error.code)) return call;
+
+    const refused = pausedCall(pauseController, udid);
+    if (refused) return refused;
+    const fb = await aiFallback({
+      app,
+      action,
+      udid,
+      readOnly: true,
+      params: fallbackPayload,
+      recipeError: res.error,
+      recipeReason: res.reason || null,
+      screenSummary: res.screen_summary || null,
+    });
+    if (runnerSucceeded(fb)) {
       return {
         state: 'succeeded',
-        path: 'recipe',
-        answer: res.outputs ?? {},
-      };
-    }
-
-    const classified = classifyIfaFailure(res);
-    // For read-only recipes, `launch()` counts as an input so `script_failed` carries
-    // `outcome: "unknown"`; falling back to a read-only AI observer is still safe unless
-    // the money guard tripped or no phone is available. Mutating routes set `allowFallback: false`.
-    const canFallback =
-      allowFallback &&
-      typeof aiFallback === 'function' &&
-      classified.code !== 'guarded_action' &&
-      classified.code !== 'no_device' &&
-      classified.code !== 'multiple_devices' &&
-      classified.code !== 'tunnel_failed';
-
-    if (canFallback) {
-      const fb = await aiFallback({
-        app,
-        action,
-        udid,
-        readOnly: true,
-        params: fallbackPayload,
-        recipeError: res.error,
-        recipeReason: res.reason || null,
-        screenSummary: res.screen_summary || null,
-      });
-      if (fb && fb.ok) {
-        return {
-          state: 'succeeded',
-          path: 'ai',
-          answer: fb.answer,
-        };
-      }
-      return {
-        state: fb?.needsUserControl ? 'needs_user_control' : 'failed',
         path: 'ai',
-        error: fb?.error || res.error,
+        answer: fb.answer,
       };
     }
-
     return {
-      state: classified.state,
-      path: 'recipe',
-      error: {
-        code: classified.code,
-        message: res.error?.message || 'Recipe execution failed',
-        ...(res.error?.hint ? { hint: res.error.hint } : {}),
-        ...(res.outcome ? { outcome: res.outcome } : {}),
-        ...(res.reason ? { reason: res.reason } : {}),
-        ...(res.screen_summary ? { screenSummary: res.screen_summary } : {}),
-      },
+      state: fb?.needsUserControl ? 'needs_user_control' : 'failed',
+      path: 'ai',
+      error: runnerError(fb, call.error.code, call.error.message),
     };
   }
 
-  async function cancelConfirmationAndClearDraft(confirmationId, { clearInput = true, waitMs = 15_000 } = {}) {
-    const before = confirmations.get(confirmationId);
-    const cancelled = confirmations.cancel(confirmationId);
-    if (!cancelled.ok) {
-      return { ok: false, status: cancelled.status, body: { error: { code: cancelled.code, message: cancelled.message } } };
-    }
-    let clearResult = null;
-    if (!cancelled.alreadyCancelled && before && before.stage === 'draft' && clearInput) {
-      clearResult = await queue.enqueue(
-        { app: 'kakao', action: 'send_cancel', udid: before.udid, waitMs },
-        () =>
-          runRecipeWithFallback({
-            app: 'kakao',
-            action: 'send_cancel',
-            recipe: 'kakao-send-cancel',
-            udid: before.udid,
-            allowFallback: false,
-            args: {
-              room: before.room,
-              message: before.message,
-              app: before.appBundle,
-              clearInput: true,
-            },
-          }),
-      );
-    }
-    return { ok: true, status: 200, body: { confirmation: cancelled.item, clearResult } };
+  async function respondCancellation(res, confirmationId, body) {
+    const { claim, call } = await confirmations.cancelAndClear(confirmationId, {
+      runner, queue, clearInput: body.clearInput !== false, waitMs: body.waitMs,
+    });
+    if (claim) return sendJson(res, claim.status, { error: { code: claim.code, message: claim.message } });
+    respondCall(res, call);
   }
 
   function respondCall(res, call) {
-    const status =
-      call.state === 'running' || call.state === 'queued'
-        ? 202
-        : call.state === 'needs_confirmation'
-          ? 202
-          : call.state === 'needs_user_control'
-            ? 409
-            : call.state === 'failed'
-              ? 502
-              : 200;
-    sendJson(res, status, call);
+    const status = {
+      succeeded: 200, running: 202, queued: 202, needs_confirmation: 202,
+      needs_user_control: 409, skipped: 409, failed: 502,
+    };
+    sendJson(res, status[call.state] ?? 502, call);
   }
 
   // requireHostHeader: false lets checkAuth answer a missing Host with 403 instead of Node's bare 400.
@@ -317,7 +252,7 @@ export function createAppApiServer(options = {}) {
             action: body.action || 'retry',
             confirmUnknown: body.confirmUnknown === true,
           });
-          sendJson(res, 200, fleetResumed || pauseController.resume(udid));
+          sendJson(res, 200, fleetResumed);
           return;
         }
       }
@@ -509,8 +444,8 @@ export function createAppApiServer(options = {}) {
         const body = await readJsonBody(req);
         const udid = validateUdid(body.udid);
         const room = typeof body.room === 'string' ? body.room.trim() : '';
-        const message = typeof body.message === 'string' ? body.message.trim() : '';
-        if (!room || !message) {
+        const message = typeof body.message === 'string' ? body.message : '';
+        if (!room || !message.trim()) {
           sendJson(res, 400, { error: { code: 'invalid_request', message: '`room` and `message` are required' } });
           return;
         }
@@ -548,21 +483,10 @@ export function createAppApiServer(options = {}) {
         const call = await queue.enqueue(
           { app: 'kakao', action: 'send_prepare', udid, waitMs: body.waitMs },
           async () => {
-            const prepared = await runRecipeWithFallback({
-              app: 'kakao',
-              action: 'send_prepare',
-              recipe: 'kakao-send-prepare',
-              udid,
-              allowFallback: false,
-              args: {
-                room,
-                message,
-                stage,
-                overwriteDraft: body.overwriteDraft === true,
-                contextLimit: body.contextLimit,
-                app: appBundle,
-                restart: body.restart,
-              },
+            const prepared = await runKakaoAction(runner, 'prepare', { udid, appBundle, room, message, stage }, {
+              overwriteDraft: body.overwriteDraft === true,
+              contextLimit: body.contextLimit,
+              restart: body.restart,
             });
             if (prepared.state !== 'succeeded') {
               return prepared;
@@ -620,11 +544,7 @@ export function createAppApiServer(options = {}) {
         const body = await readJsonBody(req);
 
         if (body.approve === false) {
-          const cancelled = await cancelConfirmationAndClearDraft(confirmationId, {
-            clearInput: body.clearInput !== false,
-            waitMs: body.waitMs ?? 15_000,
-          });
-          sendJson(res, cancelled.status, cancelled.body);
+          await respondCancellation(res, confirmationId, body);
           return;
         }
 
@@ -641,24 +561,10 @@ export function createAppApiServer(options = {}) {
         const confirmed = await confirmAndSend({
           store: confirmations,
           queue,
-          pause: pauseController,
           confirmationId,
           approval: { approve: body.approve, expectedRoom: body.expectedRoom, expectedMessage: body.expectedMessage },
           waitMs: body.waitMs,
-          send: (pending) =>
-            runRecipeWithFallback({
-              app: 'kakao',
-              action: 'send_confirm',
-              recipe: 'kakao-send-confirm',
-              udid: pending.udid,
-              allowFallback: false,
-              args: {
-                confirmed: true,
-                room: pending.room,
-                message: pending.message,
-                app: pending.appBundle,
-              },
-            }),
+          send: (pending) => runKakaoAction(runner, 'confirm', pending),
         });
         if (confirmed.claim) {
           const { status, code, message } = confirmed.claim;
@@ -675,11 +581,7 @@ export function createAppApiServer(options = {}) {
       if (method === 'POST' && cfmCancelMatch) {
         const confirmationId = cfmCancelMatch[1];
         const body = await readJsonBody(req);
-        const cancelled = await cancelConfirmationAndClearDraft(confirmationId, {
-          clearInput: body.clearInput !== false,
-          waitMs: body.waitMs ?? 15_000,
-        });
-        sendJson(res, cancelled.status, cancelled.body);
+        await respondCancellation(res, confirmationId, body);
         return;
       }
 
@@ -729,11 +631,11 @@ export function createAppApiServer(options = {}) {
               answerShape: body.answerShape || null,
               readOnly: true,
             });
-            if (!fb || !fb.ok) {
+            if (!runnerSucceeded(fb)) {
               return {
                 state: fb?.needsUserControl ? 'needs_user_control' : 'failed',
                 path: 'ai',
-                error: fb?.error || { code: 'ai_fallback_failed', message: 'AI agent did not return an answer' },
+                error: runnerError(fb, 'ai_fallback_failed', 'AI agent did not return an answer'),
               };
             }
             const answer = fb.answer;

@@ -205,8 +205,10 @@ A person shows a flow once on the phone; ifa saves it as a saved script (§1.6) 
   `write_failed` (`path` = that file), a draft folder it cannot write or sync → `not_sent` `write_failed`, and nothing
   is recorded. Drafts left by earlier recordings never block a `start`. Files of the old fixed names
   (`<udid>.draft`, `<udid>.hidden`) are left untouched.
-- **One publish at `stop`.** `ifa record-script stop [--name <name>]` / `{action: "stop", name?}`: one last reading,
-  launches by bundle id, the final draft written (its first line now the name it publishes under), then
+- **One publish at `stop`.** Before `record_max_secs` elapses, `ifa record-script stop [--name <name>]` /
+  `{action: "stop", name?}` takes one last reading and looks up bundle ids for launches. Once the limit is reached,
+  `stop` saves only the steps already settled, using the recorded app names without reading the screen or listing apps.
+  In either case the daemon writes the final draft (its first line now the name it publishes under), then
   the script is published once as `<config dir>/scripts/<name>.js` (the daemon's config dir; the name `--name`, else
   `start`'s, else `recorded-<YYYYMMDDTHHMMSSmmmZ>` with `-2`, `-3`… if taken): the recording's own 0600 link
   file `.rec-<32 hex of its draft name>.tmp` in the scripts folder, hard-linked (else renamed) to the target without

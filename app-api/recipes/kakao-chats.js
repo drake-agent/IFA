@@ -6,35 +6,6 @@ const app = typeof args.app === 'string' && args.app.trim() ? args.app.trim() : 
 const TIME_RE = /(오전|오후)\s*\d{1,2}(?::\d{2}|시\s*\d{1,2}분)|어제|\d{1,2}월\s*\d{1,2}일|\d{4}\.\d{1,2}\.\d{1,2}/;
 const UNREAD_RE = /읽지\s*않은\s*메시지\s*(\d+)|안\s*읽은\s*메시지\s*(\d+)|(\d+)\s*개\s*안\s*읽음/;
 
-function screenSize(s) {
-  return {
-    width: (s && s.screen && s.screen.width) || (s && s.width) || 390,
-    height: (s && s.screen && s.screen.height) || (s && s.height) || 844,
-  };
-}
-
-function centerOf(el) {
-  return { x: Math.round(el.frame.x + el.frame.w / 2), y: Math.round(el.frame.y + el.frame.h / 2) };
-}
-
-function ensureChatsTab() {
-  const screen = read();
-  const { height } = screenSize(screen);
-  const els = screen.elements || [];
-  const tab = els.find(
-    (e) =>
-      e.on_screen !== false &&
-      e.frame &&
-      e.frame.y > height - 120 &&
-      typeof e.label === 'string' &&
-      /^채팅(\s*\d+)?$/.test(e.label.trim()),
-  );
-  if (tab) {
-    tap(centerOf(tab), { timeout_ms: 0 });
-    sleep(400);
-  }
-}
-
 function parseChatRow(raw) {
   const clean = raw.replace(/\s+/g, ' ').trim();
   const parts = clean.split(',').map((p) => p.trim()).filter(Boolean);
@@ -63,50 +34,24 @@ function parseChatRow(raw) {
 
 launch(app, { restart: args.restart === true || args.restart === 'true' });
 sleep(700);
-ensureChatsTab();
+kakaoRooms.openChatsTab(read());
 
-const chats = [];
-const seen = new Set();
-let scrolls = 0;
-
-for (;;) {
-  const cur = read();
-  const { height } = screenSize(cur);
-  const els = (cur.elements || [])
-    .filter(
-      (e) =>
-        e.on_screen !== false &&
-        e.frame &&
-        e.frame.y >= 90 &&
-        e.frame.y <= height - 95 &&
-        typeof e.label === 'string' &&
-        e.label.trim().length >= 2,
-    )
-    .filter((e) => !/^(채팅|친구|오픈채팅|쇼핑|더보기|검색|설정|새 채팅|뒤로)$/.test(e.label.trim()))
-    .sort((a, b) => a.frame.y - b.frame.y || a.frame.x - b.frame.x);
-
-  for (const el of els) {
-    if (chats.length >= limit) break;
+const { items: chats, scrolls } = readScrollingList({
+  maxScrolls,
+  limit,
+  top: 90,
+  bottomInset: 95,
+  parseRow(label, el) {
+    if (label.length < 2 || /^(채팅|친구|오픈채팅|쇼핑|더보기|검색|설정|새 채팅|뒤로)$/.test(label)) return null;
     const isRow =
       el.role === 'cell' ||
       el.role === 'button' ||
       (el.traits || []).includes('button') ||
-      TIME_RE.test(el.label) ||
-      el.label.includes(',');
-    if (!isRow) continue;
-    const parsed = parseChatRow(el.label);
-    const key = `${parsed.room}|${parsed.time || ''}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    chats.push(parsed);
-  }
-
-  if (chats.length >= limit || scrolls >= maxScrolls) break;
-  const moved = scroll('down');
-  scrolls += 1;
-  if (!moved.screen_changed) break;
-  sleep(350);
-}
+      TIME_RE.test(label) ||
+      label.includes(',');
+    return isRow ? parseChatRow(label) : null;
+  },
+});
 
 log(`카카오톡 채팅방 ${chats.length}개 조회 완료`);
 return {

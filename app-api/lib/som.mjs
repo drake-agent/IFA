@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { phoneKey } from './ifa-runner.mjs';
 
 const CONTROL_ROLES = new Set([
   'button',
@@ -406,10 +407,6 @@ export class SomStore {
     this.byDevice = new Map();
   }
 
-  _key(udid) {
-    return (udid || 'default').toLowerCase();
-  }
-
   save({ udid = null, observation, imagePath = null, ttlMs } = {}) {
     const snapshotId = `som_${randomUUID()}`;
     const nowMs = this.now();
@@ -423,19 +420,19 @@ export class SomStore {
       expiresAt: new Date(nowMs + effectiveTtl).toISOString(),
       expiresAtMs: nowMs + effectiveTtl,
     };
-    this.byDevice.set(this._key(udid), entry);
+    this.byDevice.set(phoneKey(udid), entry);
     return entry;
   }
 
   getLatest(udid = null) {
-    const entry = this.byDevice.get(this._key(udid)) || null;
+    const entry = this.byDevice.get(phoneKey(udid)) || null;
     if (!entry) return null;
     if (this.now() >= entry.expiresAtMs) return null;
     return entry;
   }
 
   invalidate(udid = null) {
-    this.byDevice.delete(this._key(udid));
+    this.byDevice.delete(phoneKey(udid));
   }
 
   resolveTarget({ udid = null, target, snapshotId = null } = {}) {
@@ -448,7 +445,7 @@ export class SomStore {
         message: `Target "${target}" must be a SoM reference like "@e4" or "0004".`,
       };
     }
-    const entry = this.byDevice.get(this._key(udid));
+    const entry = this.byDevice.get(phoneKey(udid));
     if (!entry) {
       return {
         ok: false,
@@ -458,7 +455,7 @@ export class SomStore {
       };
     }
     if (this.now() >= entry.expiresAtMs) {
-      this.byDevice.delete(this._key(udid));
+      this.byDevice.delete(phoneKey(udid));
       return {
         ok: false,
         status: 409,

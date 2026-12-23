@@ -18,9 +18,9 @@ pub async fn key(ctx: &mut Ctx, args: Value) -> Res<Fields> {
     let m = strict("key", &args, KEY_ARGS)?;
     let Some(name) = text(&m, "key")? else { return Err(Fail::invalid("key needs a name")) };
     let combo = parse_key(name).map_err(Fail::invalid)?;
-    let before = recent(ctx, false).await?;
+    let before = ctx.session.input_reading().await?;
     let submit = submits(combo.usage);
-    ctx.session.send_keys(&before.screen, &[combo], submit, may_have_gone_out).await?;
+    ctx.session.send_keys(&before, &[combo], submit, may_have_gone_out).await?;
     let after = after(ctx, 480, 0, 0).await;
     let mut f = sent_fields(&before.screen, after.as_ref());
     f.insert("key".into(), json!(name));

@@ -1,9 +1,7 @@
 import { createAppServices } from './app-services.mjs';
-import { confirmAndSend } from './confirmations.mjs';
-import { validateUdid } from './ifa-runner.mjs';
+import { confirmAndSend, DEFAULT_KAKAO_BUNDLE, runKakaoAction } from './confirmations.mjs';
+import { outcomeOf, recipeCall, validateUdid } from './ifa-runner.mjs';
 import { env, LIMITS } from './settings.mjs';
-
-const DEFAULT_KAKAO_BUNDLE = 'com.iwilab.KakaoTalk';
 
 export const MCP_TOOLS = [
   {
@@ -124,6 +122,16 @@ export const MCP_TOOLS = [
     inputSchema: {
       type: 'object',
       properties: { udid: { type: 'string' } },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'call_status',
+    description: 'Poll a pending call by callId before retrying. Missing or expired calls may have executed.',
+    inputSchema: {
+      type: 'object',
+      properties: { callId: { type: 'string', minLength: 1 } },
+      required: ['callId'],
       additionalProperties: false,
     },
   },
@@ -381,6 +389,22 @@ function stripImageAndFormatToolResult(payload, isError = false) {
   return { content, isError };
 }
 
+function formatCall(call) {
+  if (!call) {
+    const message = 'Unknown or expired callId. The action may have executed. Check the phone before retrying.';
+    return stripImageAndFormatToolResult({ state: 'not_found', error: { code: 'call_not_found', message, outcome: 'unknown' }, outcomeUnknown: true }, true);
+  }
+  if (call.state === 'queued' || call.state === 'running') {
+    const hint = 'Poll call_status with this callId before retrying. The action is still pending.';
+    return stripImageAndFormatToolResult({ ...call, pending: true, hint });
+  }
+  if (outcomeOf(call) === 'unknown') {
+    const hint = 'The action may have executed. Check the phone before retrying.';
+    return stripImageAndFormatToolResult({ ...call, outcomeUnknown: true, hint }, true);
+  }
+  return stripImageAndFormatToolResult(call, !['succeeded', 'needs_confirmation'].includes(call.state));
+}
+
 /**
  * Create a JSON-RPC 2.0 MCP message handler exposing SoM + Coupang/Toss/KakaoTalk + Pause/Resume.
  */
@@ -400,6 +424,8 @@ export function createAppApiMcpHandler(options = {}) {
       return stripImageAndFormatToolResult({ ok: false, error: { code: 'invalid_request', message: err.message } }, true);
     }
 
+    if (name === 'call_status') return formatCall(queue.getCall(args.callId));
+
     if (name === 'som_observe') {
       const res = await queue.enqueue({ app: 'som', action: 'observe', udid, runWhilePaused: true }, () =>
         somController.observe({
@@ -413,7 +439,7 @@ export function createAppApiMcpHandler(options = {}) {
           allowWireframeFallback: options.allowWireframeFallback === true,
         }),
       );
-      return stripImageAndFormatToolResult(res, res.state !== 'succeeded');
+      return formatCall(res);
     }
 
     if (name === 'som_tap') {
@@ -431,7 +457,7 @@ export function createAppApiMcpHandler(options = {}) {
           settleMs: options.settleMs ?? 350,
         }),
       );
-      return stripImageAndFormatToolResult(res, res.state !== 'succeeded');
+      return formatCall(res);
     }
 
     if (name === 'som_type') {
@@ -451,7 +477,7 @@ export function createAppApiMcpHandler(options = {}) {
           settleMs: options.settleMs ?? 300,
         }),
       );
-      return stripImageAndFormatToolResult(res, res.state !== 'succeeded');
+      return formatCall(res);
     }
 
     if (name === 'som_scroll') {
@@ -467,7 +493,7 @@ export function createAppApiMcpHandler(options = {}) {
           settleMs: options.settleMs ?? 300,
         }),
       );
-      return stripImageAndFormatToolResult(res, res.state !== 'succeeded');
+      return formatCall(res);
     }
 
     if (name === 'som_wait_auth') {
@@ -482,7 +508,7 @@ export function createAppApiMcpHandler(options = {}) {
           includeImage: args.include_image !== false,
         }),
       );
-      return stripImageAndFormatToolResult(res, res.state !== 'succeeded');
+      return formatCall(res);
     }
 
     if (name === 'device_pause') {
@@ -490,8 +516,7 @@ export function createAppApiMcpHandler(options = {}) {
     }
     if (name === 'device_resume') {
       try {
-        const fleetResumed = fleet.handleExternalResume(udid, { action: 'retry', confirmUnknown: false });
-        return stripImageAndFormatToolResult({ ok: true, control: fleetResumed || pauseController.resume(udid) }, false);
+        return stripImageAndFormatToolResult({ ok: true, control: fleet.handleExternalResume(udid) });
       } catch (err) {
         return stripImageAndFormatToolResult({ ok: false, error: { code: err.code || 'resume_failed', message: err.message } }, true);
       }
@@ -513,22 +538,15 @@ export function createAppApiMcpHandler(options = {}) {
     if (recipeMap[name]) {
       const spec = recipeMap[name];
       const res = await queue.enqueue({ app: spec.app, action: name, udid }, async () => {
-        const out = await runner.runRecipe(spec.recipe, spec.map(args), { udid });
-        if (out.ok) return { state: 'succeeded', path: 'recipe', answer: out.outputs ?? {} };
-        const causeCode = out.reason?.code || out.error?.code || 'recipe_failed';
-        return {
-          state: causeCode === 'guarded_action' ? 'needs_user_control' : 'failed',
-          path: 'recipe',
-          error: { code: causeCode, message: out.error?.message || 'Recipe failed', ...(out.reason ? { reason: out.reason } : {}) },
-        };
+        return recipeCall(await runner.runRecipe(spec.recipe, spec.map(args), { udid }));
       });
-      return stripImageAndFormatToolResult(res, res.state !== 'succeeded');
+      return formatCall(res);
     }
 
     if (name === 'kakao_send_prepare') {
       const room = typeof args.room === 'string' ? args.room.trim() : '';
-      const message = typeof args.message === 'string' ? args.message.trim() : '';
-      if (!room || !message) {
+      const message = typeof args.message === 'string' ? args.message : '';
+      if (!room || !message.trim()) {
         return stripImageAndFormatToolResult({ ok: false, error: { code: 'invalid_request', message: '`room` and `message` are required' } }, true);
       }
       const stage = ['preview_only', 'verify', 'draft'].includes(args.stage) ? args.stage : 'verify';
@@ -537,42 +555,24 @@ export function createAppApiMcpHandler(options = {}) {
         return stripImageAndFormatToolResult({ state: 'needs_confirmation', confirmation: pending }, false);
       }
       const res = await queue.enqueue({ app: 'kakao', action: 'send_prepare', udid }, async () => {
-        const out = await runner.runRecipe('kakao-send-prepare', { room, message, stage, app: DEFAULT_KAKAO_BUNDLE }, { udid });
-        if (!out.ok) {
-          return { state: 'failed', path: 'recipe', error: out.error };
-        }
-        const pending = confirmations.createPending({
-          udid,
-          appBundle: DEFAULT_KAKAO_BUNDLE,
-          room,
-          message,
-          stage,
-          preview: out.outputs,
-        });
+        const request = { udid, appBundle: DEFAULT_KAKAO_BUNDLE, room, message, stage };
+        const prepared = await runKakaoAction(runner, 'prepare', request);
+        if (prepared.state !== 'succeeded') return prepared;
+        const pending = confirmations.createPending({ ...request, preview: prepared.answer });
         return {
           state: 'needs_confirmation',
           path: 'recipe',
           confirmation: pending,
-          answer: { sent: false, confirmationId: pending.confirmationId, preview: out.outputs },
+          answer: { sent: false, confirmationId: pending.confirmationId, preview: prepared.answer },
         };
       });
-      return stripImageAndFormatToolResult(res, res.state !== 'needs_confirmation');
+      return formatCall(res);
     }
 
     if (name === 'kakao_send_cancel') {
-      const before = confirmations.get(args.confirmation_id);
-      const cancelled = confirmations.cancel(args.confirmation_id);
-      if (!cancelled.ok) {
-        return stripImageAndFormatToolResult({ ok: false, error: cancelled }, true);
-      }
-      let clearResult = null;
-      if (!cancelled.alreadyCancelled && before && before.stage === 'draft') {
-        clearResult = await queue.enqueue({ app: 'kakao', action: 'send_cancel', udid: before.udid }, async () => {
-          await runner.runRecipe('kakao-send-cancel', { room: before.room, message: before.message, clearInput: true }, { udid: before.udid });
-          return { state: 'succeeded', path: 'recipe', answer: { cancelled: true } };
-        });
-      }
-      return stripImageAndFormatToolResult({ ok: true, confirmation: cancelled.item, clearResult }, false);
+      const { claim, call } = await confirmations.cancelAndClear(args.confirmation_id, { runner, queue });
+      if (claim) return stripImageAndFormatToolResult({ ok: false, error: claim }, true);
+      return formatCall(call);
     }
 
     if (name === 'kakao_send_confirm') {
@@ -609,25 +609,14 @@ export function createAppApiMcpHandler(options = {}) {
       const confirmed = await confirmAndSend({
         store: confirmations,
         queue,
-        pause: pauseController,
         confirmationId: args.confirmation_id,
         approval: { approve: args.approve, expectedRoom: args.expected_room, expectedMessage: args.expected_message },
-        send: async (pending) => {
-          const out = await runner.runRecipe(
-            'kakao-send-confirm',
-            { confirmed: true, room: pending.room, message: pending.message, app: pending.appBundle },
-            { udid: pending.udid },
-          );
-          return out.ok
-            ? { state: 'succeeded', path: 'recipe', answer: out.outputs }
-            : { state: 'failed', path: 'recipe', error: out.error, outcome: out.outcome };
-        },
+        send: (pending) => runKakaoAction(runner, 'confirm', pending),
       });
       if (confirmed.claim) {
         return stripImageAndFormatToolResult({ ok: false, error: confirmed.claim }, true);
       }
-      const res = confirmed.call;
-      return stripImageAndFormatToolResult(res, res.state !== 'succeeded');
+      return formatCall(confirmed.call);
     }
 
     if (name === 'fleet_status') {

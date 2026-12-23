@@ -6,7 +6,6 @@
 lib/confirmations.mjs TRANSITIONS
 lib/fleet-job-state.mjs JOB_TRANSITIONS
 lib/fleet-store.mjs deviceLogPath
-lib/fleet-store.mjs isPidAlive
 lib/fleet-workflow.mjs ALLOWED_SOM_ACTIONS
 lib/fleet-workflow.mjs assertRecipeAllowed
 lib/fleet.mjs BLOCKED_FLEET_RECIPES

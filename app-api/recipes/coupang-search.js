@@ -22,17 +22,6 @@ function cleanText(s) {
     .trim();
 }
 
-function screenSize(s) {
-  return {
-    width: (s && s.screen && s.screen.width) || (s && s.width) || 390,
-    height: (s && s.screen && s.screen.height) || (s && s.height) || 844,
-  };
-}
-
-function centerOf(el) {
-  return { x: Math.round(el.frame.x + el.frame.w / 2), y: Math.round(el.frame.y + el.frame.h / 2) };
-}
-
 function dismissPopups() {
   const screen = read({ full: true });
   const els = screen.elements || [];
@@ -57,27 +46,6 @@ function dismissPopups() {
     }
   }
   return false;
-}
-
-function findSearchTrigger(elements) {
-  return (
-    elements.find((e) => e.on_screen !== false && e.frame && e.identifier === 'CenterSearchTextField') ||
-    elements.find(
-      (e) =>
-        e.on_screen !== false &&
-        e.frame &&
-        (e.role === 'search_field' || e.role === 'text_field') &&
-        e.frame.y < 240,
-    ) ||
-    elements.find(
-      (e) =>
-        e.on_screen !== false &&
-        e.frame &&
-        e.frame.y < 240 &&
-        typeof e.label === 'string' &&
-        /쿠팡에서 검색|검색어|검색/.test(e.label),
-    )
-  );
 }
 
 function parsePrice(text) {
@@ -220,42 +188,15 @@ launch(app, { restart });
 sleep(800);
 dismissPopups();
 
-let screen = read({ full: true });
-let searchEl = findSearchTrigger(screen.elements || []);
-if (!searchEl) {
-  dismissPopups();
-  screen = read({ full: true });
-  searchEl = findSearchTrigger(screen.elements || []);
+coupang.focusSearch(dismissPopups);
+// Autocomplete can change focus before Return.
+const typed = type(query, { clear: true, submit: false });
+if (typed.warning || typed.verified === false || typed.outcome === 'unknown' || typed.value === null) {
+  throw new Error('쿠팡 검색어 입력을 확인할 수 없습니다');
 }
-if (!searchEl) {
-  throw new Error('쿠팡 검색창을 찾을 수 없습니다 (ifa read --full로 셀렉터를 확인하세요)');
-}
-
-tap(centerOf(searchEl), { timeout_ms: 0 });
-sleep(400);
-
-screen = read({ full: true });
-const activeField = (screen.elements || []).find(
-  (e) =>
-    e.on_screen !== false &&
-    e.frame &&
-    (e.identifier === 'CenterSearchTextField' || e.role === 'search_field' || e.role === 'text_field') &&
-    e.frame.y < 220,
-);
-if (activeField) {
-  tap(centerOf(activeField), { timeout_ms: 0 });
-  sleep(200);
-}
-
-// Type with submit=false first so Coupang's autocomplete replaces "구매했던 상품" chips,
-// then submit via Return (keeps IFA's money guard 100% intact).
-type(query, { clear: true, submit: false });
 sleep(500);
-if (typeof key === 'function') {
-  key('Return');
-} else {
-  type(query, { clear: true, submit: true });
-}
+coupang.searchField();
+key('Return');
 sleep(1500);
 dismissPopups();
 

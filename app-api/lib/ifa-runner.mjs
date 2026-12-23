@@ -27,6 +27,11 @@ export function validateRecipeName(recipeName) {
   return recipeName;
 }
 
+// Missing identity represents any phone, never a particular registered device.
+export function phoneKey(udid) {
+  return (udid || 'default').toLowerCase();
+}
+
 /**
  * Validate a UDID strictly per spec/mcp.md: 1..128 ASCII letters, digits and hyphens.
  * Prevents path traversal when `ifa` constructs `<state>/<udid>.sock|.pid|.log`.
@@ -40,6 +45,67 @@ export function validateUdid(udid) {
     throw err;
   }
   return udid;
+}
+
+// Normalize runner, script and adapter results before trusting a success flag.
+// An explicit unknown always wins, including over a successful outer script.
+export function outcomeOf(result) {
+  if (result?.exitCode === 2 || result?.state === 'unknown' || result?.confirmation?.state === 'unknown') return 'unknown';
+  for (const part of [result, result?.outputs, result?.answer, result?.output]) {
+    if (part?.outcome === 'unknown' || part?.error?.outcome === 'unknown' ||
+        part?.outcomeUnknown === true || part?.error?.outcomeUnknown === true) return 'unknown';
+  }
+  return result?.outcome ?? result?.error?.outcome;
+}
+
+export function runnerSucceeded(result) {
+  return result?.ok === true && outcomeOf(result) !== 'unknown';
+}
+
+export function runnerError(result, code, message) {
+  const error = result?.error;
+  return {
+    ...error,
+    code: result?.reason?.code || error?.code || code,
+    message: error?.message || result?.reason?.message || message,
+    outcome: outcomeOf(result),
+    ...(result?.reason ? { reason: result.reason } : {}),
+    ...(result?.screen_summary ? { screenSummary: result.screen_summary } : {}),
+  };
+}
+
+export function recipeCall(result) {
+  const answer = result.outputs;
+  if (runnerSucceeded(result)) return { state: 'succeeded', path: 'recipe', answer: answer ?? {} };
+  const error = runnerError(result, 'recipe_failed', 'Recipe failed');
+  const skipped = answer?.skippedReason && error.outcome === 'not_sent';
+  const state = skipped ? 'skipped' : error.code === 'guarded_action' ? 'needs_user_control' : 'failed';
+  return { state, path: 'recipe', answer, error };
+}
+
+// A completed QuickJS script can still lack evidence of the requested action.
+export async function runCheckedRecipe(runner, recipe, args, options) {
+  const out = await runner.runRecipe(recipe, args, options);
+  const answer = out.outputs;
+  const unverified = () => {
+    const error = out.error || answer?.error || { code: 'recipe_unverified', message: 'Check the phone before retrying.' };
+    return { ...out, ok: false, exitCode: 2, outcome: 'unknown', error };
+  };
+  if (outcomeOf(out) === 'unknown') return unverified();
+  if (!out.ok || !['kakao-send-prepare', 'kakao-send-confirm', 'kakao-send-cancel'].includes(recipe)) return out;
+  if (out.error || answer?.error) return unverified();
+
+  if (recipe === 'kakao-send-prepare') {
+    const matches = args.stage !== 'draft' || answer?.typedValue === args.message;
+    return answer?.prepared === true && matches ? out : unverified();
+  }
+  if (recipe === 'kakao-send-confirm') return answer?.sent === true ? out : unverified();
+  if (args.clearInput === false || args.clearInput === 'false') return out;
+  if (answer?.skippedReason) {
+    const error = { code: answer.skippedReason, message: 'Draft cleanup skipped' };
+    return { ...out, ok: false, exitCode: 1, outcome: 'not_sent', error };
+  }
+  return answer?.cleared === true ? out : unverified();
 }
 
 /**
@@ -119,7 +185,7 @@ export function createIfaRunner(options = {}) {
         });
       });
 
-      child.on('close', (code) => {
+      child.on('close', (code, signal) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
@@ -137,17 +203,21 @@ export function createIfaRunner(options = {}) {
             }
           }
         }
-        if (!parsed) {
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
           parsed = {
             ok: false,
-            outcome: code === 2 ? 'unknown' : 'not_sent',
             error: {
               code: 'invalid_ifa_output',
-              message: stderr.trim() || trimmed || `ifa exited with code ${code}`,
+              message: stderr.trim() || trimmed || (signal ? `ifa received ${signal}` : `ifa exited with code ${code}`),
             },
           };
         }
-        resolvePromise({ exitCode: code ?? 1, parsed, stdout, stderr });
+        // Only a clean failure can rule out input when the client reported no outcome.
+        if (outcomeOf(parsed) == null && (code !== 0 || parsed.ok !== true)) {
+          parsed.ok = false;
+          parsed.outcome = code === 1 && signal == null ? 'not_sent' : 'unknown';
+        }
+        resolvePromise({ exitCode: code ?? 2, parsed, stdout, stderr });
       });
     });
   }

@@ -1,25 +1,31 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
-import { extractCauseCode, fingerprintReading, isAuthOrLockScreen } from './fleet-workflow.mjs';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { fingerprintReading, isAuthOrLockScreen } from './fleet-workflow.mjs';
+import { outcomeOf, phoneKey, runCheckedRecipe, runnerError, runnerSucceeded } from './ifa-runner.mjs';
 import { setJobState } from './fleet-job-state.mjs';
 
-function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
+function visionFailure(result, originalMessage) {
+  const error = result?.error || result;
+  const code = result?.code || error?.code || 'vision_recovery_failed';
+  const message = result?.message || error?.message || `Vision recovery failed after: ${originalMessage}`;
+  // A failed mutating recovery may have sent input unless the adapter rules it out.
+  const reported = outcomeOf(result);
+  const safe = reported === 'not_sent' || (reported == null && result?.readOnly === true);
+  return { ok: false, mustPause: true, code, message, outcome: safe ? 'not_sent' : 'unknown' };
 }
 
 export class FleetWorker {
   _kickDeviceWorker(udid) {
-    const key = this._key(udid);
+    const key = phoneKey(udid);
     if (this._workers.has(key)) return;
-    if (this.pauseController.activePause(udid)) return;
-
     const workerPromise = this._runDeviceLoop(udid)
       .catch(() => {})
       .finally(() => {
         this._workers.delete(key);
         const q = this.deviceQueues.get(key) || [];
-        if (q.length > 0 && !this.pauseController.activePause(udid) && !this.activeJobs.has(key)) {
+        if (q.length > 0 && !this.activeJobs.has(key) && !this.pauseController.activePause(udid)) {
           this._kickDeviceWorker(udid);
         }
       });
@@ -27,15 +33,8 @@ export class FleetWorker {
     this._workers.set(key, workerPromise);
   }
 
-  async _runWithDeviceLock(udid, fn) {
-    if (this.callQueue && typeof this.callQueue.runExclusive === 'function') {
-      return this.callQueue.runExclusive(udid, fn);
-    }
-    return fn();
-  }
-
   async _runDeviceLoop(udid) {
-    const key = this._key(udid);
+    const key = phoneKey(udid);
     while (true) {
       if (this.pauseController.activePause(udid)) return;
       const queue = this.deviceQueues.get(key) || [];
@@ -50,16 +49,12 @@ export class FleetWorker {
         await this._executeJob(job);
       } catch (err) {
         // Never leave a job orphaned in `running` or leave waiters hanging!
-        if (job.state === 'running') await this._pauseStuck(job, {
-          code: err?.code || 'worker_exception',
-          message: err?.message || String(err),
-          stepId: job.workflow.steps[job.currentStepIndex]?.id || null,
-          outcomeUnknown: true,
-        });
+        if (job.state === 'running') this._pauseException(job, err);
       }
 
       if (job.state === 'paused_stuck') {
-        this._saveState();
+        // The step has released the device lock. Capture is optional, never a prerequisite for pause.
+        if (job.error) void this._captureStuckScreenshot(job);
         this._notifyWaiters(job);
         return;
       }
@@ -152,33 +147,44 @@ export class FleetWorker {
     return { ok: true, ip, region };
   }
 
-  async _pauseStuck(job, { code, message, stepId = null, outcomeUnknown = false }) {
-    const dev = this.devices.get(this._key(job.udid));
-    let screenshotPath = null;
-    if (this.captureScreenshotOnStuck && this.runner && typeof this.runner.screenshot === 'function') {
-      // Strictly server-generated filename — never interpolate caller-supplied stepId into path!
-      const safeFilename = `${job.udid}-${job.jobId}-${randomUUID().slice(0, 8)}.png`;
-      const resolvedArtifacts = resolve(this.artifactsDir);
-      const outPath = resolve(resolvedArtifacts, safeFilename);
-      if (outPath.startsWith(`${resolvedArtifacts}${sep}`)) {
-        try {
-          const shot = await this._runWithDeviceLock(job.udid, () =>
-            this.runner.screenshot({ udid: job.udid, outputPath: outPath }),
-          );
-          if (shot?.ok && existsSync(outPath)) {
-            screenshotPath = outPath;
-          }
-        } catch {
-          // Best-effort artifact capture
-        }
+  async _captureStuckScreenshot(job) {
+    if (!this.captureScreenshotOnStuck || typeof this.runner?.screenshot !== 'function') return;
+    const failure = job.error;
+    const stillStuck = () => job.state === 'paused_stuck' && job.error === failure;
+    try {
+      // Never interpolate caller-supplied step IDs into the artifact path.
+      const dir = resolve(this.artifactsDir);
+      const outputPath = resolve(dir, `${job.udid}-${job.jobId}-${randomUUID().slice(0, 8)}.png`);
+      if (!outputPath.startsWith(`${dir}${sep}`)) return;
+      const shot = await this.callQueue.runExclusive(job.udid, () =>
+        stillStuck() && this.runner.screenshot({ udid: job.udid, outputPath }),
+      );
+      if (stillStuck() && shot?.ok && existsSync(outputPath)) {
+        job.stuckScreenshotPath = outputPath;
+        this._saveState();
       }
+    } catch {
+      // Best-effort artifact capture.
     }
+  }
 
+  _pauseException(job, err) {
+    this._pauseStuck(job, {
+      code: err?.code || 'worker_exception',
+      message: err?.message || String(err),
+      stepId: job.workflow.steps[job.currentStepIndex]?.id || null,
+      outcome: 'unknown',
+    });
+  }
+
+  _pauseStuck(job, { code, message, stepId = null, outcome }) {
+    const outcomeUnknown = outcome === 'unknown';
+    const dev = this.devices.get(phoneKey(job.udid));
     setJobState(job, 'paused_stuck', code);
     job.stuckReason = `${code}: ${message}`;
-    job.stuckOutcomeUnknown = Boolean(outcomeUnknown);
-    job.stuckScreenshotPath = screenshotPath;
-    job.error = { code, message, stepId, outcomeUnknown: Boolean(outcomeUnknown) };
+    job.stuckOutcomeUnknown = outcomeUnknown;
+    job.stuckScreenshotPath = null;
+    job.error = { code, message, stepId, outcomeUnknown };
     job.updatedAt = new Date().toISOString();
 
     this.pauseController.pause(job.udid, {
@@ -192,14 +198,28 @@ export class FleetWorker {
       stepId,
       code,
       message,
-      outcomeUnknown: Boolean(outcomeUnknown),
-      screenshotPath,
+      outcomeUnknown,
     });
-    this._saveState();
+  }
+
+  async _checkSessionIp(job, dev, stage, stepId) {
+    const { ok, ip, code, message } = await this._checkDeviceNetwork(dev, stage);
+    const { startIp } = job.sessionNetwork;
+    if (!ok) {
+      this._pauseStuck(job, { code, message, stepId });
+    } else if (ip && ip !== startIp) {
+      this._pauseStuck(job, {
+        code: 'ip_changed_mid_session', message: `IP changed mid-session: ${startIp} -> ${ip}`, stepId,
+      });
+    } else {
+      if (stage === 'end') Object.assign(job.sessionNetwork, { endIp: ip, stable: true });
+      return true;
+    }
+    return false;
   }
 
   async _executeJob(job) {
-    const dev = this.devices.get(this._key(job.udid));
+    const dev = this.devices.get(phoneKey(job.udid));
     setJobState(job, 'running', 'start');
     if (!job.startedAt) job.startedAt = new Date().toISOString();
     job.updatedAt = new Date().toISOString();
@@ -214,7 +234,7 @@ export class FleetWorker {
     if (job.workflow.checkNetwork && dev?.network && !job.sessionNetwork?.startIp) {
       const preNet = await this._checkDeviceNetwork(dev, 'start');
       if (!preNet.ok) {
-        await this._pauseStuck(job, { code: preNet.code, message: preNet.message, stepId: 'network-start' });
+        this._pauseStuck(job, { code: preNet.code, message: preNet.message, stepId: 'network-start' });
         return;
       }
       if (!preNet.skipped) {
@@ -224,97 +244,20 @@ export class FleetWorker {
     }
 
     const steps = job.workflow.steps;
-    for (let i = job.currentStepIndex; i < steps.length; i += 1) {
-      job.currentStepIndex = i;
-      const step = steps[i];
-      // Serialize each step on the shared per-UDID CallQueue lock so legacy SoM/App API never overlaps!
-      // The pause is read when the step's turn comes, right before it would touch the phone.
-      const outcome = await this._runWithDeviceLock(job.udid, () => {
-        const pause = this.pauseController.activePause(job.udid);
-        if (pause) return { heldBy: pause };
-        this._log(job.udid, 'step_started', { jobId: job.jobId, stepIndex: i, stepId: step.id, kind: step.kind });
-        return this._executeStep(job, step);
-      });
-      if (outcome.heldBy) {
-        setJobState(job, 'paused_stuck', 'paused mid-job');
-        job.stuckReason = outcome.heldBy.reason;
-        job.heldByPause = true;
-        return;
-      }
-      job.stepResults.push({
-        stepId: step.id,
-        kind: step.kind,
-        ok: outcome.ok,
-        via: outcome.via || step.kind,
-        output: outcome.output ?? null,
-        error: outcome.ok ? null : { code: outcome.code, message: outcome.message },
-        at: new Date().toISOString(),
-      });
-      job.updatedAt = new Date().toISOString();
-
-      if (!outcome.ok) {
-        this._log(job.udid, 'step_failed', {
-          jobId: job.jobId,
-          stepId: step.id,
-          code: outcome.code,
-          message: outcome.message,
-        });
-        if (job.workflow.pauseOnError || outcome.mustPause) {
-          await this._pauseStuck(job, {
-            code: outcome.code,
-            message: outcome.message,
-            stepId: step.id,
-            outcomeUnknown: Boolean(outcome.outcomeUnknown),
-          });
-          return;
-        }
-        setJobState(job, 'failed', outcome.code);
-        job.error = { code: outcome.code, message: outcome.message, stepId: step.id };
-        job.finishedAt = new Date().toISOString();
-        this._log(job.udid, 'job_failed', { jobId: job.jobId, code: outcome.code, message: outcome.message });
-        return;
-      }
-
-      // Advance step cursor & persist IMMEDIATELY after step succeeds, BEFORE any subsequent network check!
-      // That way a failed post-step/end network check + retry NEVER re-executes an already-succeeded step.
-      job.currentStepIndex = i + 1;
-      this._saveState();
-      this._log(job.udid, 'step_succeeded', { jobId: job.jobId, stepId: step.id, via: outcome.via || step.kind });
+    while (job.currentStepIndex < steps.length) {
+      const step = steps[job.currentStepIndex];
+      // Check the pause and persist the result before releasing the phone to the next caller.
+      const ok = await this.callQueue.runExclusive(job.udid, () => this._runLockedStep(job, step));
+      if (!ok) return;
 
       if (job.workflow.checkNetwork && job.workflow.checkEveryStep && dev?.network && job.sessionNetwork?.startIp) {
-        const midNet = await this._checkDeviceNetwork(dev, `after:${step.id}`);
-        if (!midNet.ok) {
-          await this._pauseStuck(job, { code: midNet.code, message: midNet.message, stepId: step.id });
-          return;
-        }
-        if (midNet.ip && midNet.ip !== job.sessionNetwork.startIp) {
-          await this._pauseStuck(job, {
-            code: 'ip_changed_mid_session',
-            message: `IP changed mid-session: ${job.sessionNetwork.startIp} -> ${midNet.ip}`,
-            stepId: step.id,
-          });
-          return;
-        }
+        if (!await this._checkSessionIp(job, dev, `after:${step.id}`, step.id)) return;
       }
     }
 
     // End-of-session IP pin verification
     if (job.workflow.checkNetwork && dev?.network && job.sessionNetwork?.startIp) {
-      const endNet = await this._checkDeviceNetwork(dev, 'end');
-      if (!endNet.ok) {
-        await this._pauseStuck(job, { code: endNet.code, message: endNet.message, stepId: 'network-end' });
-        return;
-      }
-      if (endNet.ip && endNet.ip !== job.sessionNetwork.startIp) {
-        await this._pauseStuck(job, {
-          code: 'ip_changed_mid_session',
-          message: `IP changed mid-session: ${job.sessionNetwork.startIp} -> ${endNet.ip}`,
-          stepId: 'network-end',
-        });
-        return;
-      }
-      job.sessionNetwork.endIp = endNet.ip;
-      job.sessionNetwork.stable = true;
+      if (!await this._checkSessionIp(job, dev, 'end', 'network-end')) return;
     }
 
     job.currentStepIndex = steps.length;
@@ -331,89 +274,110 @@ export class FleetWorker {
     });
   }
 
-  async _executeStep(job, step) {
-    const udid = job.udid;
+  _heldByPause(udid) {
+    const heldBy = this.pauseController.activePause(udid);
+    return heldBy ? { heldBy } : null;
+  }
 
-    if (step.kind === 'script') {
-      const res = step.code
-        ? await this.runner.runScriptCode(step.code, step.args, { udid })
-        : await this.runner.runRecipe(step.recipe, step.args, { udid });
-
-      if (res?.ok) {
-        return { ok: true, via: 'script', output: res.outputs ?? res };
+  async _runLockedStep(job, step) {
+    let result = this._heldByPause(job.udid);
+    if (!result) {
+      this._log(job.udid, 'step_started', { jobId: job.jobId, stepIndex: job.currentStepIndex, stepId: step.id, kind: step.kind });
+      try {
+        result = await this._executeStep(job, step);
+      } catch (err) {
+        this._pauseException(job, err);
+        return false;
       }
+    }
+    if (result.heldBy) {
+      setJobState(job, 'paused_stuck', 'paused mid-job');
+      job.stuckReason = result.heldBy.reason;
+      job.heldByPause = true;
+      this._saveState();
+      return false;
+    }
+    job.stepResults.push({
+      stepId: step.id,
+      kind: step.kind,
+      ok: result.ok,
+      via: result.via || step.kind,
+      output: result.output ?? null,
+      error: result.ok ? null : { code: result.code, message: result.message },
+      at: new Date().toISOString(),
+    });
+    job.updatedAt = new Date().toISOString();
 
-      const code = extractCauseCode(res);
-      const message = res?.error?.message || res?.reason?.message || 'Script step failed';
-      const isUnknown = res?.outcome === 'unknown';
-      const isGuarded = code === 'guarded_action';
+    if (result.ok) {
+      // A failed network check after this step must never repeat a successful input.
+      job.currentStepIndex += 1;
+      this._saveState();
+      this._log(job.udid, 'step_succeeded', { jobId: job.jobId, stepId: step.id, via: result.via || step.kind });
+      return true;
+    }
 
-      // Never auto-recover on guarded money actions or outcome=unknown (input may have fired).
-      if (step.fallback === 'vision' && !isUnknown && !isGuarded) {
-        if (typeof this.visionHandler !== 'function') {
-          return {
-            ok: false,
-            mustPause: true,
-            code: 'vision_handler_not_configured',
-            message: `Step "${step.id}" requested fallback="vision", but no visionHandler is configured (original error: ${message})`,
-          };
-        }
-        let observation = null;
-        if (this.somController && typeof this.somController.observe === 'function') {
-          try {
-            const obs = await this.somController.observe({ udid, som: true, ocr: true, icons: true });
-            observation = obs?.answer || obs;
-          } catch {
-            observation = null;
-          }
-        }
-        const recovered = await this.visionHandler({
-          udid,
-          job,
-          step,
-          error: { code, message },
-          observation,
-        });
-        this._log(udid, 'step_vision_fallback', {
-          jobId: job.jobId,
-          stepId: step.id,
-          ok: Boolean(recovered?.ok),
-          retryStep: Boolean(recovered?.retryStep),
-        });
-        if (recovered?.ok) {
-          if (recovered.retryStep) {
-            const retryRes = step.code
-              ? await this.runner.runScriptCode(step.code, step.args, { udid })
-              : await this.runner.runRecipe(step.recipe, step.args, { udid });
-            if (retryRes?.ok) {
-              return { ok: true, via: 'vision+script', output: retryRes.outputs ?? retryRes };
-            }
-            return {
-              ok: false,
-              mustPause: true,
-              outcomeUnknown: retryRes?.outcome === 'unknown',
-              code: extractCauseCode(retryRes),
-              message: retryRes?.error?.message || 'Script retry failed after vision recovery',
-            };
-          }
-          return { ok: true, via: 'vision', output: recovered.output ?? recovered };
-        }
-        return {
-          ok: false,
-          mustPause: true,
-          code: recovered?.code || 'vision_recovery_failed',
-          message: recovered?.message || `Vision recovery failed after: ${message}`,
-        };
-      }
+    const { code, message } = result;
+    this._log(job.udid, 'step_failed', { jobId: job.jobId, stepId: step.id, code, message });
+    if (job.workflow.pauseOnError || result.mustPause || result.outcome === 'unknown') {
+      this._pauseStuck(job, { ...result, stepId: step.id });
+    } else {
+      setJobState(job, 'failed', code);
+      job.error = { code, message, stepId: step.id };
+      job.finishedAt = new Date().toISOString();
+      this._log(job.udid, 'job_failed', { jobId: job.jobId, code, message });
+    }
+    return false;
+  }
 
+  async _runScript(job, step, retry = false) {
+    const { udid } = job;
+    const res = step.code
+      ? await this.runner.runScriptCode(step.code, step.args, { udid })
+      : await runCheckedRecipe(this.runner, step.recipe, step.args, { udid });
+
+    if (runnerSucceeded(res)) {
+      return { ok: true, via: retry ? 'vision+script' : 'script', output: res.outputs ?? res };
+    }
+    const error = runnerError(res, 'step_failed', retry ? 'Script retry failed after vision recovery' : 'Script step failed');
+    const mustPause = retry || error.code === 'guarded_action' || error.outcome === 'unknown';
+    if (mustPause || step.fallback !== 'vision' || step.recipe?.startsWith('kakao-send-')) {
+      return { ...error, ok: false, mustPause };
+    }
+    if (typeof this.visionHandler !== 'function') {
       return {
-        ok: false,
-        mustPause: isUnknown || isGuarded,
-        outcomeUnknown: isUnknown,
-        code,
-        message,
+        ok: false, mustPause: true, code: 'vision_handler_not_configured',
+        message: `Step "${step.id}" requested fallback="vision", but no visionHandler is configured (original error: ${error.message})`,
       };
     }
+
+    let observation = null;
+    try {
+      const obs = await this.somController?.observe({ udid, som: true, ocr: true, icons: true });
+      observation = obs?.answer || obs || null;
+    } catch {
+      // Recovery can also work without an observation.
+    }
+    const held = this._heldByPause(udid);
+    if (held) return held;
+    let recovered;
+    try {
+      recovered = await this.visionHandler({ udid, job, step, error, observation });
+    } catch (err) {
+      return visionFailure(err, error.message);
+    }
+    const ok = runnerSucceeded(recovered);
+    this._log(udid, 'step_vision_fallback', {
+      jobId: job.jobId, stepId: step.id, ok, retryStep: Boolean(recovered?.retryStep),
+    });
+    if (!ok) return visionFailure(recovered, error.message);
+    if (!recovered.retryStep) return { ok: true, via: 'vision', output: recovered.output ?? recovered };
+
+    return this._heldByPause(udid) ?? this._runScript(job, step, true);
+  }
+
+  async _executeStep(job, step) {
+    const udid = job.udid;
+    if (step.kind === 'script') return this._runScript(job, step);
 
     if (step.kind === 'decision') {
       if (typeof this.decisionHandler !== 'function') {
@@ -425,12 +389,13 @@ export class FleetWorker {
         };
       }
       const res = await this.decisionHandler({ udid, job, step });
-      if (res?.ok) {
+      if (runnerSucceeded(res)) {
         return { ok: true, via: 'decision', output: res.output ?? res };
       }
       return {
         ok: false,
         mustPause: true,
+        outcome: outcomeOf(res),
         code: res?.code || 'decision_failed',
         message: res?.message || 'Decision step failed',
       };
@@ -441,61 +406,26 @@ export class FleetWorker {
         return { ok: false, mustPause: true, code: 'som_unavailable', message: 'SoM controller not configured' };
       }
       const action = step.action || 'observe';
+      let res;
       if (action === 'tap') {
-        const res = await this.somController.tap({ udid, target: step.target, observeAfter: step.observeAfter === true });
-        if (res.state === 'succeeded') return { ok: true, via: 'som', output: res.answer };
-        return {
-          ok: false,
-          mustPause: true,
-          outcomeUnknown: res.error?.outcome === 'unknown',
-          code: res.error?.code || 'som_tap_failed',
-          message: res.error?.message || 'SoM tap failed',
-        };
-      }
-      if (action === 'type') {
-        const res = await this.somController.type({
-          udid,
-          target: step.target ?? null,
-          text: step.text,
-          clear: step.clear === true,
-          submit: step.submit === true,
-          observeAfter: step.observeAfter === true,
+        res = await this.somController.tap({ udid, target: step.target, observeAfter: step.observeAfter === true });
+      } else if (action === 'type') {
+        res = await this.somController.type({
+          udid, target: step.target ?? null, text: step.text,
+          clear: step.clear === true, submit: step.submit === true, observeAfter: step.observeAfter === true,
         });
-        if (res.state === 'succeeded') return { ok: true, via: 'som', output: res.answer };
-        return {
-          ok: false,
-          mustPause: true,
-          outcomeUnknown: res.error?.outcome === 'unknown',
-          code: res.error?.code || 'som_type_failed',
-          message: res.error?.message || 'SoM type failed',
-        };
-      }
-      if (action === 'scroll') {
-        const res = await this.somController.scroll({
-          udid,
-          direction: step.direction === 'up' ? 'up' : 'down',
-          observeAfter: step.observeAfter !== false,
+      } else if (action === 'scroll') {
+        res = await this.somController.scroll({
+          udid, direction: step.direction === 'up' ? 'up' : 'down', observeAfter: step.observeAfter !== false,
         });
-        if (res.state === 'succeeded') return { ok: true, via: 'som', output: res.answer };
-        return {
-          ok: false,
-          mustPause: true,
-          outcomeUnknown: res.error?.outcome === 'unknown',
-          code: res.error?.code || 'som_scroll_failed',
-          message: res.error?.message || 'SoM scroll failed',
-        };
+      } else if (action === 'observe') {
+        res = await this.somController.observe({ udid, som: true, ocr: step.ocr !== false, icons: step.icons === true });
+      } else {
+        return { ok: false, mustPause: true, code: 'invalid_som_action', message: `Unsupported SoM action: ${action}` };
       }
-      if (action === 'observe') {
-        const obs = await this.somController.observe({ udid, som: true, ocr: step.ocr !== false, icons: step.icons === true });
-        if (obs.state === 'succeeded') return { ok: true, via: 'som', output: obs.answer };
-        return {
-          ok: false,
-          mustPause: true,
-          code: obs.error?.code || 'som_observe_failed',
-          message: obs.error?.message || 'SoM observe failed',
-        };
-      }
-      return { ok: false, mustPause: true, code: 'invalid_som_action', message: `Unsupported SoM action: ${action}` };
+      if (res.state === 'succeeded' && outcomeOf(res) !== 'unknown') return { ok: true, via: 'som', output: res.answer };
+      const error = runnerError(res, `som_${action}_failed`, `SoM ${action} failed`);
+      return { ...error, ok: false, mustPause: true, output: res.answer };
     }
 
     if (step.kind === 'verify') {
@@ -510,16 +440,9 @@ export class FleetWorker {
 
         if (step.recipe) {
           const res = await this.runner.runRecipe(step.recipe, step.args, { udid });
-          const causeCode = extractCauseCode(res);
-          // NEVER retry when outcome is unknown or guarded!
-          if (res?.outcome === 'unknown' || causeCode === 'guarded_action') {
-            return {
-              ok: false,
-              mustPause: true,
-              outcomeUnknown: res?.outcome === 'unknown',
-              code: causeCode,
-              message: res?.error?.message || 'Verification recipe returned uncertain/guarded outcome; stopped without retry',
-            };
+          const error = runnerError(res, 'step_failed', 'Verification recipe returned an uncertain or guarded outcome');
+          if (error.outcome === 'unknown' || error.code === 'guarded_action') {
+            return { ...error, ok: false, mustPause: true };
           }
           const outputs = res?.outputs ?? {};
           // Require EXPLICIT boolean confirmation (`verified === true` or `live === true`)
@@ -536,16 +459,11 @@ export class FleetWorker {
         }
 
         const reading = await this.runner.readScreen({ udid });
+        if (outcomeOf(reading) === 'unknown') {
+          const error = runnerError(reading, 'step_failed', 'Screen read returned outcome=unknown during verification');
+          return { ...error, ok: false, mustPause: true };
+        }
         if (!reading?.ok) {
-          if (reading?.outcome === 'unknown') {
-            return {
-              ok: false,
-              mustPause: true,
-              outcomeUnknown: true,
-              code: extractCauseCode(reading),
-              message: reading?.error?.message || 'Screen read returned outcome=unknown during verification',
-            };
-          }
           lastReason = reading?.error?.message || 'Could not read screen for verification';
           continue;
         }
