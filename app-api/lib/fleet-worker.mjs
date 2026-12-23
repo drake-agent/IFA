@@ -12,14 +12,14 @@ export class FleetWorker {
   _kickDeviceWorker(udid) {
     const key = this._key(udid);
     if (this._workers.has(key)) return;
-    if (this.pauseController.status(udid).paused) return;
+    if (this.pauseController.activePause(udid)) return;
 
     const workerPromise = this._runDeviceLoop(udid)
       .catch(() => {})
       .finally(() => {
         this._workers.delete(key);
         const q = this.deviceQueues.get(key) || [];
-        if (q.length > 0 && !this.pauseController.status(udid).paused && !this.activeJobs.has(key)) {
+        if (q.length > 0 && !this.pauseController.activePause(udid) && !this.activeJobs.has(key)) {
           this._kickDeviceWorker(udid);
         }
       });
@@ -37,7 +37,7 @@ export class FleetWorker {
   async _runDeviceLoop(udid) {
     const key = this._key(udid);
     while (true) {
-      if (this.pauseController.status(udid).paused) return;
+      if (this.pauseController.activePause(udid)) return;
       const queue = this.deviceQueues.get(key) || [];
       if (queue.length === 0) return;
 
@@ -225,19 +225,22 @@ export class FleetWorker {
 
     const steps = job.workflow.steps;
     for (let i = job.currentStepIndex; i < steps.length; i += 1) {
-      if (this.pauseController.status(job.udid).paused) {
-        job.currentStepIndex = i;
-        setJobState(job, 'paused_stuck', 'paused mid-job');
-        job.stuckReason = this.pauseController.status(job.udid).reason || 'Paused mid-job';
-        return;
-      }
-
       job.currentStepIndex = i;
       const step = steps[i];
-      this._log(job.udid, 'step_started', { jobId: job.jobId, stepIndex: i, stepId: step.id, kind: step.kind });
-
       // Serialize each step on the shared per-UDID CallQueue lock so legacy SoM/App API never overlaps!
-      const outcome = await this._runWithDeviceLock(job.udid, () => this._executeStep(job, step));
+      // The pause is read when the step's turn comes, right before it would touch the phone.
+      const outcome = await this._runWithDeviceLock(job.udid, () => {
+        const pause = this.pauseController.activePause(job.udid);
+        if (pause) return { heldBy: pause };
+        this._log(job.udid, 'step_started', { jobId: job.jobId, stepIndex: i, stepId: step.id, kind: step.kind });
+        return this._executeStep(job, step);
+      });
+      if (outcome.heldBy) {
+        setJobState(job, 'paused_stuck', 'paused mid-job');
+        job.stuckReason = outcome.heldBy.reason;
+        job.heldByPause = true;
+        return;
+      }
       job.stepResults.push({
         stepId: step.id,
         kind: step.kind,

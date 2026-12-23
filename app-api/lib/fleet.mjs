@@ -208,7 +208,14 @@ export class FleetManager extends FleetWorker {
         if (this.jobs.has(id)) {
           this.activeJobs.set(k, id);
           const job = this.jobs.get(id);
-          if (job.state === 'paused_stuck') {
+          if (job.heldByPause && !stData.paused?.[k]) {
+            // Held by an unnamed pause, which ends with the process: the unsent step is next in line.
+            setJobState(job, 'queued', 'resume retry');
+            job.heldByPause = false;
+            job.stuckReason = null;
+            this.deviceQueues.set(k, [id, ...(this.deviceQueues.get(k) || [])]);
+            this.activeJobs.delete(k);
+          } else if (job.state === 'paused_stuck') {
             this.pauseController.pause(job.udid, {
               reason: job.stuckReason || 'Paused before restart',
             });
@@ -237,7 +244,7 @@ export class FleetManager extends FleetWorker {
       const dev = this.devices.get(k);
       const udid = dev?.udid || this.jobs.get(q[0])?.udid;
       if (!udid) continue;
-      if (this.pauseController.status(udid).paused) continue;
+      if (this.pauseController.activePause(udid)) continue;
       queueMicrotask(() => this._kickDeviceWorker(udid));
     }
   }
@@ -379,7 +386,7 @@ export class FleetManager extends FleetWorker {
     const candidates = Array.from(this.devices.values()).filter((d) => {
       if (!d.ready) return false;
       if (tag && !(d.tags || []).includes(tag)) return false;
-      if (this.pauseController.status(d.udid).paused) return false;
+      if (this.pauseController.activePause(d.udid)) return false;
       const activeId = this.activeJobs.get(this._key(d.udid));
       if (activeId) {
         const activeJob = this.jobs.get(activeId);
@@ -444,7 +451,7 @@ export class FleetManager extends FleetWorker {
       const queueIds = this.deviceQueues.get(key) || [];
       const activeId = this.activeJobs.get(key) || null;
       const activeJob = activeId ? this.jobs.get(activeId) || null : null;
-      const pause = this.pauseController.status(dev.udid);
+      const pause = this.pauseController.activePause(dev.udid);
 
       const devJobs = Array.from(this.jobs.values()).filter((j) => this._key(j.udid) === key);
       const doneCount = devJobs.filter((j) => j.state === 'done').length;
@@ -452,9 +459,9 @@ export class FleetManager extends FleetWorker {
 
       let state = 'free';
       let detail = 'queue empty';
-      if (pause.paused || activeJob?.state === 'paused_stuck') {
+      if (pause || activeJob?.state === 'paused_stuck') {
         state = 'paused';
-        detail = activeJob?.stuckReason || pause.reason || 'paused';
+        detail = activeJob?.stuckReason || pause?.reason || 'paused';
       } else if (activeJob && activeJob.state === 'running') {
         state = 'running';
         const stepPos = Math.min(activeJob.currentStepIndex + 1, activeJob.workflow.steps.length);
@@ -495,7 +502,7 @@ export class FleetManager extends FleetWorker {
               screenshotPath: activeJob.stuckScreenshotPath || null,
             }
           : null,
-        pause: pause.paused ? pause : null,
+        pause,
         network: dev.network
           ? {
               expectedRegion: dev.network.expectedRegion || null,
@@ -640,7 +647,7 @@ export class FleetManager extends FleetWorker {
     let targetUdid = udid;
     if (!targetUdid) {
       // An unnamed resume ends an unnamed pause first; a phone paused by name stays paused.
-      if (this.pauseController.status(null).paused) return null;
+      if (this.pauseController.status(null).paused) return this._endUnnamedPause();
       // If called on 'default' (no udid) and exactly one Fleet device is registered/paused, resolve it.
       const pausedKeys = Array.from(this.devices.values()).filter(
         (d) => this.pauseController.status(d.udid).paused || this.activeJobs.has(this._key(d.udid)),
@@ -655,6 +662,17 @@ export class FleetManager extends FleetWorker {
     const hasFleetWork = this.activeJobs.has(key) || (this.deviceQueues.get(key)?.length || 0) > 0;
     if (!hasFleetWork && !this.devices.has(key)) return null;
     return this.resumeDevice(targetUdid, { action, confirmUnknown });
+  }
+
+  /** End the unnamed pause and restart the fleet work it held on every phone not paused by name. */
+  _endUnnamedPause() {
+    const res = this.pauseController.resume(null);
+    for (const [key, dev] of this.devices) {
+      if (this.pauseController.activePause(dev.udid)) continue;
+      if (this.jobs.get(this.activeJobs.get(key))?.heldByPause) this.resumeDevice(dev.udid);
+      else this._kickDeviceWorker(dev.udid);
+    }
+    return res;
   }
 
   /**
@@ -709,6 +727,7 @@ export class FleetManager extends FleetWorker {
           resolvedBy: action,
         });
       }
+      activeJob.heldByPause = false;
       activeJob.stuckReason = null;
       activeJob.stuckOutcomeUnknown = false;
       activeJob.stuckScreenshotPath = null;
