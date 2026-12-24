@@ -17,6 +17,17 @@ import { env } from './settings.mjs';
 const SUPPORTED_APPS = new Set(['coupang', 'toss', 'kakao']);
 const MAX_BODY_BYTES = 64 * 1024;
 
+function mayHaveSentInput(recipe, result) {
+  const cmd = result.failed_call?.cmd;
+  if (['type', 'key', 'tap', 'submit', 'button', 'swipe', 'pinch'].includes(cmd)) return true;
+  if (recipe !== 'coupang-search' && recipe !== 'coupang-product') return false;
+  // Both recipes launch first. IFA counts launch itself as one input.
+  if (result.inputs_sent != null) return result.inputs_sent > 1;
+  if (cmd === 'launch') return false;
+  // An adapter can report only script_failed when the search field was never found.
+  return result.exitCode === 2 || result.error?.code !== 'script_failed';
+}
+
 function sendJson(res, status, body) {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
@@ -96,6 +107,12 @@ export function createAppApiServer(options = {}) {
     const res = await runner.runRecipe(recipe, args, { udid });
     const call = recipeCall(res);
     if (call.state === 'succeeded') return call;
+    if (call.error.outcome === 'unknown' && mayHaveSentInput(recipe, res)) {
+      pauseController.pause(udid, {
+        reason: 'Recipe input could not be verified. Check the phone before resuming.', persistent: true,
+      });
+      return call;
+    }
     // A launch can leave the script outcome unknown. Only read-only observation is safe here.
     if (typeof aiFallback !== 'function' ||
         ['guarded_action', 'no_device', 'multiple_devices', 'tunnel_failed'].includes(call.error.code)) return call;

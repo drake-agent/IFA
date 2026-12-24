@@ -14,23 +14,30 @@
     return cleanHeaderTitle(label.split(',')[0]);
   }
 
+  const CHAT_ROWS_TOP = 90;
+
   function headerMatchesRoom(screen, targetRoom) {
     const wanted = norm(targetRoom);
-    const elements = screen.elements || [];
-    const hasHeader = elements.some((e) => e.on_screen !== false && e.role === 'header');
-    return elements.find((e) => {
-      if (e.on_screen === false || !e.frame || typeof e.label !== 'string') return false;
-      const isTopBar = e.role === 'header' || (!hasHeader && e.frame.y < 105);
-      if (!isTopBar) return false;
-      return norm(e.label) === wanted || norm(cleanHeaderTitle(e.label)) === wanted;
-    });
+    const elements = (screen.elements || []).filter((e) => e.on_screen !== false);
+    const matches = (e) => e.frame && typeof e.label === 'string' &&
+      (norm(e.label) === wanted || norm(cleanHeaderTitle(e.label)) === wanted);
+    const headers = elements.filter((e) => e.role === 'header');
+    if (headers.length) return headers.find(matches);
+
+    // Without a header role, only the top title above the chat rows can identify the room.
+    const titles = elements.filter((e) => e.frame?.y < CHAT_ROWS_TOP &&
+      ['button', 'text', 'static_text'].includes(e.role) && typeof e.label === 'string' && e.label.trim() &&
+      !/^(뒤로|검색|메뉴|더보기|back|search|menu|more)$/i.test(e.label.trim()));
+    titles.sort((a, b) => a.frame.y - b.frame.y);
+    const title = titles[0];
+    return title && matches(title) ? title : undefined;
   }
 
   function matchingRows(screen, targetRoom) {
     const { height } = screenSize(screen);
     const wanted = norm(targetRoom);
     return (screen.elements || [])
-      .filter((e) => e.on_screen !== false && e.frame && e.frame.y >= 90 && e.frame.y <= height - 95)
+      .filter((e) => e.on_screen !== false && e.frame && e.frame.y >= CHAT_ROWS_TOP && e.frame.y <= height - 95)
       .filter((e) => e.role === 'cell' || e.role === 'button' || (e.traits || []).includes('button'))
       .filter((e) => typeof e.label === 'string' && norm(rowRoomName(e.label)) === wanted);
   }

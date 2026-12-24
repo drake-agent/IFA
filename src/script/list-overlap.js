@@ -43,6 +43,20 @@ globalThis.createListReader = function (topY, stableKey) {
 
     // One exact pair anchors the displacement for unmatched balance updates.
     pair(shift, 4, sameItem);
+    // A resized row moves the rows below it together. Extend that block upward
+    // only through consecutive, identical items on both pages.
+    if (shift > 0 && matches.size >= 2) {
+      for (let i = rows.length - 2; i >= 0; i--) {
+        const row = rows[i];
+        const below = matches.get(rows[i + 1]);
+        if (!below || matches.has(row)) continue;
+        const prev = previous[previous.indexOf(below) - 1];
+        if (!prev || used.has(prev) || !sameItem(prev, row)) continue;
+        if (Math.abs(prev.y - row.y - shift) > 24) continue;
+        matches.set(row, prev);
+        used.add(prev);
+      }
+    }
     // A single row moving down, even beside a fixed bar, cannot establish a rebound.
     if (shift < 0 && used.size < 2) return null;
     if (stableKey && used.size >= 1) {

@@ -271,8 +271,9 @@ export function createCommandFallback(
           resolve({ ok: false, error: { code: 'ai_fallback_invalid_json', message: out.trim() || 'empty fallback output' } });
         }
       });
-      child.stdin.write(JSON.stringify(payload));
-      child.stdin.end();
+      // A child can exit before draining stdin. Its close event reports the command result.
+      child.stdin.on('error', () => {});
+      child.stdin.end(JSON.stringify(payload));
     });
   };
 }

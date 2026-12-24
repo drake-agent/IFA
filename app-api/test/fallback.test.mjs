@@ -6,6 +6,14 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createCommandFallback } from '../lib/fallback.mjs';
 
+test('AI fallback reports command failure when the child exits before reading a large request', async () => {
+  const fallback = createCommandFallback('exit 1');
+  const marks = Array.from({ length: 120 }, (_, id) => ({ id, label: 'x'.repeat(8192) }));
+  const result = await fallback({ readOnly: true, observation: { marks } });
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'ai_fallback_failed');
+});
+
 test('AI fallback timeout stops a POSIX pipeline including workers ignoring SIGTERM', {
   skip: process.platform === 'win32',
 }, async (t) => {
