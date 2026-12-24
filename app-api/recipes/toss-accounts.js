@@ -34,7 +34,7 @@ waitFor(
 );
 
 const accounts = [];
-const seen = new Set();
+const newAccounts = createListReader(0, 'name');
 let scrolls = 0;
 
 // Strictly read-only: only read() and vertical scroll('down'), respecting Toss finance guard.
@@ -44,17 +44,14 @@ for (;;) {
     .filter((e) => e.on_screen !== false && e.frame && typeof e.label === 'string' && e.label.trim() !== '')
     .sort((a, b) => a.frame.y - b.frame.y || a.frame.x - b.frame.x);
 
+  const rows = [];
   for (const el of els) {
     const label = el.label.trim();
     if (SKIP_LABELS.test(label)) continue;
-    if (!WON_RE.test(label)) continue;
-    const parsed = parseAccountLabel(label);
-    if (!parsed) continue;
-    const key = `${parsed.name}|${parsed.balanceText}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    accounts.push(parsed);
+    const item = parseAccountLabel(label);
+    if (item) rows.push({ y: el.frame.y, item });
   }
+  accounts.push(...newAccounts(rows, screenSize(cur).height));
 
   if (scrolls >= maxScrolls) break;
   const moved = scroll('down');

@@ -49,12 +49,12 @@ if (!openedTarget) {
   throw new Error(`토스에서 "${account || '소비/내역'}" 화면을 찾을 수 없습니다 (홈 화면을 거래 내역으로 오인하지 않도록 중단합니다)`);
 }
 
-// Rows still on screen after a scroll reappear at the top of the next page. Each page is an
-// ordered list of (date, rawLabel); only rows after the previous-suffix == current-prefix
-// overlap are new. Within one page every row is kept, so identical separate purchases both count.
 const TOP_Y = 120; // rows above this sit under the app's top bar and are not read
+const newTransactions = createListReader(TOP_Y);
+const transactions = [];
+let scrolls = 0;
 
-function readPage() {
+for (;;) {
   const cur = read();
   const els = (cur.elements || [])
     .filter((e) => e.on_screen !== false && e.frame && e.frame.y >= TOP_Y && typeof e.label === 'string' && e.label.trim() !== '')
@@ -71,91 +71,28 @@ function readPage() {
     if (SUMMARY_RE.test(text)) continue;
     const wm = text.match(WON_RE);
     if (!wm) continue;
-    rows.push({ date: dm ? dm[1] : pageDate, text, wm, y: el.frame.y });
-  }
-  const height = (cur.screen && Number(cur.screen.height)) || 844;
-  return { rows, lastHeaderDate: pageDate, height };
-}
-
-// Rows above this page's first date header have date null; they match on label alone.
-function sameRow(prev, row) {
-  return prev.text === row.text && (row.date === null || row.date === prev.date);
-}
-
-// When several overlap lengths match (a run of identical rows at the boundary), rank them by:
-// 1. The previous-page row just before the overlap must have scrolled out of the read area; a
-//    match that leaves it on screen, where nothing was read, ranks lower the lower it leaves it.
-// 2. One scroll step drags from 0.68h to 0.32h (src/geometry.rs scroll_step), so rows move up
-//    ~0.36h, or less when the list hits its end, never more: a longer shift ranks lower.
-// 3. The shift closest to one step.
-// A page that did not move is all overlap.
-function overlapLength(prevRows, rows, stepShift, slack) {
-  const unmoved =
-    rows.length === prevRows.length && rows.every((r, i) => sameRow(prevRows[i], r) && Math.abs(prevRows[i].y - r.y) < 4);
-  if (unmoved) return rows.length;
-  let best = 0;
-  let bestScore = null;
-  for (let k = Math.min(prevRows.length, rows.length); k > 0; k -= 1) {
-    let ok = true;
-    let shift = 0;
-    for (let i = 0; i < k && ok; i += 1) {
-      const prev = prevRows[prevRows.length - k + i];
-      ok = sameRow(prev, rows[i]);
-      shift += prev.y - rows[i].y;
-    }
-    if (!ok) continue;
-    const step = shift / k;
-    const before = prevRows[prevRows.length - k - 1];
-    const unreadY = before ? Math.max(TOP_Y, before.y - step) : TOP_Y;
-    const score = [unreadY, step > stepShift + slack ? 1 : 0, Math.abs(step - stepShift)];
-    if (bestScore === null || lexLess(score, bestScore)) {
-      best = k;
-      bestScore = score;
-    }
-  }
-  return best;
-}
-
-function lexLess(a, b) {
-  for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return a[i] < b[i];
-  return false;
-}
-
-const transactions = [];
-let prevRows = [];
-let currentDate = null;
-let scrolls = 0;
-
-for (;;) {
-  const { rows, lastHeaderDate, height } = readPage();
-  const overlap = overlapLength(prevRows, rows, 0.36 * height, 0.01 * height);
-  for (let i = 0; i < rows.length; i += 1) {
-    const row = rows[i];
-    if (i < overlap) row.date = prevRows[prevRows.length - overlap + i].date;
-    else if (row.date === null) row.date = currentDate;
-    currentDate = row.date;
-    if (i < overlap || transactions.length >= limit) continue;
-
-    const amountNum = Number(row.wm[1].replace(/[\s,]/g, ''));
-    const merchant = row.text
+    const amountNum = Number(wm[1].replace(/[\s,]/g, ''));
+    const merchant = text
       .replace(WON_RE, '')
       .replace(DATE_RE, '')
       .replace(/[,\s]+$/g, '')
       .replace(/^[,\s]+/g, '')
       .trim();
 
-    transactions.push({
-      date: row.date,
-      merchant: merchant || row.text,
-      amount: Number.isFinite(amountNum) ? amountNum : null,
-      amountText: `${row.wm[1].replace(/\s+/g, '')}원`,
-      rawLabel: row.text,
+    rows.push({
+      y: el.frame.y,
+      item: {
+        date: dm ? dm[1] : pageDate,
+        merchant: merchant || text,
+        amount: Number.isFinite(amountNum) ? amountNum : null,
+        amountText: `${wm[1].replace(/\s+/g, '')}원`,
+        rawLabel: text,
+      },
     });
   }
-  if (lastHeaderDate !== null) currentDate = lastHeaderDate; // a header below the last row
-  // A page made only of already-read rows means the list did not move: stop.
-  const stuck = rows.length > 0 && overlap === rows.length;
-  if (rows.length > 0) prevRows = rows;
+  const added = newTransactions(rows, screenSize(cur).height, pageDate);
+  transactions.push(...added.slice(0, limit - transactions.length));
+  const stuck = rows.length > 0 && added.length === 0;
 
   if (transactions.length >= limit || scrolls >= maxScrolls || stuck) break;
   const moved = scroll('down');
