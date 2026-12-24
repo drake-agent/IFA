@@ -239,7 +239,8 @@ async fn record_run(ctx: &mut Ctx, args: Value, dir: &Path) -> Res<Fields> {
             Ok(f)
         }
         RecordReq::Stop(name) => {
-            let saved = rec.save(&mut ctx.session, name).await?;
+            let max = std::time::Duration::from_secs(ctx.config.daemon.record_max_secs);
+            let saved = rec.save(&mut ctx.session, name, max).await?;
             let mut f = Fields::new();
             f.insert("path".into(), json!(saved.path.to_string_lossy()));
             f.insert("name".into(), json!(saved.name));

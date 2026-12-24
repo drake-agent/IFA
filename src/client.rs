@@ -7,6 +7,8 @@
 //! daemon. Another process's socket and pid files are removed only while
 //! holding the phone's ownership lock.
 
+mod process;
+
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -415,8 +417,12 @@ pub fn clear_stale(ep: &Endpoint) -> Stop {
         Err(_) => return Stop::StillRunning,
         Ok(_) => {}
     }
-    let Ok(Some(_lock)) = own(ep) else { return Stop::StillRunning };
-    if older_daemon_alive(ep) {
+    let Ok(Some(lock)) = own(ep) else { return Stop::StillRunning };
+    clear_locked(ep, lock, process::probe(ep))
+}
+
+fn clear_locked(ep: &Endpoint, _lock: std::fs::File, probe: process::Probe) -> Stop {
+    if process::may_be_our_daemon(probe) {
         return Stop::StillRunning;
     }
     let files: Vec<&PathBuf> = [cfg!(unix).then_some(&ep.sock), Some(&ep.pid)]
@@ -442,108 +448,7 @@ pub fn clear_stale(ep: &Endpoint) -> Stop {
 /// pid file that cannot be read, or a process that cannot be checked, may
 /// name one (fail closed).
 pub fn older_daemon_alive(ep: &Endpoint) -> bool {
-    let text = match std::fs::read_to_string(&ep.pid) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
-        Err(_) => return true,
-    };
-    let named = text.trim().parse::<u32>().ok();
-    named.is_some_and(|p| p > 1 && p != std::process::id() && may_be_our_daemon(p, &ep.udid))
-}
-
-/// What a look at a process found.
-enum Probe {
-    /// No such process.
-    Gone,
-    /// It exists, but its command line could not be read.
-    Unknown,
-    /// Its executable path and whole command line.
-    Found(String, String),
-}
-
-fn may_be_our_daemon(pid: u32, udid: &str) -> bool {
-    let (program, args) = match process_command(pid) {
-        Probe::Gone => return false,
-        Probe::Unknown => return true,
-        Probe::Found(program, args) => (program, args),
-    };
-    let ours = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
-    let theirs = Path::new(&program).file_name().map(|n| n.to_string_lossy().to_lowercase());
-    match (ours, theirs) {
-        (Some(a), Some(b)) if a == b => {}
-        _ => return false,
-    }
-    // The arguments after the program.
-    let rest = args
-        .strip_prefix(program.as_str())
-        .unwrap_or_else(|| args.split_once(char::is_whitespace).map_or("", |(_, r)| r));
-    daemon_args_match(rest, udid)
-}
-
-/// Whether a process exists (a signal-0 probe sends nothing; one of another
-/// user exists too).
-#[cfg(unix)]
-fn process_exists(pid: u32) -> bool {
-    let Ok(p) = i32::try_from(pid) else { return false };
-    // SAFETY: signal 0 only checks that the process exists; nothing is sent.
-    let r = unsafe { libc::kill(p, 0) };
-    r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-}
-
-/// The executable path and the whole command line of a process.
-#[cfg(unix)]
-fn process_command(pid: u32) -> Probe {
-    if !process_exists(pid) {
-        return Probe::Gone;
-    }
-    let ps = |field: &str| -> Option<String> {
-        let out = std::process::Command::new("/bin/ps").args(["-o", field, "-p", &pid.to_string()]).output().ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        (!s.is_empty()).then_some(s)
-    };
-    match (ps("comm="), ps("args=")) {
-        (Some(program), Some(args)) => Probe::Found(program, args),
-        _ if process_exists(pid) => Probe::Unknown,
-        _ => Probe::Gone,
-    }
-}
-
-#[cfg(windows)]
-fn process_command(pid: u32) -> Probe {
-    match windows_command(pid) {
-        Some(Some((exe, args))) => Probe::Found(exe, args),
-        Some(None) => Probe::Gone,
-        None => Probe::Unknown,
-    }
-}
-
-/// `None`: the lookup failed; `Some(None)`: no such process.
-#[cfg(windows)]
-fn windows_command(pid: u32) -> Option<Option<(String, String)>> {
-    let script = format!(
-        "$p = Get-CimInstance Win32_Process -Filter \"ProcessId = {pid}\"; if ($p) {{ $p.ExecutablePath; $p.CommandLine }}"
-    );
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
-    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
-    let Some(exe) = lines.next().map(str::to_string) else { return Some(None) };
-    let cmdline = lines.next()?.to_string();
-    // The command line starts with the program, maybe quoted.
-    let rest = if let Some(r) = cmdline.strip_prefix('"') {
-        r.split_once('"').map_or("", |(_, rest)| rest).to_string()
-    } else {
-        cmdline.split_once(char::is_whitespace).map_or(String::new(), |(_, r)| r.to_string())
-    };
-    Some(Some((exe.clone(), format!("{exe} {rest}"))))
+    process::may_be_our_daemon(process::probe(ep))
 }
 
 /// Whether the words after the program may be this phone's daemon: `daemon`
@@ -554,18 +459,24 @@ fn windows_command(pid: u32) -> Option<Option<(String, String)>> {
 /// its phone by `IFA_UDID` or the config: fail closed. The UDID matches in
 /// any ASCII case (one daemon per phone, whatever spelling started it).
 pub fn daemon_args_match(rest: &str, udid: &str) -> bool {
-    let words: Vec<&str> = rest.split_whitespace().collect();
-    let values: Vec<Option<&str>> = words
+    daemon_words_match(rest.split_whitespace(), udid)
+}
+
+fn daemon_words_match<'a>(args: impl Iterator<Item = &'a str>, udid: &str) -> bool {
+    let words: Vec<_> = args.collect();
+    if !words.contains(&"daemon") {
+        return false;
+    }
+    let mut values = words
         .iter()
         .enumerate()
-        .filter_map(|(i, w)| match *w {
-            "--udid" => Some(words.get(i + 1).copied()),
-            w => w.strip_prefix("--udid=").map(Some),
+        .filter_map(|(i, word)| match *word {
+            "--udid" => Some(words.get(i + 1).copied().unwrap_or_default()),
+            word => word.strip_prefix("--udid="),
         })
-        .map(|u| u.filter(|u| !u.is_empty() && *u != "daemon" && !u.starts_with('-')))
-        .collect();
-    words.contains(&"daemon")
-        && (values.is_empty() || values.iter().any(|u| u.is_none_or(|u| u.eq_ignore_ascii_case(udid))))
+        .peekable();
+    values.peek().is_none()
+        || values.any(|v| v.is_empty() || v == "daemon" || v.starts_with('-') || v.eq_ignore_ascii_case(udid))
 }
 
 #[cfg(test)]

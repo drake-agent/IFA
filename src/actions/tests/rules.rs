@@ -53,6 +53,40 @@ fn ok(r: Res<()>) -> Res<Fields> {
     r.map(|_| Fields::new())
 }
 
+async fn switched_to_notes(config: Config) -> (Fake, Ctx) {
+    let fake = Fake::showing(screen("Other", 400.0, 800.0, vec![]));
+    fake.with(|s| {
+        s.apps = vec![
+            AppEntry { bundle_identifier: OTHER.into(), name: "Other".into(), ..Default::default() },
+            AppEntry { bundle_identifier: NOTES.into(), name: "Notes".into(), ..Default::default() },
+        ];
+        s.input_open = true;
+    });
+    let mut c = ctx_with(&fake, config);
+    actions::read(&mut c, json!({})).await.unwrap();
+    fake.with(|s| s.reads.push_back(Ok(notes(None))));
+    (fake, c)
+}
+
+#[tokio::test(start_paused = true)]
+async fn rules_coordinate_tap_checks_the_app_in_front_after_a_switch() {
+    let (fake, mut c) = switched_to_notes(deny_delete(NOTES)).await;
+    let e = refused(actions::tap(&mut c, json!({"target": "200,730"})).await);
+    assert_eq!(e.extra["app"], NOTES);
+    assert_eq!(e.extra["label"], "Delete");
+    assert!(fake.gestures().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn rules_key_checks_the_app_in_front_after_a_switch() {
+    let config = rules(&format!("[[rules]]\napp = \"{NOTES}\"\nmode = \"read-only\"\n"));
+    let (fake, mut c) = switched_to_notes(config).await;
+    let e = refused(actions::key(&mut c, json!({"key": "a"})).await);
+    assert_eq!(e.extra["app"], NOTES);
+    assert!(e.message.contains("the app is read-only"));
+    assert_eq!(fake.with(|s| (s.key_presses.len(), s.gestures.len())), (0, 0));
+}
+
 #[tokio::test(start_paused = true)]
 async fn rules_deny_word_refuses_delete_in_that_app_only() {
     let fake = Fake::showing(notes(Some(NOTES)));
@@ -322,6 +356,49 @@ fn number_pad() -> Screen {
     s
 }
 
+fn title_field() -> Screen {
+    let mut field = el("title", "text_field", Some("Title"), (0.0, 100.0, 400.0, 44.0));
+    field.focused = true;
+    field.identifier = Some("Title".into());
+    field.value = Some(String::new());
+    field.key = Some((1, 42));
+    let mut s = screen("Notes", 400.0, 800.0, vec![field]);
+    s.apps[0].bundle_id = Some(NOTES.into());
+    s
+}
+
+fn deny_amount() -> Config {
+    rules(&format!("[[rules]]\napp = \"{NOTES}\"\ndeny = [{{ id = \"Amount\" }}]\n"))
+}
+
+#[tokio::test(start_paused = true)]
+async fn rules_key_checks_the_field_on_one_fresh_full_reading() {
+    let fake = Fake::showing(title_field());
+    let mut c = ctx_with(&fake, deny_amount());
+    actions::read(&mut c, json!({"full": true})).await.unwrap();
+    fake.with(|s| s.reads.push_back(Ok(number_pad())));
+
+    let e = refused(actions::key(&mut c, json!({"key": "a"})).await);
+    assert_eq!(e.extra["element"]["id"], "a");
+    assert!(c.session.latest().unwrap().full);
+    assert_eq!(fake.with(|s| (s.phone_reads, s.key_presses.len())), (2, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn rules_type_checks_identifiers_once_per_input_and_withholds_return() {
+    let fake = Fake::showing(title_field());
+    fake.with(|s| {
+        s.answer((1, 42), 53, Ok(Some(json!("a"))));
+        s.on_input.push_back(Some(number_pad()));
+    });
+    let mut c = ctx_with(&fake, deny_amount());
+    let e = refused(crate::typing::run(&mut c, json!({"text": "a", "submit": true})).await);
+    assert_eq!(e.extra["element"]["id"], "a");
+    assert_eq!(e.extra["return_sent"], false);
+    // Before paste, before Return, and after closing the keyboard.
+    assert_eq!(fake.with(|s| (s.phone_reads, s.key_presses.len())), (3, 1));
+}
+
 #[tokio::test(start_paused = true)]
 async fn rules_number_pad_keys_type_into_the_focused_field() {
     // Real case: a banking app's amount field shows the number pad, which has
@@ -349,7 +426,8 @@ async fn rules_a_broken_selector_refuses_everything() {
     let mut c = ctx_with(&fake, rules("[[rules]]\napp = \"a\"\ndeny = [{ label_regex = \"(\" }]\n"));
     let e = refused(actions::tap(&mut c, json!({"target": "Edit"})).await);
     assert!(e.message.contains("failed to load: rules[0].deny[0]"), "{}", e.message);
-    assert!(fake.gestures().is_empty());
+    refused(actions::key(&mut c, json!({"key": "a"})).await);
+    assert_eq!(fake.with(|s| (s.phone_reads, s.gestures.len(), s.key_presses.len())), (3, 0, 0));
 }
 
 /// Batch and script calls straight on a context, as the daemon runs them.
@@ -409,6 +487,9 @@ async fn rules_none_or_empty_gate_as_before() {
         let mut c = ctx_with(&fake, config);
         actions::tap(&mut c, json!({"target": "Delete", "no_wait": true})).await.unwrap();
         assert_eq!(fake.gestures().len(), 1);
+        assert_eq!(fake.with(|s| s.phone_reads), 2);
+        actions::key(&mut c, json!({"key": "a"})).await.unwrap();
+        assert_eq!(fake.with(|s| s.phone_reads), 3);
     }
 }
 

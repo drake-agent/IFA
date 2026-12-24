@@ -1,3 +1,13 @@
+globalThis.centerOf = ({ frame: { x, y, w, h } }) => ({
+  x: Math.round(x + w / 2),
+  y: Math.round(y + h / 2),
+});
+
+globalThis.screenSize = (reading) => ({
+  width: Number(reading?.screen?.width || reading?.width) || 390,
+  height: Number(reading?.screen?.height || reading?.height) || 844,
+});
+
 // ifa script globals. Evaluated once per run, before the user's code; it gets
 // the four native hooks as arguments so none of them is reachable by name,
 // and the phone globals to make as JSON (registry::script_globals).

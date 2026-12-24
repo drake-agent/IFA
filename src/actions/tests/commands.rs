@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::{ctx, duo, system};
+use super::{ctx, duo, system, tap_at};
 use crate::actions;
 use crate::device::fake::{Fake, el, screen};
 use crate::model::display::Rotation;
@@ -13,7 +13,7 @@ use crate::model::gesture::Gesture;
 use crate::model::link::{AppEntry, Fresh};
 use crate::model::tree::Screen;
 use crate::registry::script_call;
-use crate::reply::Outcome;
+use crate::reply::{Outcome, Res};
 
 // ---- mcp.md ----
 
@@ -197,6 +197,52 @@ async fn scripting_s4_3_slow_input_session_locates_again() {
     assert_eq!(f["y"], 325.0);
     let Gesture::Tap { at, .. } = fake.gestures()[0].clone() else { panic!() };
     assert_eq!(at, (200.0, 325.0));
+}
+
+fn save_screen(y: f64) -> Screen {
+    let mut save = el("save", "button", Some("Save"), (0.0, y, 400.0, 50.0));
+    save.key = Some((1, 42));
+    screen("Notes", 400.0, 800.0, vec![save])
+}
+
+fn settling_save(frame: &str, next: Res<Screen>) -> Fake {
+    let fake = Fake::new();
+    fake.with(|s| {
+        s.input_open = true;
+        s.reads = [Ok(save_screen(100.0)), next].into();
+        s.answer((1, 42), 21, Ok(Some(json!(frame))));
+    });
+    fake
+}
+
+#[tokio::test(start_paused = true)]
+async fn scripted_tap_follows_a_button_that_moved_while_settling() {
+    let fake = settling_save("{{0, 300}, {400, 50}}", Ok(save_screen(300.0)));
+    let mut c = ctx(&fake);
+    script_call(&mut c, "tap", json!({"target": "Save", "no_wait": true})).await.unwrap();
+    assert_eq!(fake.gestures(), [tap_at(200.0, 325.0)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn scripted_tap_stops_if_the_moved_button_cannot_be_located_again() {
+    let gone = Ok(screen("Notes", 400.0, 800.0, vec![]));
+    let unreadable = Err(crate::reply::Fail::not_sent("ax_timeout", "no answer"));
+    for (next, code) in [(gone, "not_found"), (unreadable, "ax_timeout")] {
+        let fake = settling_save("{{0, 300}, {400, 50}}", next);
+        let mut c = ctx(&fake);
+        let e = script_call(&mut c, "tap", json!({"target": "Save", "no_wait": true})).await.unwrap_err();
+        assert_eq!((e.code.as_str(), e.outcome), (code, Outcome::NotSent));
+        assert!(fake.gestures().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn scripted_tap_reuses_the_reading_when_the_button_stays_put() {
+    let fake = settling_save("{{0, 100}, {400, 50}}", Ok(save_screen(100.0)));
+    let mut c = ctx(&fake);
+    script_call(&mut c, "tap", json!({"target": "Save", "no_wait": true})).await.unwrap();
+    assert_eq!(fake.gestures(), [tap_at(200.0, 125.0)]);
+    assert_eq!(fake.with(|s| s.phone_reads), 2); // Before and after the tap.
 }
 
 #[tokio::test(start_paused = true)]

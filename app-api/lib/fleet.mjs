@@ -1,14 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { FleetWorker } from './fleet-worker.mjs';
 import { join } from 'node:path';
-import { RECIPES_DIR, validateUdid } from './ifa-runner.mjs';
-import { PauseController } from './pause.mjs';
+import { phoneKey, RECIPES_DIR, validateUdid } from './ifa-runner.mjs';
+import { CallQueue } from './queue.mjs';
 import {
   acquireProcessLock,
   appendDeviceLog,
   ensureDir,
   readDeviceLogFile,
   readJsonSafe,
+  readLiveLock,
   releaseProcessLock,
   writeJsonAtomic,
 } from './fleet-store.mjs';
@@ -38,8 +39,8 @@ export class FleetManager extends FleetWorker {
   constructor(options = {}) {
     super();
     this.runner = options.runner;
-    this.callQueue = options.callQueue || null;
-    this.pauseController = options.pauseController || new PauseController();
+    this.callQueue = options.callQueue || new CallQueue({ pauseController: options.pauseController });
+    this.pauseController = this.callQueue.pauseController;
     this.somController = options.somController || null;
     this.visionHandler = options.visionHandler || null;
     this.decisionHandler = options.decisionHandler || null;
@@ -98,6 +99,7 @@ export class FleetManager extends FleetWorker {
     this._rrCursor = 0;
 
     this._loadFromDisk();
+    this.pauseController.onChange = () => this._saveState();
 
     if (this.autoStartWorkers) {
       this._kickRecoveredQueues();
@@ -121,11 +123,8 @@ export class FleetManager extends FleetWorker {
   }
 
   close() {
-    releaseProcessLock(this.lockPath);
-  }
-
-  _key(udid) {
-    return String(udid).toLowerCase();
+    this.pauseController.onChange = null;
+    if (this.enforceProcessLock) releaseProcessLock(this.lockPath);
   }
 
   _log(udid, event, detail = {}) {
@@ -150,22 +149,12 @@ export class FleetManager extends FleetWorker {
         }
       }
     }
-    const queuesObj = {};
-    for (const [k, q] of this.deviceQueues) queuesObj[k] = q;
-    const activeObj = {};
-    for (const [k, id] of this.activeJobs) activeObj[k] = id;
-    const pausedObj = {};
-    for (const [k, dev] of this.devices) {
-      const st = this.pauseController.status(dev.udid);
-      if (st.paused) pausedObj[k] = st;
-    }
-
     writeJsonAtomic(this.statePath, {
       version: 1,
       jobs: Array.from(this.jobs.values()),
-      deviceQueues: queuesObj,
-      activeJobs: activeObj,
-      paused: pausedObj,
+      deviceQueues: Object.fromEntries(this.deviceQueues),
+      activeJobs: Object.fromEntries(this.activeJobs),
+      paused: this.pauseController.snapshot(),
       canaries: Array.from(this.canaries.values()),
     });
   }
@@ -175,7 +164,7 @@ export class FleetManager extends FleetWorker {
     if (devData && Array.isArray(devData.devices)) {
       for (const d of devData.devices) {
         if (d?.udid && validateUdid(d.udid)) {
-          this.devices.set(this._key(d.udid), d);
+          this.devices.set(phoneKey(d.udid), d);
         }
       }
     }
@@ -184,10 +173,15 @@ export class FleetManager extends FleetWorker {
     if (!stData) return;
 
     if (Array.isArray(stData.jobs)) {
+      // Only a reader can observe another manager's live session. A newly acquired lock
+      // never vouches for jobs inherited from the previous owner, even in the same millisecond.
+      const owner = this.enforceProcessLock ? null : readLiveLock(this.lockPath);
+      const liveSince = Date.parse(owner?.startedAt);
       for (const j of stData.jobs) {
         if (!j?.jobId) continue;
-        // Safety on crash recovery: never blindly re-run an in-flight job whose input may have reached the phone.
-        if (j.state === 'running') {
+        // Missing or invalid timestamps cannot establish that the input is still in flight.
+        const live = owner && Date.parse(j.updatedAt) >= liveSince;
+        if (j.state === 'running' && !live) {
           setJobState(j, 'paused_stuck', 'crash recovery on load');
           j.stuckReason = 'interrupted_before_completion';
           j.stuckOutcomeUnknown = true;
@@ -208,7 +202,14 @@ export class FleetManager extends FleetWorker {
         if (this.jobs.has(id)) {
           this.activeJobs.set(k, id);
           const job = this.jobs.get(id);
-          if (job.state === 'paused_stuck') {
+          if (job.heldByPause && !stData.paused?.[k]) {
+            // An unsent step held by a global pause stays first in line after recovery.
+            setJobState(job, 'queued', 'resume retry');
+            job.heldByPause = false;
+            job.stuckReason = null;
+            this.deviceQueues.set(k, [id, ...(this.deviceQueues.get(k) || [])]);
+            this.activeJobs.delete(k);
+          } else if (job.state === 'paused_stuck') {
             this.pauseController.pause(job.udid, {
               reason: job.stuckReason || 'Paused before restart',
             });
@@ -218,8 +219,8 @@ export class FleetManager extends FleetWorker {
     }
     if (stData.paused && typeof stData.paused === 'object') {
       for (const [, st] of Object.entries(stData.paused)) {
-        if (st?.udid && st.paused) {
-          this.pauseController.pause(st.udid, { reason: st.reason || 'Paused' });
+        if (st?.paused && (st.udid || st.persistent)) {
+          this.pauseController.pause(st.udid, { reason: st.reason || 'Paused', persistent: st.persistent });
         }
       }
     }
@@ -237,7 +238,6 @@ export class FleetManager extends FleetWorker {
       const dev = this.devices.get(k);
       const udid = dev?.udid || this.jobs.get(q[0])?.udid;
       if (!udid) continue;
-      if (this.pauseController.status(udid).paused) continue;
       queueMicrotask(() => this._kickDeviceWorker(udid));
     }
   }
@@ -280,7 +280,7 @@ export class FleetManager extends FleetWorker {
       }
     }
 
-    const key = this._key(safeUdid);
+    const key = phoneKey(safeUdid);
     const existing = this.devices.get(key);
     const nextAlias = alias || existing?.alias || `phone-${String(this.devices.size + 1).padStart(2, '0')}`;
     const cleanTags = Array.isArray(tags)
@@ -324,7 +324,7 @@ export class FleetManager extends FleetWorker {
     const synced = [];
     for (const d of res.devices || []) {
       if (!d?.udid) continue;
-      const key = this._key(d.udid);
+      const key = phoneKey(d.udid);
       seenKeys.add(key);
       const existing = this.devices.get(key);
       const rec = this.registerDevice(
@@ -354,13 +354,14 @@ export class FleetManager extends FleetWorker {
   /**
    * Resolve a device by UDID or alias.
    */
-  resolveDevice(ref) {
+  resolveDevice(ref, { autoRegister = true } = {}) {
     if (!ref || typeof ref !== 'string') return null;
     const lower = ref.trim().toLowerCase();
     if (this.devices.has(lower)) return this.devices.get(lower);
     for (const dev of this.devices.values()) {
       if (dev.alias.toLowerCase() === lower) return dev;
     }
+    if (!autoRegister) return null;
     try {
       const safe = validateUdid(ref.trim());
       if (safe) {
@@ -379,8 +380,8 @@ export class FleetManager extends FleetWorker {
     const candidates = Array.from(this.devices.values()).filter((d) => {
       if (!d.ready) return false;
       if (tag && !(d.tags || []).includes(tag)) return false;
-      if (this.pauseController.status(d.udid).paused) return false;
-      const activeId = this.activeJobs.get(this._key(d.udid));
+      if (this.pauseController.activePause(d.udid)) return false;
+      const activeId = this.activeJobs.get(phoneKey(d.udid));
       if (activeId) {
         const activeJob = this.jobs.get(activeId);
         if (activeJob?.state === 'paused_stuck') return false;
@@ -389,23 +390,13 @@ export class FleetManager extends FleetWorker {
     });
     if (candidates.length === 0) return null;
 
-    candidates.sort((a, b) => {
-      const ka = this._key(a.udid);
-      const kb = this._key(b.udid);
-      const loadA = (this.activeJobs.has(ka) ? 1 : 0) + (this.deviceQueues.get(ka)?.length || 0);
-      const loadB = (this.activeJobs.has(kb) ? 1 : 0) + (this.deviceQueues.get(kb)?.length || 0);
-      if (loadA !== loadB) return loadA - loadB;
-      return a.alias.localeCompare(b.alias);
-    });
-
-    const minLoad =
-      (this.activeJobs.has(this._key(candidates[0].udid)) ? 1 : 0) +
-      (this.deviceQueues.get(this._key(candidates[0].udid))?.length || 0);
-    const tied = candidates.filter((d) => {
-      const k = this._key(d.udid);
-      const load = (this.activeJobs.has(k) ? 1 : 0) + (this.deviceQueues.get(k)?.length || 0);
-      return load === minLoad;
-    });
+    const load = (device) => {
+      const key = phoneKey(device.udid);
+      return Number(this.activeJobs.has(key)) + (this.deviceQueues.get(key)?.length || 0);
+    };
+    candidates.sort((a, b) => load(a) - load(b) || a.alias.localeCompare(b.alias));
+    const minLoad = load(candidates[0]);
+    const tied = candidates.filter((device) => load(device) === minLoad);
     const picked = tied[this._rrCursor % tied.length];
     this._rrCursor += 1;
     return picked;
@@ -415,7 +406,7 @@ export class FleetManager extends FleetWorker {
    * Read per-device structured JSONL log entries (newest last).
    */
   readDeviceLogs(deviceRef, { limit = 100 } = {}) {
-    const dev = this.resolveDevice(deviceRef);
+    const dev = this.resolveDevice(deviceRef, { autoRegister: false });
     if (!dev) {
       throw Object.assign(new Error(`Unknown device: ${deviceRef}`), { status: 404, code: 'device_not_found' });
     }
@@ -440,21 +431,21 @@ export class FleetManager extends FleetWorker {
 
     const sorted = Array.from(this.devices.values()).sort((a, b) => a.alias.localeCompare(b.alias));
     for (const dev of sorted) {
-      const key = this._key(dev.udid);
+      const key = phoneKey(dev.udid);
       const queueIds = this.deviceQueues.get(key) || [];
       const activeId = this.activeJobs.get(key) || null;
       const activeJob = activeId ? this.jobs.get(activeId) || null : null;
-      const pause = this.pauseController.status(dev.udid);
+      const pause = this.pauseController.activePause(dev.udid);
 
-      const devJobs = Array.from(this.jobs.values()).filter((j) => this._key(j.udid) === key);
+      const devJobs = Array.from(this.jobs.values()).filter((j) => phoneKey(j.udid) === key);
       const doneCount = devJobs.filter((j) => j.state === 'done').length;
       const lastJob = devJobs.at(-1) || null;
 
       let state = 'free';
       let detail = 'queue empty';
-      if (pause.paused || activeJob?.state === 'paused_stuck') {
+      if (pause || activeJob?.state === 'paused_stuck') {
         state = 'paused';
-        detail = activeJob?.stuckReason || pause.reason || 'paused';
+        detail = activeJob?.stuckReason || pause?.reason || 'paused';
       } else if (activeJob && activeJob.state === 'running') {
         state = 'running';
         const stepPos = Math.min(activeJob.currentStepIndex + 1, activeJob.workflow.steps.length);
@@ -495,7 +486,7 @@ export class FleetManager extends FleetWorker {
               screenshotPath: activeJob.stuckScreenshotPath || null,
             }
           : null,
-        pause: pause.paused ? pause : null,
+        pause,
         network: dev.network
           ? {
               expectedRegion: dev.network.expectedRegion || null,
@@ -521,8 +512,8 @@ export class FleetManager extends FleetWorker {
   listJobs({ udid = null, limit = 50 } = {}) {
     let arr = Array.from(this.jobs.values());
     if (udid) {
-      const k = this._key(udid);
-      arr = arr.filter((j) => this._key(j.udid) === k);
+      const k = phoneKey(udid);
+      arr = arr.filter((j) => phoneKey(j.udid) === k);
     }
     return arr.slice(-limit).reverse();
   }
@@ -571,7 +562,7 @@ export class FleetManager extends FleetWorker {
       updatedAt: now,
     };
 
-    const key = this._key(targetDev.udid);
+    const key = phoneKey(targetDev.udid);
     this.jobs.set(jobId, job);
     if (!this.deviceQueues.has(key)) this.deviceQueues.set(key, []);
     this.deviceQueues.get(key).push(jobId);
@@ -628,33 +619,23 @@ export class FleetManager extends FleetWorker {
     }
     const state = this.pauseController.pause(dev.udid, { reason });
     this._log(dev.udid, 'device_paused', { reason });
-    this._saveState();
     return { alias: dev.alias, ...state };
   }
 
-  /**
-   * Called by legacy /v1/devices/:udid/resume and MCP device_resume so that
-   * resuming via legacy endpoints never orphans a Fleet paused_stuck job or queue.
-   */
-  handleExternalResume(udid, { action = 'retry', confirmUnknown = false } = {}) {
-    let targetUdid = udid;
-    if (!targetUdid) {
-      // An unnamed resume ends an unnamed pause first; a phone paused by name stays paused.
-      if (this.pauseController.status(null).paused) return null;
-      // If called on 'default' (no udid) and exactly one Fleet device is registered/paused, resolve it.
-      const pausedKeys = Array.from(this.devices.values()).filter(
-        (d) => this.pauseController.status(d.udid).paused || this.activeJobs.has(this._key(d.udid)),
-      );
-      if (pausedKeys.length === 1) {
-        targetUdid = pausedKeys[0].udid;
-      } else {
-        return null;
-      }
+  // Only an explicit phone identity can release an individual pause or retry a stuck step.
+  handleExternalResume(udid, options) {
+    const key = phoneKey(udid);
+    if (udid && (this.devices.has(key) || this.activeJobs.has(key) || this.deviceQueues.get(key)?.length)) {
+      return this.resumeDevice(udid, options);
     }
-    const key = this._key(targetUdid);
-    const hasFleetWork = this.activeJobs.has(key) || (this.deviceQueues.get(key)?.length || 0) > 0;
-    if (!hasFleetWork && !this.devices.has(key)) return null;
-    return this.resumeDevice(targetUdid, { action, confirmUnknown });
+    const res = this.pauseController.resume(udid);
+    if (!res.wasPaused || udid) return res;
+    for (const [key, dev] of this.devices) {
+      if (this.pauseController.activePause(dev.udid)) continue;
+      if (this.jobs.get(this.activeJobs.get(key))?.heldByPause) this.resumeDevice(dev.udid);
+      else this._kickDeviceWorker(dev.udid);
+    }
+    return res;
   }
 
   /**
@@ -674,7 +655,7 @@ export class FleetManager extends FleetWorker {
       });
     }
 
-    const key = this._key(dev.udid);
+    const key = phoneKey(dev.udid);
     const activeId = this.activeJobs.get(key);
     const activeJob = activeId ? this.jobs.get(activeId) : null;
 
@@ -693,7 +674,6 @@ export class FleetManager extends FleetWorker {
       );
     }
 
-    const res = this.pauseController.resume(dev.udid);
     let affectedJob = null;
 
     if (activeJob && activeJob.state === 'paused_stuck') {
@@ -709,6 +689,7 @@ export class FleetManager extends FleetWorker {
           resolvedBy: action,
         });
       }
+      activeJob.heldByPause = false;
       activeJob.stuckReason = null;
       activeJob.stuckOutcomeUnknown = false;
       activeJob.stuckScreenshotPath = null;
@@ -741,8 +722,10 @@ export class FleetManager extends FleetWorker {
       }
     }
 
+    const res = this.pauseController.resume(dev.udid);
+    // A job held only by a global pause has no individual pause to clear.
+    if (affectedJob && !res.wasPaused) this._saveState();
     this._log(dev.udid, 'device_resumed', { action, jobId: affectedJob?.jobId || null });
-    this._saveState();
     this._kickDeviceWorker(dev.udid);
 
     return {

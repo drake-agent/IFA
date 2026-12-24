@@ -1,5 +1,5 @@
 // 카카오톡에서 지정한 채팅방을 열고 최근 메시지를 JSON으로 읽습니다 (읽기 전용)
-const { screenSize, headerMatchesRoom, openRoom } = kakaoRooms;
+const { headerMatchesRoom, openRoom, moneyElement } = kakaoRooms;
 const room = typeof args.room === 'string' ? args.room.trim() : '';
 if (!room) {
   throw new Error('args.room is required');
@@ -7,7 +7,6 @@ if (!room) {
 const limit = Math.max(1, Math.min(50, Number(args.limit) || 20));
 const app = typeof args.app === 'string' && args.app.trim() ? args.app.trim() : 'com.iwilab.KakaoTalk';
 
-const MONEY_SCREEN_RE = /카카오페이|kakaopay|송금|이체|보낼까요|보낼\s*금액|얼마를\s*보낼까요|결제|정산하기|선물하기|\d\s*원|₩\s*\d|\$\s*\d|\d\s*krw/i;
 const TIME_RE = /(오전|오후)\s*\d{1,2}(?::\d{2}|시\s*\d{1,2}분)/;
 
 function extractMessages(screen, maxCount) {
@@ -44,9 +43,7 @@ launch(app, { restart: args.restart === true || args.restart === 'true' });
 sleep(700);
 
 const roomScreen = openRoom(room);
-const hasMoneyUi = (roomScreen.elements || []).some(
-  (e) => e.on_screen !== false && typeof e.label === 'string' && MONEY_SCREEN_RE.test(e.label),
-);
+const hasMoneyUi = Boolean(moneyElement(roomScreen));
 const headerEl = headerMatchesRoom(roomScreen, room);
 const messages = extractMessages(roomScreen, limit);
 

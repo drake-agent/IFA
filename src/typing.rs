@@ -158,7 +158,7 @@ fn fail_with(mut f: Fail, fields: &Fields) -> Fail {
 pub async fn run(ctx: &mut Ctx, args: Value) -> Res<Fields> {
     let ask = parse(&args)?;
     let clear_only = ask.text.is_empty();
-    let before = ctx.session.reading(Fresh::Force, false, BuildOptions::default()).await?;
+    let before = ctx.session.fresh_input_reading().await?;
     let mut combos = Vec::new();
     if ask.clear {
         combos.extend([with_cmd(0x04), KeyCombo::plain(0x2A)]);
@@ -167,8 +167,7 @@ pub async fn run(ctx: &mut Ctx, args: Value) -> Res<Fields> {
         combos.push(with_cmd(0x19));
     }
     let field = focused(&before.screen);
-    let (field, pasted) =
-        ctx.session.paste(&before.screen, ask.submit, field, &ask.text, &combos, already_sent).await?;
+    let (field, pasted) = ctx.session.paste(&before, ask.submit, field, &ask.text, &combos, already_sent).await?;
 
     let value_before = field.value.clone();
     let value = observe_value(ctx, &field, value_before.as_deref()).await;
@@ -231,13 +230,13 @@ pub async fn run(ctx: &mut Ctx, args: Value) -> Res<Fields> {
 /// Return after the text, judged again on a fresh reading (the text may
 /// have brought up a pay button).
 async fn submit(ctx: &mut Ctx, f: &mut Fields) -> Res<()> {
-    let now = match ctx.session.reading(Fresh::Force, false, BuildOptions::default()).await {
+    let now = match ctx.session.fresh_input_reading().await {
         Ok(r) => r,
         Err(e) => {
             return Err(e.hint(already_sent()).with("text_typed", true).with("return_sent", false));
         }
     };
-    let pressed = match ctx.session.press_return(&now.screen, already_sent).await {
+    let pressed = match ctx.session.press_return(&now, already_sent).await {
         Ok(pressed) => pressed,
         Err(refused) => return Err(refused.with("text_typed", true).with("return_sent", false)),
     };

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { phoneKey } from './ifa-runner.mjs';
 
 const CONTROL_ROLES = new Set([
   'button',
@@ -406,10 +407,6 @@ export class SomStore {
     this.byDevice = new Map();
   }
 
-  _key(udid) {
-    return (udid || 'default').toLowerCase();
-  }
-
   save({ udid = null, observation, imagePath = null, ttlMs } = {}) {
     const snapshotId = `som_${randomUUID()}`;
     const nowMs = this.now();
@@ -423,19 +420,47 @@ export class SomStore {
       expiresAt: new Date(nowMs + effectiveTtl).toISOString(),
       expiresAtMs: nowMs + effectiveTtl,
     };
-    this.byDevice.set(this._key(udid), entry);
+    this.byDevice.set(phoneKey(udid), entry);
     return entry;
   }
 
   getLatest(udid = null) {
-    const entry = this.byDevice.get(this._key(udid)) || null;
+    const entry = this.byDevice.get(phoneKey(udid)) || null;
     if (!entry) return null;
     if (this.now() >= entry.expiresAtMs) return null;
     return entry;
   }
 
   invalidate(udid = null) {
-    this.byDevice.delete(this._key(udid));
+    // An unnamed observation or input can refer to any connected phone.
+    if (!udid) {
+      this.byDevice.clear();
+      return;
+    }
+    this.byDevice.delete(phoneKey(udid));
+    this.byDevice.delete(phoneKey(null));
+  }
+
+  resolveSnapshot(udid = null) {
+    const entry = this.byDevice.get(phoneKey(udid));
+    if (!entry) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'no_active_snapshot',
+        message: 'No active SoM snapshot for this device. Call observe first.',
+      };
+    }
+    if (this.now() >= entry.expiresAtMs) {
+      this.byDevice.delete(phoneKey(udid));
+      return {
+        ok: false,
+        status: 409,
+        code: 'stale_snapshot',
+        message: 'The SoM snapshot expired. Call observe again.',
+      };
+    }
+    return { ok: true, snapshot: entry };
   }
 
   resolveTarget({ udid = null, target, snapshotId = null } = {}) {
@@ -448,24 +473,9 @@ export class SomStore {
         message: `Target "${target}" must be a SoM reference like "@e4" or "0004".`,
       };
     }
-    const entry = this.byDevice.get(this._key(udid));
-    if (!entry) {
-      return {
-        ok: false,
-        status: 409,
-        code: 'no_active_snapshot',
-        message: 'No active SoM snapshot for this device. Call observe first.',
-      };
-    }
-    if (this.now() >= entry.expiresAtMs) {
-      this.byDevice.delete(this._key(udid));
-      return {
-        ok: false,
-        status: 409,
-        code: 'stale_snapshot',
-        message: 'The SoM snapshot expired. Re-observe before tapping.',
-      };
-    }
+    const resolved = this.resolveSnapshot(udid);
+    if (!resolved.ok) return resolved;
+    const entry = resolved.snapshot;
     if (snapshotId && entry.snapshotId !== snapshotId) {
       return {
         ok: false,

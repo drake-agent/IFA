@@ -1,9 +1,6 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs';
-import { createIfaRunner } from './lib/ifa-runner.mjs';
-import { FleetManager } from './lib/fleet.mjs';
-import { PauseController } from './lib/pause.mjs';
-import { SomController } from './lib/som-controller.mjs';
+import { createAppServices } from './lib/app-services.mjs';
 import { env, LIMITS } from './lib/settings.mjs';
 
 function parseArgs(argv) {
@@ -122,6 +119,19 @@ Global options:
   --json            Print raw JSON output`);
 }
 
+function openLocalFleet(readOnly) {
+  const { fleet } = createAppServices({
+    fleetOptions: { enforceProcessLock: !readOnly, autoStartWorkers: !readOnly },
+  });
+  // A local resume can return while a worker still has state to write.
+  if (!readOnly) process.once('exit', () => fleet.close());
+  return fleet;
+}
+
+function csv(value) {
+  return String(value).split(',').map((s) => s.trim()).filter(Boolean);
+}
+
 async function main() {
   const { cmd, rest, flags } = parseArgs(process.argv.slice(2));
   const asJson = Boolean(flags.json);
@@ -133,232 +143,96 @@ async function main() {
     return;
   }
 
-  if (serverUrl) {
-    let out;
-    if (cmd === 'status') {
-      out = await callServer(serverUrl, 'GET', '/v1/fleet/status', null, token);
-      if (!asJson && out.status === 200) {
-        console.log(formatFleetBoard(out.data));
-        return;
-      }
-    } else if (cmd === 'sync') {
-      out = await callServer(serverUrl, 'POST', '/v1/fleet/devices/sync', {}, token);
-    } else if (cmd === 'register') {
-      const udid = rest[0] || flags.udid;
-      const network =
-        flags['gateway-url'] || flags.region || flags.ip
-          ? {
-              gatewayCheckUrl: flags['gateway-url'] || null,
-              expectedRegion: flags.region || null,
-              expectedIp: flags.ip || null,
-            }
-          : null;
-      out = await callServer(
-        serverUrl,
-        'POST',
-        '/v1/fleet/devices',
-        {
-          udid,
-          alias: flags.alias || null,
-          tags: flags.tags ? String(flags.tags).split(',').map((s) => s.trim()).filter(Boolean) : [],
-          network,
-        },
-        token,
-      );
-    } else if (cmd === 'logs') {
-      const dev = rest[0] || flags.device;
-      const limit = Number(flags.limit || 50);
-      out = await callServer(serverUrl, 'GET', `/v1/fleet/devices/${encodeURIComponent(dev)}/logs?limit=${limit}`, null, token);
-    } else if (cmd === 'enqueue') {
-      const workflow = loadWorkflowFromFlags(flags);
-      out = await callServer(
-        serverUrl,
-        'POST',
-        '/v1/fleet/jobs',
-        {
-          device: flags.device || 'any_free',
-          tag: flags.tag || null,
-          workflow,
-          waitMs: flags.wait ? Number(flags['wait-ms'] || 60_000) : 0,
-        },
-        token,
-      );
-    } else if (cmd === 'canary') {
-      const workflow = loadWorkflowFromFlags(flags);
-      out = await callServer(
-        serverUrl,
-        'POST',
-        '/v1/fleet/canary',
-        {
-          device: flags.device || rest[0],
-          workflow,
-          runDoctor: !flags['no-doctor'],
-          requireVerify: Boolean(flags['require-verify']),
-        },
-        token,
-      );
-    } else if (cmd === 'rollout') {
-      const workflow = loadWorkflowFromFlags(flags);
-      out = await callServer(
-        serverUrl,
-        'POST',
-        '/v1/fleet/rollout',
-        {
-          canaryId: flags['canary-id'],
-          workflow,
-          devices: flags.devices ? String(flags.devices).split(',').map((s) => s.trim()).filter(Boolean) : null,
-          tag: flags.tag || null,
-          skipCanaryDevice: Boolean(flags['skip-canary']),
-        },
-        token,
-      );
-    } else if (cmd === 'pause') {
-      const dev = rest[0] || flags.device;
-      out = await callServer(serverUrl, 'POST', `/v1/fleet/devices/${encodeURIComponent(dev)}/pause`, { reason: flags.reason }, token);
-    } else if (cmd === 'resume') {
-      const dev = rest[0] || flags.device;
-      out = await callServer(
-        serverUrl,
-        'POST',
-        `/v1/fleet/devices/${encodeURIComponent(dev)}/resume`,
-        { action: flags.action || 'retry', confirmUnknown: Boolean(flags['confirm-unknown']) },
-        token,
-      );
-    } else {
-      throw new Error(`Unknown command: ${cmd}`);
-    }
-    console.log(JSON.stringify(out.data, null, 2));
-    if (out.status >= 400) process.exit(1);
-    return;
+  const fleet = serverUrl ? null : openLocalFleet(cmd === 'status' || cmd === 'logs');
+  const device = rest[0] || flags.device;
+  const devicePath = `/v1/fleet/devices/${encodeURIComponent(device)}`;
+  const wait = { timeoutMs: Number(flags['wait-ms'] || LIMITS.fleetRunTimeoutMs) };
+  const print = (data, failed = false) => {
+    if (failed) process.exitCode = 1;
+    if (cmd === 'status' && !asJson && !failed) console.log(formatFleetBoard(data));
+    else console.log(JSON.stringify(data, null, 2));
+  };
+  const remote = async (path, body) => {
+    const { status, data } = await callServer(serverUrl, body ? 'POST' : 'GET', path, body, token);
+    print(data, status >= 400);
+  };
+
+  if (cmd === 'status') {
+    if (serverUrl) return remote('/v1/fleet/status');
+    return print(fleet.getStatus());
   }
-
-  // Local direct mode: read-only commands skip lock; mutating commands enforce process lock
-  // so local CLI never clobbers a live app-api/server.mjs sharing the same state dir.
-  const isReadOnly = cmd === 'status' || cmd === 'logs';
-  const runner = createIfaRunner();
-  // One PauseController for both: FleetManager restores paused phones from the state dir into it,
-  // and SomController must see those pauses before any tap/type/scroll.
-  const pauseController = new PauseController();
-  const somController = new SomController({ runner, pauseController });
-  const fleet = new FleetManager({
-    runner,
-    pauseController,
-    somController,
-    enforceProcessLock: !isReadOnly,
-    autoStartWorkers: !isReadOnly,
-  });
-
-  try {
-    if (cmd === 'status') {
-      const st = fleet.getStatus();
-      console.log(asJson ? JSON.stringify(st, null, 2) : formatFleetBoard(st));
-      return;
-    }
-    if (cmd === 'sync') {
-      const res = await fleet.syncDevices();
-      console.log(JSON.stringify(res, null, 2));
-      if (!res.ok) process.exit(1);
-      return;
-    }
-    if (cmd === 'register') {
-      const udid = rest[0] || flags.udid;
-      const network =
-        flags['gateway-url'] || flags.region || flags.ip
-          ? {
-              gatewayCheckUrl: flags['gateway-url'] || null,
-              expectedRegion: flags.region || null,
-              expectedIp: flags.ip || null,
-            }
-          : null;
-      const rec = fleet.registerDevice(
-        {
-          udid,
-          alias: flags.alias || null,
-          tags: flags.tags ? String(flags.tags).split(',').map((s) => s.trim()).filter(Boolean) : [],
-          network,
-        },
-        { trustedOperator: true },
-      );
-      console.log(JSON.stringify({ ok: true, device: rec }, null, 2));
-      return;
-    }
-    if (cmd === 'logs') {
-      const dev = rest[0] || flags.device;
-      const logs = fleet.readDeviceLogs(dev, { limit: Number(flags.limit || 50) });
-      console.log(JSON.stringify({ ok: true, ...logs }, null, 2));
-      return;
-    }
-    if (cmd === 'enqueue') {
-      const workflow = loadWorkflowFromFlags(flags);
-      const job = fleet.enqueue({
-        device: flags.device || 'any_free',
-        tag: flags.tag || null,
-        workflow,
-      });
-      const finalJob = await fleet.waitForJob(job.jobId, { timeoutMs: Number(flags['wait-ms'] || LIMITS.fleetRunTimeoutMs) });
-      console.log(JSON.stringify({ ok: finalJob.state === 'done', job: finalJob }, null, 2));
-      if (finalJob.state !== 'done') process.exit(1);
-      return;
-    }
-    if (cmd === 'canary') {
-      const workflow = loadWorkflowFromFlags(flags);
-      const out = await fleet.runCanary({
-        device: flags.device || rest[0],
-        workflow,
-        runDoctor: !flags['no-doctor'],
-        requireVerify: Boolean(flags['require-verify']),
-      });
-      console.log(JSON.stringify(out, null, 2));
-      if (!out.ok) process.exit(1);
-      return;
-    }
-    if (cmd === 'rollout') {
-      const workflow = loadWorkflowFromFlags(flags);
-      const out = fleet.rollout({
-        canaryId: flags['canary-id'],
-        workflow,
-        devices: flags.devices ? String(flags.devices).split(',').map((s) => s.trim()).filter(Boolean) : null,
-        tag: flags.tag || null,
-        skipCanaryDevice: Boolean(flags['skip-canary']),
-      });
-      const settled = await Promise.all(
-        out.jobs.map((j) => fleet.waitForJob(j.jobId, { timeoutMs: Number(flags['wait-ms'] || LIMITS.fleetRunTimeoutMs) })),
-      );
-      const allOk = settled.every((j) => j.state === 'done');
-      console.log(JSON.stringify({ ...out, ok: allOk, results: settled }, null, 2));
-      if (!allOk) process.exit(1);
-      return;
-    }
-    if (cmd === 'pause') {
-      const dev = rest[0] || flags.device;
-      console.log(JSON.stringify({ ok: true, ...fleet.pauseDevice(dev, { reason: flags.reason }) }, null, 2));
-      return;
-    }
-    if (cmd === 'resume') {
-      const dev = rest[0] || flags.device;
-      console.log(
-        JSON.stringify(
-          {
-            ok: true,
-            ...fleet.resumeDevice(dev, {
-              action: flags.action || 'retry',
-              confirmUnknown: Boolean(flags['confirm-unknown']),
-            }),
-          },
-          null,
-          2,
-        ),
-      );
-      return;
-    }
-
-    throw new Error(`Unknown command: ${cmd}`);
-  } finally {
-    fleet.close();
+  if (cmd === 'sync') {
+    if (serverUrl) return remote('/v1/fleet/devices/sync', {});
+    const result = await fleet.syncDevices();
+    return print(result, !result.ok);
   }
+  if (cmd === 'register') {
+    const registration = {
+      udid: rest[0] || flags.udid,
+      alias: flags.alias || null,
+      tags: flags.tags ? csv(flags.tags) : [],
+      network: flags['gateway-url'] || flags.region || flags.ip ? {
+        gatewayCheckUrl: flags['gateway-url'] || null,
+        expectedRegion: flags.region || null,
+        expectedIp: flags.ip || null,
+      } : null,
+    };
+    if (serverUrl) return remote('/v1/fleet/devices', registration);
+    return print({ ok: true, device: fleet.registerDevice(registration, { trustedOperator: true }) });
+  }
+  if (cmd === 'logs') {
+    const limit = Number(flags.limit || 50);
+    if (serverUrl) return remote(`${devicePath}/logs?limit=${limit}`);
+    return print({ ok: true, ...fleet.readDeviceLogs(device, { limit }) });
+  }
+  if (cmd === 'enqueue') {
+    const request = { device: flags.device || 'any_free', tag: flags.tag || null, workflow: loadWorkflowFromFlags(flags) };
+    if (serverUrl) {
+      const waitMs = flags.wait ? Number(flags['wait-ms'] || 60_000) : 0;
+      return remote('/v1/fleet/jobs', { ...request, waitMs });
+    }
+    const job = await fleet.waitForJob(fleet.enqueue(request).jobId, wait);
+    return print({ ok: job.state === 'done', job }, job.state !== 'done');
+  }
+  if (cmd === 'canary') {
+    const request = {
+      device: flags.device || rest[0],
+      workflow: loadWorkflowFromFlags(flags),
+      runDoctor: !flags['no-doctor'],
+      requireVerify: Boolean(flags['require-verify']),
+    };
+    if (serverUrl) return remote('/v1/fleet/canary', request);
+    const result = await fleet.runCanary(request);
+    return print(result, !result.ok);
+  }
+  if (cmd === 'rollout') {
+    const request = {
+      canaryId: flags['canary-id'],
+      workflow: loadWorkflowFromFlags(flags),
+      devices: flags.devices ? csv(flags.devices) : null,
+      tag: flags.tag || null,
+      skipCanaryDevice: Boolean(flags['skip-canary']),
+    };
+    if (serverUrl) return remote('/v1/fleet/rollout', request);
+    const out = fleet.rollout(request);
+    const results = await Promise.all(out.jobs.map((job) => fleet.waitForJob(job.jobId, wait)));
+    const ok = results.every((job) => job.state === 'done');
+    return print({ ...out, ok, results }, !ok);
+  }
+  if (cmd === 'pause') {
+    const options = { reason: flags.reason };
+    if (serverUrl) return remote(`${devicePath}/pause`, options);
+    return print({ ok: true, ...fleet.pauseDevice(device, options) });
+  }
+  if (cmd === 'resume') {
+    const options = { action: flags.action || 'retry', confirmUnknown: Boolean(flags['confirm-unknown']) };
+    if (serverUrl) return remote(`${devicePath}/resume`, options);
+    return print({ ok: true, ...fleet.resumeDevice(device, options) });
+  }
+  throw new Error(`Unknown command: ${cmd}`);
 }
 
 main().catch((err) => {
   console.error(JSON.stringify({ ok: false, error: { code: err.code || 'cli_error', message: err.message } }));
-  process.exit(1);
+  process.exitCode = 1;
 });

@@ -1,23 +1,19 @@
 import { CallQueue } from './queue.mjs';
 import { ConfirmationStore } from './confirmations.mjs';
 import { createIfaRunner } from './ifa-runner.mjs';
-import { PauseController } from './pause.mjs';
 import { SomController } from './som-controller.mjs';
 import { FleetManager } from './fleet.mjs';
 import { createCommandFallback } from './fallback.mjs';
 
 export function createAppServices(options, { http = false } = {}) {
-  const runner = options.runner || createIfaRunner(options.ifa);
-  const pauseController = options.pauseController || new PauseController();
-  const queue = options.queue || new CallQueue({ pauseController });
+  const runner = options.runner || options.fleet?.runner || createIfaRunner(options.ifa);
+  const queue = options.fleet?.callQueue || options.queue || options.fleetOptions?.callQueue ||
+    new CallQueue({ pauseController: options.pauseController ?? options.fleetOptions?.pauseController });
+  const { pauseController } = queue;
   const confirmations = options.confirmations || new ConfirmationStore(options.confirmationsOptions);
   const somController =
     options.somController ||
-    new SomController({
-      runner,
-      pauseController,
-      ...(options.somOptions || {}),
-    });
+    new SomController({ runner, ...options.somOptions, pauseController });
   const aiFallback = http ? (options.aiFallback !== undefined ? options.aiFallback : createCommandFallback()) : null;
   const defaultVisionHandler =
     typeof aiFallback === 'function'
@@ -32,18 +28,17 @@ export function createAppServices(options, { http = false } = {}) {
             observation,
             readOnly: false,
           });
-          return fb && fb.ok ? { ok: true, retryStep: fb.retryStep !== false, output: fb.answer } : { ok: false, message: fb?.error?.message };
+          return { ...fb, retryStep: fb?.retryStep !== false, output: fb?.answer };
         }
       : null;
   const fleet =
     options.fleet ||
     new FleetManager({
       runner,
-      callQueue: queue,
-      pauseController,
       somController,
       visionHandler: defaultVisionHandler,
-      ...(options.fleetOptions || {}),
+      ...options.fleetOptions,
+      callQueue: queue,
     });
   return { runner, queue, confirmations, pauseController, somController, fleet, aiFallback };
 }

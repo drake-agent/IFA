@@ -65,16 +65,16 @@ impl Session {
                 self.guard_touched();
                 Ok(())
             }
-            Intent::Typing { screen, submit } => {
-                self.guard_typing(screen).await?;
+            Intent::Typing { reading, submit } => {
+                self.guard_typing(&reading.screen).await?;
                 if submit {
-                    self.guard_submit(screen).await?;
+                    self.guard_submit(&reading.screen).await?;
                 }
-                self.rules_typing(screen, submit).await
+                self.rules_typing(reading, submit).await
             }
-            Intent::Submit { screen } => {
-                self.guard_submit(screen).await?;
-                self.rules_typing(screen, true).await
+            Intent::Submit { reading } => {
+                self.guard_submit(&reading.screen).await?;
+                self.rules_typing(reading, true).await
             }
             Intent::Launch(req) => {
                 if req.url.is_some() {
@@ -118,7 +118,7 @@ impl Session {
         };
         let aimed: Vec<(f64, f64)> = [Some(from), Some(to), second].into_iter().flatten().collect();
         crate::guard::check_numbers(&cfg, &aimed)?;
-        let reading = match self.gesture_reading().await {
+        let reading = match self.input_reading().await {
             Ok(reading) => reading,
             Err(_) => {
                 let recent = self.guard_system_seen.is_some_and(|t| t.elapsed() < Duration::from_secs(30));
@@ -144,14 +144,20 @@ impl Session {
         Ok(Judged::Read(reading))
     }
 
-    /// The reading a gesture is judged on. On a phone with several displays
-    /// a cached reading may be from before a fold or a turn, so it is read
-    /// anew there. With app rules whose selectors need identifiers, it is a
-    /// full reading.
-    async fn gesture_reading(&mut self) -> Res<Reading> {
-        let fresh = if self.several_displays() { Fresh::Force } else { Fresh::MaxAge(reuse()) };
+    /// Read the foreground app and any identifiers its rules might need together.
+    pub(crate) async fn fresh_input_reading(&mut self) -> Res<Reading> {
         let full = self.rules.as_ref().is_ok_and(|r| r.0.iter().any(|r| r.needs_ids()));
-        self.reading(fresh, full, BuildOptions::default()).await
+        self.reading(Fresh::Force, full, BuildOptions::default()).await
+    }
+
+    /// A cached reading can predate a fold, a turn or an app switch.
+    pub(crate) async fn input_reading(&mut self) -> Res<Reading> {
+        let no_rules = self.rules.as_ref().is_ok_and(|rules| rules.is_empty());
+        if self.several_displays() || !no_rules {
+            self.fresh_input_reading().await
+        } else {
+            self.reading(Fresh::MaxAge(reuse()), false, BuildOptions::default()).await
+        }
     }
 
     /// The loaded app rules; rules that failed to compile refuse every
@@ -160,10 +166,14 @@ impl Session {
         self.rules.clone().map_err(|e| cannot_judge(&format!("the [[rules]] in config.toml failed to load: {e}")))
     }
 
-    /// The app rules for the app in front of `screen`.
-    async fn rules_for<'r>(&mut self, rules: &'r Rules, screen: &Screen) -> Res<Applied<'r>> {
-        let app = self.front_app_id(screen).await;
-        rules.for_app(app.as_deref())
+    /// The foreground app's rules must be decidable on the guard's reading.
+    async fn rules_for<'r>(&mut self, rules: &'r Rules, reading: &Reading) -> Res<Applied<'r>> {
+        let app = self.front_app_id(&reading.screen).await;
+        let applied = rules.for_app(app.as_deref())?;
+        if applied.needs_ids() && !reading.full {
+            return Err(cannot_judge("a rule's selector needs identifiers this reading does not have"));
+        }
+        Ok(applied)
     }
 
     /// The bundle id of the app in front. The reading names the app but
@@ -200,19 +210,16 @@ impl Session {
             Judged::Read(reading) => reading,
             Judged::Unreadable => return Err(cannot_judge("a touch on a screen ifa cannot read")),
             Judged::NotRead => {
-                self.gesture_reading().await.map_err(|_| cannot_judge("a touch on a screen ifa cannot read"))?
+                self.input_reading().await.map_err(|_| cannot_judge("a touch on a screen ifa cannot read"))?
             }
         };
         let screen = &reading.screen;
         if !crate::guard::aimed_on(screen, on) {
             return Err(cannot_judge("a touch aimed on a display other than the one checked"));
         }
-        let applied = self.rules_for(&rules, screen).await?;
+        let applied = self.rules_for(&rules, &reading).await?;
         if applied.is_empty() {
             return Ok(());
-        }
-        if applied.needs_ids() && !reading.full {
-            return Err(cannot_judge("a rule's selector needs identifiers this reading does not have"));
         }
         let point = |p: (f64, f64)| screen.panel_point(on, p);
         match gesture {
@@ -229,31 +236,17 @@ impl Session {
         }
     }
 
-    /// The app rules for keys or text typed on `screen` (`submit` when
-    /// Return, Enter or Space goes with them). A selector that needs
-    /// identifiers is judged on a full reading taken now.
-    async fn rules_typing(&mut self, screen: &Screen, submit: bool) -> Res<()> {
+    /// The app rules for keys or text (`submit` when Return, Enter or Space goes with them).
+    async fn rules_typing(&mut self, reading: &Reading, submit: bool) -> Res<()> {
         let rules = self.app_rules()?;
         if rules.is_empty() {
             return Ok(());
         }
-        let applied = self.rules_for(&rules, screen).await?;
+        let applied = self.rules_for(&rules, reading).await?;
         if applied.is_empty() {
             return Ok(());
         }
-        let full;
-        let screen = if applied.needs_ids() {
-            full = self
-                .reading(Fresh::MaxAge(reuse()), true, BuildOptions::default())
-                .await
-                .ok()
-                .filter(|r| r.full)
-                .ok_or_else(|| cannot_judge("a rule's selector needs identifiers the screen does not show"))?;
-            &full.screen
-        } else {
-            screen
-        };
-        if submit { applied.check_submit(screen) } else { applied.check_typing(screen) }
+        if submit { applied.check_submit(&reading.screen) } else { applied.check_typing(&reading.screen) }
     }
 
     /// From here a touch may reach the phone, whether or not it then

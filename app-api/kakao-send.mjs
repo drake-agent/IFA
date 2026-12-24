@@ -12,7 +12,8 @@
  */
 import readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
-import { createIfaRunner } from './lib/ifa-runner.mjs';
+import { createIfaRunner, runCheckedRecipe } from './lib/ifa-runner.mjs';
+import { pausedCall, StandalonePauseController } from './lib/pause.mjs';
 
 function parseArgs(argv) {
   const opts = { room: '', message: '', stage: 'verify', udid: null };
@@ -34,21 +35,21 @@ if (opts.help || !opts.room || !opts.message) {
 }
 
 const runner = createIfaRunner();
+const pauseController = new StandalonePauseController();
 
-console.log(`\n[1/2] 카카오톡 채팅방 확인 중... (stage=${opts.stage}, 아직 보내기 기능은 열지 않습니다)`);
-const prep = await runner.runRecipe(
-  'kakao-send-prepare',
-  { room: opts.room, message: opts.message, stage: opts.stage },
-  { udid: opts.udid },
-);
-
-if (!prep.ok) {
-  console.error('\n[중단] 준비 단계 실패:');
-  console.error(JSON.stringify(prep, null, 2));
-  process.exit(prep.exitCode || 1);
+async function run(action, options) {
+  const { udid, room, message, stage } = opts;
+  const refused = pausedCall(pauseController, udid);
+  const result = refused || await runCheckedRecipe(runner, 'kakao-send-' + action, { room, message, stage, ...options }, { udid });
+  if (!result.ok) {
+    console.error(JSON.stringify(result, null, 2));
+    process.exit(result.exitCode || 1);
+  }
+  return result;
 }
 
-const preview = prep.outputs || {};
+console.log(`\n[1/2] 카카오톡 채팅방 확인 중... (stage=${opts.stage}, 아직 보내기 기능은 열지 않습니다)`);
+const { outputs: preview } = await run('prepare');
 console.log('\n================ 전송 전 확인 ================');
 console.log(`채팅방 (요청): ${opts.room}`);
 console.log(`채팅방 (화면): ${preview.verifiedHeader || '(미확인)'}`);
@@ -68,22 +69,12 @@ rl.close();
 
 if (answer !== 'y' && answer !== 'yes') {
   console.log('\n[취소됨] 메시지를 보내지 않았습니다.');
-  if (opts.stage === 'draft') {
-    await runner.runRecipe(
-      'kakao-send-cancel',
-      { room: opts.room, message: opts.message, clearInput: true },
-      { udid: opts.udid },
-    );
+  if (opts.stage === 'draft' && preview.wroteDraft === true) {
+    await run('cancel', { clearInput: true });
   }
   process.exit(0);
 }
 
 console.log('\n[2/2] 승인 확인됨 — 카카오톡 전송 실행 중...');
-const sent = await runner.runRecipe(
-  'kakao-send-confirm',
-  { confirmed: true, room: opts.room, message: opts.message },
-  { udid: opts.udid },
-);
-
+const sent = await run('confirm', { confirmed: true });
 console.log(JSON.stringify(sent, null, 2));
-process.exit(sent.ok ? 0 : sent.exitCode || 1);

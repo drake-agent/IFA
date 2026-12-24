@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
   appendFileSync,
   existsSync,
+  linkSync,
   mkdirSync,
   readFileSync,
   renameSync,
@@ -40,17 +41,47 @@ export function isPidAlive(pid) {
   }
 }
 
-export function acquireProcessLock(lockPath, stateDir) {
-  const existing = readJsonSafe(lockPath, null);
-  if (existing && existing.pid && existing.pid !== process.pid && isPidAlive(existing.pid)) {
-    throw Object.assign(
-      new Error(
-        `Fleet state at ${stateDir} is already owned by live process PID ${existing.pid}. Use --server to talk to the running server instead of opening a second local FleetManager.`,
-      ),
-      { status: 409, code: 'fleet_state_locked', ownerPid: existing.pid },
-    );
+export function readLiveLock(lockPath) {
+  const lock = readJsonSafe(lockPath, null);
+  return isPidAlive(lock?.pid) ? lock : null;
+}
+
+// Deleting a dead owner's lock is a check and then an unlink, so one process at a time may do it: a slower one would
+// delete the lock a faster one just took. SQLite's file lock ends with its process, so a killed reclaimer blocks nobody.
+function reclaimDeadLock(candidate, lockPath) {
+  const guardPath = `${lockPath}.reclaim`;
+  writeFileSync(guardPath, '', { flag: 'a', mode: 0o600 });
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+  const guard = new DatabaseSync(guardPath);
+  try {
+    guard.exec('PRAGMA busy_timeout = 5000; BEGIN EXCLUSIVE');
+    const existing = readJsonSafe(lockPath, null);
+    if (existing && !isPidAlive(existing.pid)) unlinkSync(lockPath);
+    linkSync(candidate, lockPath);
+  } finally {
+    guard.close();
   }
-  writeJsonAtomic(lockPath, { pid: process.pid, startedAt: new Date().toISOString() });
+}
+
+export function acquireProcessLock(lockPath, stateDir) {
+  // Publish a complete lock without replacing a concurrent writer's claim.
+  const candidate = `${lockPath}.${randomUUID()}.tmp`;
+  const lock = { pid: process.pid, startedAt: new Date().toISOString() };
+  writeFileSync(candidate, JSON.stringify(lock), { mode: 0o600 });
+  try {
+    const existing = readJsonSafe(lockPath, null);
+    if (existing && !isPidAlive(existing.pid)) reclaimDeadLock(candidate, lockPath);
+    else linkSync(candidate, lockPath);
+  } catch (err) {
+    if (err.code !== 'EEXIST') throw err;
+    const ownerPid = readLiveLock(lockPath)?.pid;
+    throw Object.assign(
+      new Error(`Fleet state at ${stateDir} is locked. Use --server to talk to the running server.`),
+      { status: 409, code: 'fleet_state_locked', ownerPid },
+    );
+  } finally {
+    unlinkSync(candidate);
+  }
 }
 
 export function releaseProcessLock(lockPath) {

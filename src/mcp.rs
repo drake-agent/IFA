@@ -442,6 +442,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tool_reply_keeps_each_element_on_one_line_after_decoding() {
+        let text = "App A\n\"App B\"\\\r\n\u{2028}\u{2029}";
+        let element = json!({
+            "id": "e1", "role": "button", "label": text, "value": text, "identifier": text, "hint": text
+        });
+        let reply = tool_reply(json!(1), json!({"ok": true, "elements": [element]}));
+        let result: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let elements = result["elements"].as_array().unwrap();
+        assert_eq!(elements.len(), 1);
+        let row = elements[0].as_str().unwrap();
+        assert_eq!(row.lines().count(), 1);
+        assert!(!row.contains(['\n', '\r', '\u{2028}', '\u{2029}']));
+        let quoted = r#""App A\n\"App B\"\\\r\n\u2028\u2029""#;
+        assert_eq!(row, format!("[e1] button {quoted} value={quoted} #{quoted} hint={quoted}"));
+    }
+
+    #[test]
     fn tool_filter_keeps_canonical_order() {
         assert_eq!(offered(Some("ifa_find,read")), vec!["ifa_read", "ifa_find"]);
         assert_eq!(offered(None).len(), crate::registry::TOOLS.len());
