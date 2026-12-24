@@ -18,12 +18,13 @@ const SUPPORTED_APPS = new Set(['coupang', 'toss', 'kakao']);
 const MAX_BODY_BYTES = 64 * 1024;
 
 function mayHaveSentInput(recipe, result) {
-  const cmd = result.failed_call?.cmd;
-  if (['type', 'key', 'tap', 'submit', 'button', 'swipe', 'pinch'].includes(cmd)) return true;
+  const call = result.failed_call;
+  // An unknown call stops the script, so every earlier call already settled.
+  if (call) return call.outcome !== 'not_sent' &&
+    ['type', 'key', 'tap', 'button', 'swipe', 'pinch'].includes(call.cmd);
   if (recipe !== 'coupang-search' && recipe !== 'coupang-product') return false;
   // Both recipes launch first. IFA counts launch itself as one input.
   if (result.inputs_sent != null) return result.inputs_sent > 1;
-  if (cmd === 'launch') return false;
   // An adapter can report only script_failed when the search field was never found.
   return result.exitCode === 2 || result.error?.code !== 'script_failed';
 }

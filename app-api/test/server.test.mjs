@@ -234,6 +234,9 @@ test('HTTP distinguishes unknown input from launch and read-only scrolling', asy
   for (const [path, fields, pause] of [
     ['coupang/search', { inputs_sent: 1, failed_call: { cmd: 'launch' } }, false],
     ['coupang/search', { inputs_sent: 1 }, false],
+    ['coupang/search', { inputs_sent: 1, failed_call: { cmd: 'tap', outcome: 'not_sent' } }, false],
+    ['coupang/search', { inputs_sent: 4, failed_call: { cmd: 'scroll', outcome: 'unknown' } }, false],
+    ['coupang/orders', { inputs_sent: 1, failed_call: { cmd: 'tap', outcome: 'not_sent' } }, false],
     ['toss/accounts', { inputs_sent: 3, failed_call: { cmd: 'scroll' } }, false],
     ['coupang/search', {}, true],
     ['coupang/product-details', { inputs_sent: 3 }, true],
@@ -249,6 +252,10 @@ test('HTTP distinguishes unknown input from launch and read-only scrolling', asy
       srv.pauseController.resume();
     }
   }
+  failure = { inputs_sent: 1, failed_call: { cmd: 'tap', outcome: 'not_sent' }, error: { code: 'guarded_action' } };
+  const guarded = await postJson(srv.baseUrl + '/v1/apps/toss/accounts', {});
+  assert.equal(guarded.status, 409);
+  assert.equal(srv.pauseController.status().paused, false);
 });
 
 test('read-only AI fallback recovers from real IFA outcome=unknown script_failed, and /ask blocks send/reply & bad schema', async () => {
