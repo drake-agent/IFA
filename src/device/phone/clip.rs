@@ -95,9 +95,7 @@ fn into_clip(seen: Seen, bytes: Option<Vec<u8>>) -> Clip {
     }
 }
 
-/// What the clipboard holds, as far as it may be known.
-pub async fn peek(tunnel: &Tunnel) -> Clip {
-    let Ok(mut board) = connect(tunnel).await else { return Clip::Unknown };
+async fn peek_on(board: &mut Board) -> Clip {
     let Ok(snapshot) = within(LIMIT, board.get_with_policy(GENERAL_PASTEBOARD, DataInclusionPolicy::AllPromised)).await
     else {
         return Clip::Unknown;
@@ -113,9 +111,7 @@ pub async fn peek(tunnel: &Tunnel) -> Clip {
     into_clip(seen, bytes)
 }
 
-/// Put text or an image on the clipboard (empty text for anything else).
-pub async fn set(tunnel: &Tunnel, clip: &Clip) -> Result<(), String> {
-    let mut board = connect(tunnel).await.map_err(|e| format!("set clipboard: {e}"))?;
+async fn write_on(board: &mut Board, clip: &Clip) -> crate::reply::Res<()> {
     let result = match clip {
         Clip::Image { kind, bytes } => {
             tokio::time::timeout(LIMIT, board.set_image(bytes, kind, GENERAL_PASTEBOARD)).await
@@ -123,11 +119,52 @@ pub async fn set(tunnel: &Tunnel, clip: &Clip) -> Result<(), String> {
         Clip::Text(s) => tokio::time::timeout(LIMIT, board.set_text(s, GENERAL_PASTEBOARD)).await,
         _ => tokio::time::timeout(LIMIT, board.set_text("", GENERAL_PASTEBOARD)).await,
     };
+    // Once the write RPC is dispatched, an error or timeout may still have mutated the clipboard.
     match result {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(format!("set clipboard: {e}")),
-        Err(_) => Err("set clipboard: no answer".into()),
+        Ok(Err(e)) => Err(crate::reply::Fail::unknown(crate::codes::CLIPBOARD_FAILED, format!("set clipboard: {e}"))),
+        Err(_) => Err(crate::reply::Fail::unknown(crate::codes::CLIPBOARD_FAILED, "set clipboard: no answer")),
     }
+}
+
+/// What the clipboard holds, as far as it may be known.
+pub async fn peek(tunnel: &Tunnel) -> Clip {
+    let Ok(mut board) = connect(tunnel).await else { return Clip::Unknown };
+    peek_on(&mut board).await
+}
+
+/// Put text or an image on the clipboard, checking `before_write` after connecting
+/// and right before the write leaves.
+pub async fn set(
+    tunnel: &Tunnel,
+    clip: &Clip,
+    before_write: &(dyn Fn() -> crate::reply::Res<()> + Sync),
+) -> crate::reply::Res<()> {
+    let mut board = connect(tunnel)
+        .await
+        .map_err(|e| crate::reply::Fail::not_sent(crate::codes::CLIPBOARD_FAILED, format!("set clipboard: {e}")))?;
+    before_write()?;
+    write_on(&mut board, clip).await
+}
+
+/// Restore `saved` on a single pasteboard connection only while unpaused and the
+/// clipboard still holds `expected_typed`.
+pub async fn restore_if_unchanged(
+    tunnel: &Tunnel,
+    expected_typed: &str,
+    saved: &Clip,
+    before_write: &(dyn Fn() -> crate::reply::Res<()> + Sync),
+) -> crate::reply::Res<bool> {
+    before_write()?;
+    let mut board = connect(tunnel)
+        .await
+        .map_err(|e| crate::reply::Fail::not_sent(crate::codes::CLIPBOARD_FAILED, format!("set clipboard: {e}")))?;
+    before_write()?;
+    if peek_on(&mut board).await != Clip::Text(expected_typed.to_string()) {
+        return Ok(false);
+    }
+    before_write()?;
+    write_on(&mut board, saved).await.map(|()| true)
 }
 
 #[cfg(test)]

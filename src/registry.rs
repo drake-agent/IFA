@@ -318,10 +318,62 @@ pub fn script_handler(name: &str) -> Option<Handler> {
     }
 }
 
-/// Run a phone command; its outcome is settled on the input it sent.
-pub async fn on_phone(ctx: &mut Ctx, handler: Handler, args: Value) -> Res<Fields> {
+fn is_zero_count(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::Number(n)) => n.as_u64() == Some(0),
+        Some(Value::String(s)) => s.trim().parse::<u64>().ok() == Some(0),
+        _ => false,
+    }
+}
+
+/// Whether `cmd` with `args` can send device input.
+/// `read_list` with `max_scrolls == 0` only reads the current screen and sends no input.
+pub(crate) fn command_sends_input(cmd: &str, args: &Value) -> bool {
+    if cmd == "read_list" && is_zero_count(args.get("max_scrolls")) {
+        return false;
+    }
+    input_of(cmd) != Input::No
+}
+
+pub(crate) fn map_sends_input(cmd: &str, args: &serde_json::Map<String, Value>) -> bool {
+    if cmd == "read_list" && is_zero_count(args.get("max_scrolls")) {
+        return false;
+    }
+    input_of(cmd) != Input::No
+}
+
+/// Run a phone command; for input commands, enforce human-takeover pause both
+/// before and after the handler runs, and settle the outcome on real inputs sent.
+pub async fn on_phone(ctx: &mut Ctx, cmd: &str, handler: Handler, args: Value) -> Res<Fields> {
+    let enforces_pause = command_sends_input(cmd, &args) || cmd == "dnd" || cmd == "doctor";
+    if enforces_pause {
+        ctx.session.check_pause()?;
+    }
     let before = ctx.session.inputs();
     let result = handler(ctx, args).await;
+    if enforces_pause && let Err(f) = ctx.session.check_pause() {
+        let mut merged = match result {
+            Err(existing) if existing.code == crate::codes::PAUSED_FOR_HUMAN => existing,
+            Err(existing) => {
+                let mut m = f;
+                if let Some(cr) = existing.extra.get("clipboard_restored") {
+                    m = m.with("clipboard_restored", cr.clone());
+                }
+                m
+            }
+            Ok(fields) => {
+                let mut m = f;
+                if let Some(cr) = fields.get("clipboard_restored") {
+                    m = m.with("clipboard_restored", cr.clone());
+                }
+                m
+            }
+        };
+        if ctx.session.clipboard_unrestored() {
+            merged = merged.with("clipboard_restored", false);
+        }
+        return ctx.session.settle(before, Err(merged));
+    }
     ctx.session.settle(before, result)
 }
 
@@ -329,7 +381,7 @@ pub async fn on_phone(ctx: &mut Ctx, handler: Handler, args: Value) -> Res<Field
 /// run by its script handler.
 pub async fn script_call(ctx: &mut Ctx, cmd: &str, args: Value) -> Res<Fields> {
     let r = match script_handler(cmd) {
-        Some(handler) => on_phone(ctx, handler, args).await,
+        Some(handler) => on_phone(ctx, cmd, handler, args).await,
         None => Err(crate::reply::Fail::invalid(format!("unknown command `{cmd}`"))),
     };
     // A call may have reconnected: end at once what ran on the dropped

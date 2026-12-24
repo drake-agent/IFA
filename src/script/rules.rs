@@ -68,9 +68,12 @@ impl RunState {
     }
 
     /// A call was cut off at the time limit.
-    async fn cut_off(&mut self, cmd: &str, calls: &mut dyn Calls) -> Reply {
-        if input_of(cmd) != Input::No {
+    async fn cut_off(&mut self, cmd: &str, inputs_before: Option<u64>, calls: &mut dyn Calls) -> Reply {
+        let sent =
+            inputs_before.zip(calls.session_inputs()).map(|(a, b)| b > a).unwrap_or_else(|| input_of(cmd) != Input::No);
+        if sent {
             self.inputs_sent += 1;
+            calls.note_run_inputs(self.inputs_sent);
         }
         self.time_up();
         calls.reset(&format!("the script ran out of time during `{cmd}`")).await;
@@ -88,22 +91,46 @@ impl RunState {
             _ => Map::new(),
         };
         let hint = args.remove("hint").and_then(|h| h.as_str().map(str::to_string));
+        let inputs_before = calls.session_inputs();
         let result = match self.before(cmd, &args, calls).await {
-            Timed::TimeUp => return self.cut_off(cmd, calls).await,
+            Timed::TimeUp => return self.cut_off(cmd, inputs_before, calls).await,
             Timed::Done(Some(refused)) => refused,
             Timed::Done(None) => {
                 let action = args.get("action").and_then(Value::as_str).map(str::to_string);
                 match self.timed(calls.call(cmd, Value::Object(args))).await {
-                    Timed::TimeUp => return self.cut_off(cmd, calls).await,
-                    Timed::Done(v) => self.after(cmd, action.as_deref(), v),
+                    Timed::TimeUp => return self.cut_off(cmd, inputs_before, calls).await,
+                    Timed::Done(v) => {
+                        let sent_on_session = inputs_before.zip(calls.session_inputs()).map(|(a, b)| b > a);
+                        let v = self.after(cmd, action.as_deref(), v, sent_on_session);
+                        calls.note_run_inputs(self.inputs_sent);
+                        v
+                    }
                 }
             }
         };
+        if self.inputs_sent > 0
+            && result.pointer("/error/code").and_then(Value::as_str) != Some(crate::codes::PAUSED_FOR_HUMAN)
+            && let Err(f) = calls.check_pause()
+        {
+            let mut f = f.after_input();
+            if let Some(cr) = result.get("clipboard_restored") {
+                f = f.with("clipboard_restored", cr.clone());
+            } else if calls.clipboard_unrestored() {
+                f = f.with("clipboard_restored", false);
+            }
+            return self.answer(cmd, f.to_json(0), hint);
+        }
         self.answer(cmd, result, hint)
     }
 
     /// Refusals checked before the call is sent; `Some` holds the failure.
     async fn before(&mut self, cmd: &str, args: &Map<String, Value>, calls: &mut dyn Calls) -> Timed<Option<Value>> {
+        let sends = crate::registry::map_sends_input(cmd, args);
+        if (sends || self.inputs_sent > 0)
+            && let Err(f) = calls.check_pause()
+        {
+            return Timed::Done(Some(if self.inputs_sent > 0 { f.after_input() } else { f }.to_json(0)));
+        }
         if cmd == "syslog"
             && let Err(f) = crate::syslog::args::refuse_script_output(args)
         {
@@ -118,19 +145,28 @@ impl RunState {
         };
         match self.timed(calls.front_apps()).await {
             Timed::TimeUp => Timed::TimeUp,
-            Timed::Done(Err(envelope)) => Timed::Done(Some(envelope)),
-            Timed::Done(Ok((pids, names, summary))) => {
-                if pids.contains(&pid) {
-                    Timed::Done(None)
-                } else {
-                    Timed::Done(Some(unexpected_app(&names, summary).to_json(0)))
+            Timed::Done(res) => {
+                if (sends || self.inputs_sent > 0)
+                    && let Err(f) = calls.check_pause()
+                {
+                    return Timed::Done(Some(if self.inputs_sent > 0 { f.after_input() } else { f }.to_json(0)));
+                }
+                match res {
+                    Err(envelope) => Timed::Done(Some(envelope)),
+                    Ok((pids, names, summary)) => {
+                        if pids.contains(&pid) {
+                            Timed::Done(None)
+                        } else {
+                            Timed::Done(Some(unexpected_app(&names, summary).to_json(0)))
+                        }
+                    }
                 }
             }
         }
     }
 
     /// Bookkeeping on the answer: launch must land, recording, inputs.
-    fn after(&mut self, cmd: &str, action: Option<&str>, mut v: Value) -> Value {
+    fn after(&mut self, cmd: &str, action: Option<&str>, mut v: Value, sent_on_session: Option<bool>) -> Value {
         let ok = v.get("ok") == Some(&Value::Bool(true));
         if cmd == "launch" && ok {
             if v.get("foreground") == Some(&Value::Bool(true)) {
@@ -156,7 +192,7 @@ impl RunState {
                 _ => {}
             }
         }
-        if counts_as_input(input_of(cmd), &v) {
+        if sent_on_session.unwrap_or_else(|| counts_as_input(input_of(cmd), &v)) {
             self.inputs_sent += 1;
         }
         v
@@ -174,7 +210,9 @@ impl RunState {
             if let Some(s) = v.get("screen_summary").filter(|s| !s.is_null()) {
                 self.last_summary = Some(s.clone());
             }
-            if v.get("outcome").and_then(Value::as_str) == Some("unknown") {
+            let outcome_unknown = v.get("outcome").and_then(Value::as_str) == Some("unknown");
+            let paused = v.pointer("/error/code").and_then(Value::as_str) == Some(crate::codes::PAUSED_FOR_HUMAN);
+            if outcome_unknown || paused {
                 self.stopped = Some((cmd.to_string(), v));
                 self.halt();
                 return Reply::Stop;
@@ -188,15 +226,19 @@ fn counts_as_input(input: Input, v: &Value) -> bool {
     if input == Input::No {
         return false;
     }
+    let zero_scrolls = v.get("scrolls").and_then(Value::as_u64) == Some(0);
     if v.get("ok") == Some(&Value::Bool(true)) {
-        return true;
+        return !zero_scrolls;
     }
     let outcome = v.get("outcome").and_then(Value::as_str);
     if matches!(outcome, Some("done") | Some("unknown")) {
         return true;
     }
     let code = v.pointer("/error/code").and_then(Value::as_str);
-    input == Input::SendsEvenFailing && code != Some(crate::codes::INVALID_ARGUMENT)
+    input == Input::SendsEvenFailing
+        && !zero_scrolls
+        && code != Some(crate::codes::INVALID_ARGUMENT)
+        && code != Some(crate::codes::PAUSED_FOR_HUMAN)
 }
 
 pub(crate) fn unexpected_app(names: &[String], summary: Value) -> Fail {

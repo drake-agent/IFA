@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { phoneKey, runnerSucceeded } from './ifa-runner.mjs';
+import { outcomeOf, phoneKey, runnerSucceeded } from './ifa-runner.mjs';
 import { computeWorkflowHash, normalizeWorkflow } from './fleet-workflow.mjs';
 import { pausedCall } from './pause.mjs';
 import { LIMITS } from './settings.mjs';
@@ -22,10 +22,79 @@ export async function runCanary({ device, workflow, runDoctor = true, requireVer
   let doctorResult = null;
   if (runDoctor && this.runner && typeof this.runner.doctor === 'function') {
     // This doctor sends a test touch, so it takes the phone's turn and respects a pause like a step.
-    doctorResult = await this.callQueue.runExclusive(dev.udid, () => {
+    doctorResult = await this.callQueue.runExclusive(dev.udid, async () => {
       const refused = pausedCall(this.pauseController, dev.udid);
       if (refused) return { ok: false, error: refused.error };
-      return this.runner.doctor({ udid: dev.udid, noTouchTest: false });
+      if (!this._saveState()) {
+        return {
+          ok: false,
+          error: {
+            code: this.lastSaveError?.code || 'fleet_state_unwritable',
+            message: this.lastSaveError?.message || 'Cannot persist Fleet state before running canary doctor',
+          },
+        };
+      }
+      const refusedAfterSave = pausedCall(this.pauseController, dev.udid);
+      if (refusedAfterSave) return { ok: false, error: refusedAfterSave.error };
+      this.pauseController.clearPersistError(dev.udid);
+      let res;
+      try {
+        res = await this.runner.doctor({ udid: dev.udid, noTouchTest: false });
+      } catch (err) {
+        if (outcomeOf(err) === 'unknown') {
+          this.pauseController.pinUnknownOutcome(
+            dev.udid,
+            'Canary doctor input could not be verified. Check the phone before resuming.',
+            { preserveReason: err?.code === 'paused_for_human' },
+          );
+          const persistErr = this.pauseController.persistError(dev.udid);
+          return {
+            ok: false,
+            error: {
+              code: err?.code || 'doctor_failed',
+              message: err?.message || String(err),
+              outcome: 'unknown',
+              ...(persistErr
+                ? {
+                    pause_persisted: false,
+                    pause_persist_error: {
+                      code: persistErr.code || 'fleet_state_unwritable',
+                      message: persistErr.message || String(persistErr),
+                    },
+                  }
+                : {}),
+            },
+          };
+        }
+        throw err;
+      }
+      if (outcomeOf(res) === 'unknown') {
+        this.pauseController.pinUnknownOutcome(
+          dev.udid,
+          'Canary doctor input could not be verified. Check the phone before resuming.',
+          { preserveReason: res?.error?.code === 'paused_for_human' },
+        );
+        const persistErr = this.pauseController.persistError(dev.udid);
+        if (persistErr) {
+          const detail = {
+            code: persistErr.code || 'fleet_state_unwritable',
+            message: persistErr.message || String(persistErr),
+          };
+          return {
+            ...res,
+            ok: false,
+            error: {
+              code: 'doctor_failed',
+              message: detail.message,
+              ...res?.error,
+              outcome: 'unknown',
+              pause_persisted: false,
+              pause_persist_error: detail,
+            },
+          };
+        }
+      }
+      return res;
     });
     if (!runnerSucceeded(doctorResult) || doctorResult.ready === false) {
       this._log(dev.udid, 'canary_failed', { stage: 'doctor', workflow: normalized.name });
@@ -67,7 +136,18 @@ export async function runCanary({ device, workflow, runDoctor = true, requireVer
     passedAt: new Date().toISOString(),
   };
   this.canaries.set(canary.canaryId, canary);
-  this._saveState();
+  if (!this._saveState()) {
+    this.canaries.delete(canary.canaryId);
+    return {
+      ok: false,
+      stage: 'canary',
+      job: finalJob,
+      error: {
+        code: this.lastSaveError?.code || 'fleet_state_unwritable',
+        message: this.lastSaveError?.message || 'Could not persist canary receipt',
+      },
+    };
+  }
   this._log(dev.udid, 'canary_passed', { canaryId: canary.canaryId, workflowHash });
 
   return { ok: true, canary, job: finalJob };

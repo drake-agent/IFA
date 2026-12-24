@@ -395,7 +395,7 @@ pub async fn run(ctx: &mut Ctx, args: Value) -> Res<Fields> {
     let mut facts = LockFacts { locked, ddi_ok, launch: None, reading: None };
     let mut screen = None;
     if locked != Some(true) && ddi_ok {
-        let seen = settings_facts(ctx).await;
+        let seen = settings_facts(ctx).await?;
         facts.launch = seen.launch;
         facts.reading = seen.reading;
         screen = seen.screen;
@@ -407,7 +407,7 @@ pub async fn run(ctx: &mut Ctx, args: Value) -> Res<Fields> {
         let touch = if no_touch {
             Check::new("touch_input", true, Status::Skipped).detail("--no-touch-test")
         } else if let (true, Some(s)) = (tree_ok, &screen) {
-            touch_test(ctx, s, ko).await
+            touch_test(ctx, s, ko).await?
         } else {
             Check::new("touch_input", true, Status::Skipped).detail("no accessibility tree")
         };

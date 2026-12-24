@@ -52,4 +52,38 @@ impl crate::script::Calls for DaemonCalls<'_> {
             ctx.after_reset().await;
         }
     }
+
+    fn check_pause(&self) -> crate::reply::Res<()> {
+        match &self.state.ctx {
+            Some(ctx) => ctx.session.check_pause(),
+            None => super::pause_watch(
+                self.daemon,
+                self.state.request_pause.as_ref(),
+                self.state.unknown_hold.as_ref(),
+                self.state.in_flight_hold.as_ref(),
+                self.state.request_default_scope,
+            )
+            .map_or(Ok(()), |w| w.check()),
+        }
+    }
+
+    fn session_inputs(&self) -> Option<u64> {
+        Some(self.state.ctx.as_ref().map_or(0, |ctx| ctx.session.inputs()))
+    }
+
+    fn begin_run(&mut self) {
+        if let Some(ctx) = self.state.ctx.as_mut() {
+            ctx.session.clear_request_state();
+        }
+    }
+
+    fn clipboard_unrestored(&self) -> bool {
+        self.state.ctx.as_ref().is_some_and(|ctx| ctx.session.clipboard_unrestored())
+    }
+
+    fn note_run_inputs(&mut self, count: u64) {
+        if let Some(ctx) = self.state.ctx.as_mut() {
+            ctx.session.note_run_inputs(count);
+        }
+    }
 }

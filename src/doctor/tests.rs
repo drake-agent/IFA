@@ -224,3 +224,79 @@ fn the_app_rules_check_lists_and_warns() {
     );
     assert!(human.contains("app_rules") && human.contains("read-only"), "{human}");
 }
+
+#[tokio::test]
+async fn touch_test_propagates_unknown_and_mid_test_pause() {
+    use std::sync::Arc;
+
+    use crate::codes;
+    use crate::config::Config;
+    use crate::device::fake::Fake;
+    use crate::device::pause::PauseWatch;
+    use crate::device::session::Session;
+    use crate::model::tree::{AppInfo, Element, Rect, Screen};
+    use crate::reply::Outcome;
+
+    let screen = |label: &str| Screen {
+        width: 390.0,
+        height: 844.0,
+        apps: vec![AppInfo { pid: 1, name: Some("Settings".into()), bundle_id: Some("com.apple.Preferences".into()) }],
+        elements: vec![
+            Element {
+                role: "StaticText".into(),
+                label: Some(label.into()),
+                frame: Some(Rect { x: 20.0, y: 120.0, w: 200.0, h: 30.0 }),
+                ..Default::default()
+            },
+            Element {
+                role: "Button".into(),
+                label: Some("General".into()),
+                frame: Some(Rect { x: 20.0, y: 180.0, w: 200.0, h: 44.0 }),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    // 1. Lost touch response (Outcome::Unknown) must propagate as Err(Unknown), never Ok(Fail).
+    let fake = Fake::new();
+    let s0 = screen("Top");
+    fake.with(|s| {
+        s.current = Some(s0.clone());
+        s.fail_gesture = Some(Fail::unknown(codes::INPUT_FAILED, "lost touch response"));
+    });
+    let cfg = Arc::new(Config::default());
+    let mut ctx = Ctx::new("PHONE-DOC".into(), cfg.clone(), Session::new(fake.link(), cfg.clone()));
+    let err = touch_test(&mut ctx, &s0, false).await.unwrap_err();
+    assert_eq!(err.outcome, Outcome::Unknown);
+
+    // 2. Global pause written right after first scroll must abort second scroll with paused_for_human + Unknown.
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("state.json");
+    std::fs::write(&state_path, r#"{"paused":{}}"#).unwrap();
+
+    let fake2 = Fake::new();
+    let s1 = screen("Scrolled");
+    fake2.with(|s| {
+        s.current = Some(s0.clone());
+        s.on_input.push_back(Some(s1));
+        s.read_cost = Duration::from_millis(80);
+    });
+    let mut session2 = Session::new(fake2.link(), cfg.clone());
+    session2.set_pause(Some(PauseWatch::new("PHONE-DOC", vec![state_path.clone()])));
+    let mut ctx2 = Ctx::new("PHONE-DOC".into(), cfg, session2);
+
+    let writer_path = state_path.clone();
+    let watch_fake = fake2.clone();
+    let writer = tokio::spawn(async move {
+        while watch_fake.with(|s| s.gestures.is_empty()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        std::fs::write(&writer_path, r#"{"paused":{"default":{"paused":true,"reason":"Human takeover"}}}"#).unwrap();
+    });
+    let err2 = touch_test(&mut ctx2, &s0, false).await.unwrap_err();
+    writer.await.unwrap();
+    assert_eq!(err2.code, codes::PAUSED_FOR_HUMAN);
+    assert_eq!(err2.outcome, Outcome::Unknown);
+    assert_eq!(fake2.with(|s| s.gestures.len()), 1, "second scroll must not run after pause");
+}

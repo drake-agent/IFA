@@ -12,7 +12,7 @@
  */
 import readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
-import { createIfaRunner, runCheckedRecipe } from './lib/ifa-runner.mjs';
+import { createIfaRunner, outcomeOf, runCheckedRecipe } from './lib/ifa-runner.mjs';
 import { pausedCall, StandalonePauseController } from './lib/pause.mjs';
 
 function parseArgs(argv) {
@@ -39,8 +39,35 @@ const pauseController = new StandalonePauseController();
 
 async function run(action, options) {
   const { udid, room, message, stage } = opts;
-  const refused = pausedCall(pauseController, udid);
-  const result = refused || await runCheckedRecipe(runner, 'kakao-send-' + action, { room, message, stage, ...options }, { udid });
+  const result = await pauseController.withWriteLock(udid, async () => {
+    const refused = pausedCall(pauseController, udid);
+    if (refused) return refused;
+    const res = await runCheckedRecipe(runner, 'kakao-send-' + action, { room, message, stage, ...options }, { udid });
+    const pausedNow = action === 'confirm' && res.ok ? pauseController.activePause(udid) : null;
+    if (pausedNow) {
+      pauseController.pinUnknownOutcome(
+        udid,
+        'A KakaoTalk send could not be verified. Check the phone before resuming.',
+        { preserveReason: true },
+      );
+      return {
+        ok: false,
+        exitCode: 2,
+        outcome: 'unknown',
+        error: { code: 'paused_for_human', message: pausedNow.reason, outcome: 'unknown' },
+      };
+    }
+    const isUnknown = outcomeOf(res) === 'unknown' || (action === 'confirm' && res.ok && res.outputs?.sent !== true);
+    if (isUnknown) {
+      const isPaused = res.error?.code === 'paused_for_human' || res.reason?.code === 'paused_for_human';
+      pauseController.pinUnknownOutcome(
+        udid,
+        `KakaoTalk ${action} could not be verified. Check the phone before resuming.`,
+        { preserveReason: isPaused },
+      );
+    }
+    return res;
+  });
   if (!result.ok) {
     console.error(JSON.stringify(result, null, 2));
     process.exit(result.exitCode || 1);

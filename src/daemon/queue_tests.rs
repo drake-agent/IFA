@@ -56,7 +56,14 @@ fn daemon_with(dir: &Path, fake: &Fake, tune: impl FnOnce(&mut Daemon)) -> Arc<D
         "s".into(),
         config,
         Endpoint::in_dir(dir, "FAKE"),
-        State { ctx: Some(ctx), recovered: Vec::new() },
+        State {
+            ctx: Some(ctx),
+            recovered: Vec::new(),
+            request_pause: None,
+            request_default_scope: false,
+            unknown_hold: None,
+            in_flight_hold: None,
+        },
     );
     d.extra = EXTRA;
     tune(&mut d);
@@ -69,7 +76,7 @@ fn daemon_with(dir: &Path, fake: &Fake, tune: impl FnOnce(&mut Daemon)) -> Arc<D
 }
 
 fn opts() -> Opts {
-    Opts { stamp: "s".into(), spawn: false }
+    Opts { stamp: "s".into(), spawn: false, pause_file: None, default_scope: false }
 }
 
 fn stops(d: &Daemon) -> Vec<u64> {
@@ -470,4 +477,515 @@ async fn housekeeping_that_finds_the_session_busy_runs_soon_after() {
     drop(held);
     tokio::time::timeout(TICK / 5, keeping).await.expect("the busy tick was lost").unwrap();
     assert!(!d.ep.sock.exists(), "the idle daemon left its socket");
+}
+
+#[tokio::test]
+async fn daemon_enforces_both_its_own_and_request_pause_files() {
+    use tokio::io::AsyncWriteExt;
+
+    let dir = short_dir();
+    let daemon_state = dir.path().join("daemon-state.json");
+    let req_state = dir.path().join("req-state.json");
+    let fake = Fake::showing(screen(
+        "Notes",
+        402.0,
+        874.0,
+        vec![crate::device::fake::el("ok", "button", Some("OK"), (100.0, 400.0, 200.0, 60.0))],
+    ));
+    let d = daemon_with(dir.path(), &fake, |d| {
+        d.pause_file = Some(daemon_state.clone());
+    });
+
+    async fn send_tap(sock: &Path, pause_file: Option<&Path>) -> Value {
+        let mut s = tokio::net::UnixStream::connect(sock).await.unwrap();
+        let mut req = json!({"build": "s", "cmd": "tap", "args": {"target": "OK"}});
+        if let Some(p) = pause_file {
+            req["pause_file"] = json!(p);
+        }
+        let mut line = req.to_string();
+        line.push('\n');
+        s.write_all(line.as_bytes()).await.unwrap();
+        let mut r = tokio::io::BufReader::new(s);
+        let mut buf = String::new();
+        loop {
+            buf.clear();
+            let n = r.read_line(&mut buf).await.unwrap();
+            assert!(n > 0);
+            let v: Value = serde_json::from_str(buf.trim()).unwrap();
+            if v.get("ok").is_some() {
+                return v;
+            }
+        }
+    }
+
+    // Request's pause_file pauses the phone on an already-running daemon.
+    std::fs::write(&req_state, r#"{"version":1,"paused":{"fake":{"paused":true,"reason":"req pause"}}}"#).unwrap();
+    let r1 = send_tap(&d.ep.sock, Some(&req_state)).await;
+    assert_eq!(r1["ok"], false);
+    assert_eq!(r1["error"]["code"], crate::codes::PAUSED_FOR_HUMAN);
+    assert_eq!(r1["outcome"], "not_sent");
+
+    // A client passing an unpaused pause_file cannot weaken the daemon's own pause_file.
+    std::fs::write(&req_state, r#"{"version":1,"paused":{}}"#).unwrap();
+    std::fs::write(&daemon_state, r#"{"version":1,"paused":{"fake":{"paused":true,"reason":"daemon pause"}}}"#)
+        .unwrap();
+    let r2 = send_tap(&d.ep.sock, Some(&req_state)).await;
+    assert_eq!(r2["ok"], false);
+    assert_eq!(r2["error"]["code"], crate::codes::PAUSED_FOR_HUMAN);
+    assert_eq!(fake.with(|s| s.gestures.len()), 0);
+
+    // request_at forwards its pause_file (as client::request does for default fleet_state_file).
+    std::fs::write(&daemon_state, r#"{"version":1,"paused":{}}"#).unwrap();
+    std::fs::write(&req_state, r#"{"version":1,"paused":{"fake":{"paused":true,"reason":"default path pause"}}}"#)
+        .unwrap();
+    let r3 = request_at(
+        &d.ep,
+        "tap",
+        json!({"target": "OK"}),
+        &Opts { stamp: "s".into(), spawn: false, pause_file: Some(req_state.clone()), default_scope: false },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r3["ok"], false);
+    assert_eq!(r3["error"]["code"], crate::codes::PAUSED_FOR_HUMAN);
+    assert_eq!(fake.with(|s| s.gestures.len()), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn daemon_budget_timeout_preserves_pause_error_and_inputs_sent() {
+    let dir = short_dir();
+    let req_state = dir.path().join("req-state.json");
+    let fake = Fake::showing(screen(
+        "Notes",
+        402.0,
+        874.0,
+        vec![crate::device::fake::el("ok", "button", Some("OK"), (100.0, 400.0, 200.0, 60.0))],
+    ));
+    let d = daemon_at(dir.path(), &fake, &[("batch", Duration::from_secs(1))], None);
+    let ep = d.ep.clone();
+
+    let fake_watch = fake.clone();
+    let sf = req_state.clone();
+    let pauser = tokio::spawn(async move {
+        while fake_watch.with(|s| s.gestures.is_empty()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        std::fs::write(&sf, r#"{"version":1,"paused":{"fake":{"udid":"FAKE","paused":true,"reason":"during sleep"}}}"#)
+            .unwrap();
+    });
+
+    let res = request_at(
+        &ep,
+        "batch",
+        json!({"steps": [{"tap": "OK"}, {"sleep": 3000}]}),
+        &Opts { stamp: "s".into(), spawn: false, pause_file: Some(req_state.clone()), default_scope: false },
+    )
+    .await
+    .unwrap();
+    pauser.await.unwrap();
+    assert_eq!(res["ok"], false, "{res}");
+    assert_eq!(res["error"]["code"], crate::codes::PAUSED_FOR_HUMAN, "{res}");
+    assert_eq!(res["reason"]["code"], crate::codes::PAUSED_FOR_HUMAN, "{res}");
+    assert_eq!(res["outcome"], "unknown", "{res}");
+    assert_eq!(res["inputs_sent"], 1, "{res}");
+
+    // P1-21: a multi-tap single step counts as 1 input step on daemon budget timeout, matching non-timeout batch exit.
+    std::fs::write(&req_state, r#"{"version":1,"paused":{},"resumed":{"fake":"resume-subtest-2"}}"#).unwrap();
+    let before_g = fake.with(|s| s.gestures.len());
+    let fake_watch2 = fake.clone();
+    let sf2 = req_state.clone();
+    let pauser2 = tokio::spawn(async move {
+        while fake_watch2.with(|s| s.gestures.len() < before_g + 2) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        std::fs::write(&sf2, r#"{"version":1,"paused":{"fake":{"udid":"FAKE","paused":true,"reason":"after 2-tap"}}}"#)
+            .unwrap();
+    });
+    let res2 = request_at(
+        &ep,
+        "batch",
+        json!({"steps": [{"tap": ["OK", "OK"]}, {"sleep": 3000}]}),
+        &Opts { stamp: "s".into(), spawn: false, pause_file: Some(req_state.clone()), default_scope: false },
+    )
+    .await
+    .unwrap();
+    pauser2.await.unwrap();
+    assert_eq!(res2["ok"], false, "{res2}");
+    assert_eq!(res2["error"]["code"], crate::codes::PAUSED_FOR_HUMAN, "{res2}");
+    assert_eq!(res2["outcome"], "unknown", "{res2}");
+    assert_eq!(res2["inputs_sent"], 1, "multi-tap single batch step must count as 1 on daemon timeout: {res2}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn daemon_unknown_outcome_blocks_queued_client_until_pause_file_updates() {
+    let dir = short_dir();
+    let state = dir.path().join("state.json");
+    std::fs::write(&state, r#"{"version":1,"paused":{}}"#).unwrap();
+    let fake = Fake::showing(screen(
+        "Notes",
+        402.0,
+        874.0,
+        vec![crate::device::fake::el("ok", "button", Some("OK"), (100.0, 400.0, 200.0, 60.0))],
+    ));
+    fake.with(|s| s.fail_gesture = Some(Fail::unknown(crate::codes::INPUT_FAILED, "link lost")));
+    let d = daemon_with(dir.path(), &fake, |d| d.pause_file = Some(state.clone()));
+    let ep = d.ep.clone();
+    let o = Opts { pause_file: Some(state.clone()), ..opts() };
+    let first =
+        tokio::spawn(
+            async move { request_at(&ep, "script", json!({"code": "sleep(150); tap('OK')"}), &o).await.unwrap() },
+        );
+    let until = Instant::now() + Duration::from_secs(3);
+    while d.session.running().borrow().is_none() {
+        assert!(Instant::now() < until);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let second = request_at(&d.ep, "key", json!({"key": "a"}), &Opts { pause_file: Some(state.clone()), ..opts() })
+        .await
+        .unwrap();
+    let first = first.await.unwrap();
+    assert_eq!(first["failed_call"]["outcome"], "unknown", "{first}");
+    assert_eq!(first["inputs_sent"], 1, "{first}");
+    assert_eq!(second["ok"], false, "{second}");
+    assert_eq!(second["error"]["code"], crate::codes::PAUSED_FOR_HUMAN, "{second}");
+    assert_eq!(fake.with(|s| s.key_presses.len()), 0);
+    // Read-only commands still work while held; pausing an unrelated phone must NOT clear this phone's hold.
+    let read = request_at(&d.ep, "read", json!({}), &Opts { pause_file: Some(state.clone()), ..opts() }).await.unwrap();
+    assert_eq!(read["ok"], true, "{read}");
+    std::fs::write(&state, r#"{"version":1,"paused":{"other-phone":{"paused":true,"reason":"B"}}}"#).unwrap();
+    let still_held = request_at(&d.ep, "key", json!({"key": "a"}), &Opts { pause_file: Some(state.clone()), ..opts() })
+        .await
+        .unwrap();
+    assert_eq!(still_held["ok"], false, "{still_held}");
+    assert_eq!(still_held["error"]["code"], crate::codes::PAUSED_FOR_HUMAN, "{still_held}");
+    assert_eq!(fake.with(|s| s.key_presses.len()), 0);
+    // An explicit per-phone resume token releases the hold cleanly.
+    std::fs::write(&state, r#"{"version":1,"paused":{},"resumed":{"fake":"resume-token-1"}}"#).unwrap();
+    let after = request_at(&d.ep, "key", json!({"key": "a"}), &Opts { pause_file: Some(state.clone()), ..opts() })
+        .await
+        .unwrap();
+    assert_eq!(after["ok"], true, "{after}");
+    assert_eq!(fake.with(|s| s.key_presses.len()), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn daemon_unknown_hold_survives_default_owner_exit_and_idle_restart() {
+    let dir = short_dir();
+    let state = dir.path().join("state.json");
+    std::fs::write(&state, r#"{"version":1,"paused":{}}"#).unwrap();
+    let fake = Fake::showing(screen(
+        "Notes",
+        402.0,
+        874.0,
+        vec![crate::device::fake::el("ok", "button", Some("OK"), (100.0, 400.0, 200.0, 60.0))],
+    ));
+    fake.with(|s| s.fail_gesture = Some(Fail::unknown(crate::codes::INPUT_FAILED, "lost")));
+    let d = daemon_with(dir.path(), &fake, |d| d.pause_file = Some(state.clone()));
+    let o = Opts { pause_file: Some(state.clone()), ..opts() };
+    let r = request_at(&d.ep, "script", json!({"code": "tap('OK')"}), &o).await.unwrap();
+    assert_eq!(r["failed_call"]["outcome"], "unknown", "{r}");
+
+    // Temporary default pause owned by a short-lived process exiting must NOT release this phone's unknown hold.
+    let mut child = std::process::Command::new("/bin/cat").stdin(std::process::Stdio::piped()).spawn().unwrap();
+    std::fs::write(
+        &state,
+        json!({"version": 1, "paused": {"default": {"paused": true, "ownerPid": child.id()}}}).to_string(),
+    )
+    .unwrap();
+    let read = request_at(&d.ep, "read", json!({}), &o).await.unwrap();
+    assert_eq!(read["ok"], true, "{read}");
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    let still_blocked = request_at(&d.ep, "key", json!({"key": "b"}), &o).await.unwrap();
+    assert_eq!(still_blocked["error"]["code"], crate::codes::PAUSED_FOR_HUMAN, "{still_blocked}");
+    assert_eq!(fake.with(|s| s.key_presses.len()), 0);
+
+    // Idle exit + daemon restart must keep the unknown hold active until an explicit per-phone resume.
+    *d.last.lock().unwrap() = Instant::now() - Duration::from_secs(1802);
+    tokio::spawn(housekeeping(d.clone()));
+    tokio::time::timeout(Duration::from_secs(8), d.exit.notified()).await.expect("idle exit");
+    let d2 = daemon_with(dir.path(), &fake, |d| d.pause_file = o.pause_file.clone());
+    let after_restart = request_at(&d2.ep, "key", json!({"key": "b"}), &o).await.unwrap();
+    assert_eq!(after_restart["error"]["code"], crate::codes::PAUSED_FOR_HUMAN, "{after_restart}");
+    assert_eq!(fake.with(|s| s.key_presses.len()), 0);
+
+    // Moving state.json away and recreating it with another phone's pause must NOT clear this phone's hold.
+    std::fs::write(&state, r#"{"version":1,"paused":{"fake":{"paused":true}}}"#).unwrap();
+    let read2 = request_at(&d2.ep, "read", json!({}), &o).await.unwrap();
+    assert_eq!(read2["ok"], true, "{read2}");
+    std::fs::rename(&state, dir.path().join("offline.json")).unwrap();
+    let offline = request_at(&d2.ep, "key", json!({"key": "b"}), &o).await.unwrap();
+    assert_eq!(offline["error"]["code"], crate::codes::PAUSED_FOR_HUMAN, "{offline}");
+    std::fs::write(&state, r#"{"version":1,"paused":{"phone-b":{"paused":true}}}"#).unwrap();
+    let recreated = request_at(&d2.ep, "key", json!({"key": "b"}), &o).await.unwrap();
+    assert_eq!(recreated["error"]["code"], crate::codes::PAUSED_FOR_HUMAN, "{recreated}");
+    assert_eq!(fake.with(|s| s.key_presses.len()), 0);
+}
+
+#[tokio::test]
+async fn paused_zero_scroll_read_list_succeeds_without_input() {
+    let dir = short_dir();
+    let state = dir.path().join("state.json");
+    let fake = Fake::showing(screen(
+        "Notes",
+        402.0,
+        874.0,
+        vec![crate::device::fake::el("ok", "button", Some("OK"), (100.0, 400.0, 200.0, 60.0))],
+    ));
+    let d = daemon_with(dir.path(), &fake, |d| d.pause_file = Some(state.clone()));
+    let o = Opts { pause_file: Some(state.clone()), ..opts() };
+    std::fs::write(&state, r#"{"version":1,"paused":{"fake":{"paused":true,"reason":"Face ID"}}}"#).unwrap();
+    let script_v =
+        request_at(&d.ep, "script", json!({"code": "return readList({row:{role:'button'},max_scrolls:0})"}), &o)
+            .await
+            .unwrap();
+    assert_eq!(script_v["ok"], true, "{script_v}");
+    assert_eq!(script_v["inputs_sent"], 0, "{script_v}");
+
+    let row = json!({"role": "button"});
+    let steps = json!({"steps": [{"read_list": {"row": row, "max_scrolls": 0}}]});
+    let batch_v = request_at(&d.ep, "batch", steps, &o).await.unwrap();
+    assert_eq!(batch_v["ok"], true, "{batch_v}");
+    assert_eq!(fake.with(|s| s.gesture_log.len()), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_hold_blocks_stale_backup_early_resume_write_error_and_reply_loss() {
+    // 1. Restoring an older backup state.json (or older timestamped token) must NOT clear UnknownHold.
+    let dir = short_dir();
+    let state = dir.path().join("state.json");
+    let archive = dir.path().join("old-state.json");
+    std::fs::write(&state, r#"{"version":1,"paused":{"phone-b":{"paused":true}},"resumed":{"fake":"1000:old-a"}}"#)
+        .unwrap();
+    std::fs::rename(&state, &archive).unwrap();
+    // Ensure archive mtime is strictly older even on coarse-clock filesystems.
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    std::fs::write(&state, r#"{"version":1,"paused":{},"resumed":{"fake":"2000:newer-b"}}"#).unwrap();
+    let fake = recordable();
+    fake.with(|s| s.fail_gesture = Some(Fail::unknown(crate::codes::INPUT_FAILED, "lost")));
+    let d = daemon_with(dir.path(), &fake, |d| d.pause_file = Some(state.clone()));
+    let cmd_script = "script";
+    let cmd_key = "key";
+    let tap_code = json!({"code": "tap({x:100,y:200})"});
+    let err = request_at(&d.ep, cmd_script, tap_code, &opts()).await.unwrap();
+    assert_eq!(err["outcome"], "unknown", "{err}");
+    let key_b = json!({"key": "b"});
+    let before = request_at(&d.ep, cmd_key, key_b.clone(), &opts()).await.unwrap();
+    assert_eq!(before["error"]["code"], crate::codes::PAUSED_FOR_HUMAN, "{before}");
+    std::fs::rename(&state, dir.path().join("moved.json")).unwrap();
+    std::fs::rename(&archive, &state).unwrap();
+    let after_mv = request_at(&d.ep, cmd_key, key_b.clone(), &opts()).await.unwrap();
+    assert_eq!(after_mv["error"]["code"], crate::codes::PAUSED_FOR_HUMAN, "{after_mv}");
+    // Even rewriting with a fresh mtime but older timestamped token must stay blocked.
+    std::fs::write(&state, r#"{"version":1,"paused":{},"resumed":{"fake":"1000:copied-old"}}"#).unwrap();
+    let after_cp = request_at(&d.ep, cmd_key, key_b.clone(), &opts()).await.unwrap();
+    assert_eq!(after_cp["error"]["code"], crate::codes::PAUSED_FOR_HUMAN, "{after_cp}");
+    assert_eq!(fake.with(|s| s.key_presses.len()), 0);
+
+    // 2. Writing a resume token during sleep BEFORE the first input must NOT clear the post-input hold.
+    let dir2 = short_dir();
+    let state2 = dir2.path().join("state.json");
+    let fake2 = Fake::showing(screen(
+        "Notes",
+        402.0,
+        874.0,
+        vec![crate::device::fake::el("ok", "button", Some("OK"), (100.0, 400.0, 200.0, 60.0))],
+    ));
+    let d2 = daemon_with(dir2.path(), &fake2, |d| d.pause_file = Some(state2.clone()));
+    let ep2 = d2.ep.clone();
+    let hold2 = unknown_hold_path(&ep2);
+    let ep2_req = ep2.clone();
+    let req2 = tokio::spawn(async move {
+        request_at(&ep2_req, "script", json!({"code": "sleep(250); tap('OK'); sleep(250)"}), &opts()).await.unwrap()
+    });
+    let wait_until = Instant::now() + Duration::from_secs(3);
+    while !hold2.is_file() {
+        assert!(Instant::now() < wait_until, "missing in-flight hold");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    std::fs::write(&state2, r#"{"version":1,"paused":{},"resumed":{"fake":"before-first-tap"}}"#).unwrap();
+    assert_eq!(fake2.with(|s| s.gesture_log.len()), 0);
+    while fake2.with(|s| s.gesture_log.is_empty()) {
+        assert!(Instant::now() < wait_until, "expected tap after sleep");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    // Load the on-disk hold while the script is still in flight after tap: the early token must NOT clear it!
+    let loaded = crate::device::pause::UnknownHold::load(&hold2);
+    assert!(loaded.is_some(), "early pre-tap resume token must not clear post-tap in-flight hold");
+    let _ = req2.await;
+
+    // 3. Failing to persist UnknownHold must fail closed BEFORE sending any input.
+    let dir3 = short_dir();
+    let state3 = dir3.path().join("state.json");
+    let fake3 = recordable();
+    let d3 = daemon_with(dir3.path(), &fake3, |d| d.pause_file = Some(state3.clone()));
+    let hold3 = unknown_hold_path(&d3.ep);
+    std::fs::create_dir(&hold3).unwrap();
+    let blocked3 = request_at(&d3.ep, cmd_key, key_b.clone(), &opts()).await.unwrap();
+    assert_eq!(blocked3["ok"], false, "{blocked3}");
+    assert_eq!(blocked3["outcome"], "not_sent", "{blocked3}");
+    assert_eq!(blocked3["error"]["code"], crate::codes::PAUSED_FOR_HUMAN, "{blocked3}");
+    assert_eq!(fake3.with(|s| s.key_presses.len()), 0);
+
+    // 4. Losing the client connection before final_reply finishes must keep the unknown hold active.
+    let dir4 = short_dir();
+    let state4 = dir4.path().join("state.json");
+    let fake4 = recordable();
+    let d4 = daemon_with(dir4.path(), &fake4, |d| d.pause_file = Some(state4.clone()));
+    let hold4 = unknown_hold_path(&d4.ep);
+    {
+        let mut stream = tokio::net::UnixStream::connect(&d4.ep.sock).await.unwrap();
+        let mut req_line = serde_json::to_string(&json!({
+            "build": "s",
+            "cmd": cmd_script,
+            "args": {"code": "tap({x:100,y:200}); return {pad: 'x'.repeat(2 * 1024 * 1024)}"},
+        }))
+        .unwrap();
+        req_line.push('\n');
+        tokio::io::AsyncWriteExt::write_all(&mut stream, req_line.as_bytes()).await.unwrap();
+        let deadline4 = Instant::now() + Duration::from_secs(4);
+        while fake4.with(|s| s.gesture_log.is_empty()) {
+            assert!(Instant::now() < deadline4, "expected tap to run");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // Drop the client socket immediately without reading the 2MB reply so final_reply fails.
+        drop(stream);
+    }
+    let deadline4 = Instant::now() + Duration::from_secs(4);
+    while d4.session.running().borrow().is_some() {
+        assert!(Instant::now() < deadline4, "expected request turn to finish");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(hold4.is_file(), "hold file must remain on disk when final_reply fails");
+    let after_drop = request_at(&d4.ep, cmd_key, key_b.clone(), &opts()).await.unwrap();
+    assert_eq!(after_drop["error"]["code"], crate::codes::PAUSED_FOR_HUMAN, "{after_drop}");
+    assert_eq!(fake4.with(|s| s.key_presses.len()), 0);
+
+    // 5. Round 33: resuming an EXISTING UnknownHold mid-script must still persist a fresh hold before
+    //    the tap (failing closed if unwritable, and blocking follow-up input if final_reply is lost).
+    let dir5 = short_dir();
+    let state5 = dir5.path().join("state.json");
+    let fake5 = recordable();
+    fake5.with(|s| s.fail_gesture = Some(Fail::unknown(crate::codes::INPUT_FAILED, "lost")));
+    let d5 = daemon_with(dir5.path(), &fake5, |d| d.pause_file = Some(state5.clone()));
+    let hold5 = unknown_hold_path(&d5.ep);
+    let initial5 = request_at(&d5.ep, cmd_script, json!({"code": "tap({x:100,y:200})"}), &opts()).await.unwrap();
+    assert_eq!(initial5["outcome"], "unknown", "{initial5}");
+    assert!(hold5.is_file());
+    // Clear gesture failure and start a script that sleeps, then taps and returns 2MiB.
+    fake5.with(|s| {
+        s.fail_gesture = None;
+        s.gesture_log.clear();
+    });
+    {
+        let mut stream = tokio::net::UnixStream::connect(&d5.ep.sock).await.unwrap();
+        let mut req_line = serde_json::to_string(&json!({
+            "build": "s",
+            "cmd": cmd_script,
+            "args": {"code": "sleep(250); tap({x:100,y:200}); return {pad: 'x'.repeat(2 * 1024 * 1024)}"},
+        }))
+        .unwrap();
+        req_line.push('\n');
+        tokio::io::AsyncWriteExt::write_all(&mut stream, req_line.as_bytes()).await.unwrap();
+        // Resume mid-sleep while existing UnknownHold is still set on state.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        std::fs::write(&state5, r#"{"version":1,"paused":{},"resumed":{"fake":"r33-resume-1"}}"#).unwrap();
+        let deadline5 = Instant::now() + Duration::from_secs(4);
+        while fake5.with(|s| s.gesture_log.is_empty()) {
+            assert!(Instant::now() < deadline5, "expected tap after mid-script resume");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // Drop socket before reading the 2MiB reply.
+        drop(stream);
+    }
+    let deadline5 = Instant::now() + Duration::from_secs(4);
+    while d5.session.running().borrow().is_some() {
+        assert!(Instant::now() < deadline5, "expected turn to end");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(hold5.is_file(), "fresh hold must remain on disk after mid-script resume + reply loss");
+    assert!(
+        crate::device::pause::UnknownHold::load(&hold5).is_some(),
+        "restarted daemon must keep blocking after mid-script resume + reply loss",
+    );
+    let after5 = request_at(&d5.ep, cmd_key, key_b.clone(), &opts()).await.unwrap();
+    assert_eq!(after5["error"]["code"], crate::codes::PAUSED_FOR_HUMAN, "{after5}");
+    assert_eq!(fake5.with(|s| s.key_presses.len()), 0);
+
+    // 5b. Same mid-script resume from an existing UnknownHold when hold_path is replaced by a directory -> 0 taps!
+    fake5.with(|s| s.gesture_log.clear());
+    let ep5 = d5.ep.clone();
+    let req5b = tokio::spawn(async move {
+        request_at(&ep5, "script", json!({"code": "sleep(250); tap({x:100,y:200})"}), &opts()).await.unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    std::fs::remove_file(&hold5).unwrap();
+    std::fs::create_dir(&hold5).unwrap();
+    std::fs::write(&state5, r#"{"version":1,"paused":{},"resumed":{"fake":"r33-resume-2"}}"#).unwrap();
+    let res5b = req5b.await.unwrap();
+    assert_eq!(res5b["ok"], false, "{res5b}");
+    assert_eq!(res5b["error"]["code"], crate::codes::PAUSED_FOR_HUMAN, "{res5b}");
+    assert_eq!(fake5.with(|s| s.gesture_log.len()), 0, "must send 0 taps when hold cannot be saved");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn default_scoped_unknown_hold_clears_on_default_resume_without_weakening_named_holds() {
+    // 1. Unnamed (default_scope=true) request interrupted by default pause -> default resume clears hold!
+    let dir = short_dir();
+    let state = dir.path().join("state.json");
+    let fake = recordable();
+    fake.with(|s| s.fail_gesture = Some(Fail::unknown(crate::codes::INPUT_FAILED, "lost")));
+    let d = daemon_with(dir.path(), &fake, |d| d.pause_file = Some(state.clone()));
+    let cmd_script = "script";
+    let cmd_key = "key";
+    let key_a = json!({"key": "a"});
+    let default_opts = Opts { pause_file: Some(state.clone()), default_scope: true, ..opts() };
+    let named_opts = Opts { pause_file: Some(state.clone()), default_scope: false, ..opts() };
+
+    let err = request_at(&d.ep, cmd_script, json!({"code": "tap({x:100,y:200})"}), &default_opts).await.unwrap();
+    assert_eq!(err["outcome"], "unknown", "{err}");
+
+    // Blocked before resume.
+    let blocked = request_at(&d.ep, cmd_key, key_a.clone(), &default_opts).await.unwrap();
+    assert_eq!(blocked["error"]["code"], crate::codes::PAUSED_FOR_HUMAN, "{blocked}");
+    assert_eq!(fake.with(|s| s.key_presses.len()), 0);
+
+    // If a separate named pause exists on this phone, default resume alone must NOT bypass that named pause!
+    std::fs::write(
+        &state,
+        r#"{"version":1,"paused":{"fake":{"paused":true,"reason":"OTP"}},"resumed":{"default":"r1-default-1"}}"#,
+    )
+    .unwrap();
+    let still_named_paused = request_at(&d.ep, cmd_key, key_a.clone(), &default_opts).await.unwrap();
+    assert_eq!(still_named_paused["error"]["code"], crate::codes::PAUSED_FOR_HUMAN, "{still_named_paused}");
+    assert_eq!(fake.with(|s| s.key_presses.len()), 0);
+
+    // Clearing the named pause leaves the fresh default resume token -> unnamed hold clears cleanly!
+    std::fs::write(&state, r#"{"version":1,"paused":{},"resumed":{"default":"r1-default-1"}}"#).unwrap();
+    let ok = request_at(&d.ep, cmd_key, key_a.clone(), &default_opts).await.unwrap();
+    assert_eq!(ok["ok"], true, "{ok}");
+    assert_eq!(fake.with(|s| s.key_presses.len()), 1);
+
+    // 2. Named (default_scope=false) unknown hold must NOT clear on default resume, and an unnamed
+    //    follow-up request must NOT downgrade the active named hold.
+    fake.with(|s| s.fail_gesture = Some(Fail::unknown(crate::codes::INPUT_FAILED, "named-lost")));
+    let err_named = request_at(&d.ep, cmd_script, json!({"code": "tap({x:100,y:200})"}), &named_opts).await.unwrap();
+    assert_eq!(err_named["outcome"], "unknown", "{err_named}");
+
+    // Unnamed follow-up hits the active named hold and cannot downgrade allow_default_resume.
+    let blocked_unnamed = request_at(&d.ep, cmd_key, key_a.clone(), &default_opts).await.unwrap();
+    assert_eq!(blocked_unnamed["error"]["code"], crate::codes::PAUSED_FOR_HUMAN, "{blocked_unnamed}");
+
+    // Writing a new default resume token must NOT release the named unknown hold.
+    std::fs::write(&state, r#"{"version":1,"paused":{},"resumed":{"default":"r1-default-2"}}"#).unwrap();
+    let still_blocked = request_at(&d.ep, cmd_key, key_a.clone(), &named_opts).await.unwrap();
+    assert_eq!(still_blocked["error"]["code"], crate::codes::PAUSED_FOR_HUMAN, "{still_blocked}");
+    assert_eq!(fake.with(|s| s.key_presses.len()), 1);
+
+    // Explicit per-phone resume token DOES clear the named hold.
+    std::fs::write(&state, r#"{"version":1,"paused":{},"resumed":{"default":"r1-default-2","fake":"r1-named-1"}}"#)
+        .unwrap();
+    let resumed_named = request_at(&d.ep, cmd_key, key_a, &named_opts).await.unwrap();
+    assert_eq!(resumed_named["ok"], true, "{resumed_named}");
+    assert_eq!(fake.with(|s| s.key_presses.len()), 2);
 }

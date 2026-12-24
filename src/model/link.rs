@@ -218,9 +218,15 @@ pub enum AxProbe {
     NotStarted,
 }
 
+/// Pause check invoked right before hardware input reports leave.
+pub type PauseCheck = std::sync::Arc<dyn Fn() -> Res<()> + Send + Sync>;
+
 /// A phone, raw.
 #[async_trait]
 pub trait Link: Send {
+    /// Update the pause check run right before hardware input reports leave.
+    fn set_pause_check(&mut self, _check: Option<PauseCheck>) {}
+
     // ---- reading ----
     /// A reading (accessibility.md §4). `full` waits for the second pass.
     async fn read(&mut self, fresh: Fresh, full: bool, opts: BuildOptions) -> Res<Reading>;
@@ -260,6 +266,13 @@ pub trait Link: Send {
     // ---- clipboard ----
     async fn clipboard_peek(&mut self) -> Clip;
     async fn clipboard_set(&mut self, clip: &Clip) -> Res<()>;
+    /// Restore `saved` only if the clipboard still holds `expected_typed`, checked right before writing.
+    async fn clipboard_restore_if(&mut self, expected_typed: &str, saved: &Clip) -> Res<bool> {
+        if self.clipboard_peek().await != Clip::Text(expected_typed.to_string()) {
+            return Ok(false);
+        }
+        self.clipboard_set(saved).await.map(|()| true)
+    }
 
     // ---- apps ----
     async fn list_apps(&mut self, refresh: bool) -> Res<Vec<AppEntry>>;

@@ -62,6 +62,7 @@ codes! {
     NOT_FOUND = "not_found",
     NOT_PAIRED = "not_paired",
     OFF_SCREEN = "off_screen",
+    PAUSED_FOR_HUMAN = "paused_for_human",
     PHONE_NOT_READY = "phone_not_ready",
     READ_FAILED = "read_failed",
     RECORD_FAILED = "record_failed",
@@ -103,6 +104,6 @@ mod tests {
         for (name, text) in NAMES.iter().zip(ALL) {
             assert_eq!(name.to_lowercase(), *text, "a constant is named after its code");
         }
-        assert_eq!(ALL.len(), 75);
+        assert_eq!(ALL.len(), 76);
     }
 }

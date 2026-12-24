@@ -41,7 +41,7 @@ async function waitFor(check, what, timeoutMs = 10000) {
   }
 }
 
-test('MCP handler exposes all 26 tools, returns inline PNG on som_observe/som_tap, and enforces KakaoTalk confirm gate', async () => {
+test('MCP handler exposes all 26 tools, returns inline PNG on som_observe/som_tap, and enforces KakaoTalk confirm gate', async (t) => {
   const taps = [];
   let screen = 'home';
 
@@ -92,7 +92,20 @@ test('MCP handler exposes all 26 tools, returns inline PNG on som_observe/som_ta
   };
 
   // Default handler: confirmToken=null, allowMcpConfirm=false (blocks AI self-approval!).
-  const mcp = createAppApiMcpHandler({ runner, allowWireframeFallback: true, settleMs: 0, confirmToken: null });
+  const stateDir1 = mkdtempSync(join(tmpdir(), 'ifa-mcp-tools-1-'));
+  const stateDir2 = mkdtempSync(join(tmpdir(), 'ifa-mcp-tools-2-'));
+  t.after(() => {
+    rmSync(stateDir1, { recursive: true, force: true });
+    rmSync(stateDir2, { recursive: true, force: true });
+  });
+  const mcp = createAppApiMcpHandler({
+    runner,
+    allowWireframeFallback: true,
+    settleMs: 0,
+    confirmToken: null,
+    fleetOptions: { stateDir: stateDir1 },
+  });
+  t.after(() => mcp.fleet.close());
 
   const init = await mcp.handleMessage({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
   assert.equal(init.result.serverInfo.name, 'ifa-app-api');
@@ -183,7 +196,12 @@ test('MCP handler exposes all 26 tools, returns inline PNG on som_observe/som_ta
   assert.equal(JSON.parse(selfConfirm.result.content[0].text).error.code, 'confirm_disabled_in_mcp');
 
   // When confirmToken IS configured, matching token + approve=true succeeds!
-  const gatedMcp = createAppApiMcpHandler({ runner, confirmToken: 'human-secret-42' });
+  const gatedMcp = createAppApiMcpHandler({
+    runner,
+    confirmToken: 'human-secret-42',
+    fleetOptions: { stateDir: stateDir2 },
+  });
+  t.after(() => gatedMcp.fleet.close());
   const prep2 = await gatedMcp.handleMessage({
     jsonrpc: '2.0',
     id: 12,
@@ -588,17 +606,20 @@ test('MCP queued cleanup remains pollable and cannot be queued twice', async (t)
 
 test('MCP never treats unknown recipe outputs as a verified prepare or send', async (t) => {
   let calls = 0;
-  const { call, confirmationId, store } = kakaoTools(t, {
+  const unknownRunner = {
     async runRecipe() {
       calls++;
       return { ok: true, outcome: 'done', outputs: { prepared: false, sent: false, outcome: 'unknown' } };
     },
-  });
-  const prep = await call('kakao_send_prepare', { room: 'Room A', message: 'hello', stage: 'draft' });
+  };
+  const { call: callPrep, store: prepStore } = kakaoTools(t, unknownRunner);
+  const prep = await callPrep('kakao_send_prepare', { room: 'Room A', message: 'hello', stage: 'draft' });
   assert.equal(prep.isError, true);
   assert.equal(prep.error.outcome, 'unknown');
-  assert.equal(store.list().length, 1);
-  const confirm = await call('kakao_send_confirm', {
+  assert.equal(prepStore.list().length, 1);
+
+  const { call: callConfirm, confirmationId } = kakaoTools(t, unknownRunner);
+  const confirm = await callConfirm('kakao_send_confirm', {
     confirmation_id: confirmationId, approve: true, expected_room: 'Room A', expected_message: 'hello',
   });
   assert.equal(confirm.isError, true);

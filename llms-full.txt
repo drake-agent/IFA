@@ -840,6 +840,7 @@ Location: `~/.config/ifa/config.toml` (macOS), `%APPDATA%\ifa\config.toml` (Wind
 | `USBMUXD_SOCKET_ADDRESS` | platform default | Custom `usbmuxd` `host:port` or Unix socket path. |
 | `IFA_STATE_DIR` | `~/Library/Application Support/ifa` / `%LOCALAPPDATA%\ifa` | Override daemon state folder (keep short on macOS for 104-byte Unix socket limit). |
 | `IFA_CONFIG_DIR` | `~/.config/ifa` / `%APPDATA%\ifa` | Override config and personal scripts folder. |
+| `IFA_FLEET_STATE_DIR` | `~/.local/state/ifa/fleet` | Fleet state folder whose `state.json` is checked for human-takeover pauses before every input. |
 | `IFA_LOG` | `warn` | `tracing` filter for daemon stderr log. |
 | `IFA_TRACE` | off | Set `1` for `[trace <ms>]` accessibility and input timing lines. |
 | `IFA_DEBUG` | off | Set `1` in daemon env to enable `debug_drop_tunnel` and `debug_media_status`. |

@@ -249,7 +249,7 @@ claude mcp add ifa-apps -- node /절대경로/app-api/mcp-server.mjs
 - `som-cli.mjs`와 `kakao-send.mjs`도 같은 `IFA_FLEET_STATE_DIR`에서 정지 상태를 확인합니다. `observe`는 정지 중에도 쓸 수 있습니다.
 - `som-cli.mjs type`은 정지 상태를 저장할 수 있도록 입력 전에 Fleet 쓰기 잠금을 확보합니다. 서버가 잠금을 갖고 있으면 서버의 `som_type` 또는 `/v1/som/type`을 사용하세요.
 - SoM 입력에 쓴 화면 번호는 다시 쓸 수 없습니다. `--observe-after`로 새 번호를 받거나 `observe`를 다시 실행하세요.
-- 이 서버를 거치지 않고 `ifa`를 직접 부르는 명령은 막지 않습니다.
+- 같은 `IFA_FLEET_STATE_DIR`을 바라보는 `ifa` CLI·스크립트·배치도 실행 중간에 일시정지를 확인해 다음 입력 전에 멈춥니다.
 
 ### HTTP API 엔드포인트
 

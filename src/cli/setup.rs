@@ -23,7 +23,14 @@ pub async fn run(flag: Option<&str>, fix_wifi: bool) -> i32 {
         ));
     }
     loop {
-        let v = crate::client::forward(&udid, "doctor", json!({ "fix_wifi": fix_wifi }), super::process_start()).await;
+        let v = crate::client::forward(
+            &udid,
+            "doctor",
+            json!({ "fix_wifi": fix_wifi }),
+            flag.is_none(),
+            super::process_start(),
+        )
+        .await;
         say(&crate::human::doctor_text(&v));
         if v.get("ready") == Some(&Value::Bool(true)) {
             say(&t("준비됐습니다. `ifa read`로 화면을 읽어 보세요.", "Ready. Try `ifa read` to read the screen."));
