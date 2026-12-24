@@ -56,6 +56,8 @@ pub struct FakeState {
     pub shutdown_blocks: Duration,
     /// How old a new reading says it is.
     pub reading_age: Duration,
+    /// How long before `video_start` returns its first datagrams arrived.
+    pub feed_age: Duration,
     /// Reads that asked the phone.
     pub phone_reads: usize,
     pub seq: u64,
@@ -152,6 +154,7 @@ impl Default for FakeState {
             media_status_blocks: Duration::ZERO,
             shutdown_blocks: Duration::ZERO,
             reading_age: Duration::ZERO,
+            feed_age: Duration::ZERO,
             phone_reads: 0,
             seq: 0,
             latest: None,
@@ -532,8 +535,9 @@ impl Link for Fake {
             s.opened.push(display);
             s.video_sessions.push(session_id.to_string());
             let (tx, rx) = mpsc::channel(1024);
+            let at = Instant::now().checked_sub(s.feed_age).unwrap_or_else(Instant::now);
             for dg in s.feeds.get(&display).cloned().unwrap_or_default() {
-                tx.try_send((Instant::now(), dg)).expect("room in the feed");
+                tx.try_send((at, dg)).expect("room in the feed");
             }
             s.senders.push(tx);
             Ok(VideoFeed { rx, session_id: session_id.to_string() })

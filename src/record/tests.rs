@@ -399,6 +399,17 @@ async fn media_t23_record_max_secs() {
 }
 
 #[tokio::test]
+async fn media_t23_a_slow_start_does_not_lengthen_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, mut p) = (slot(), phone());
+    p.set(|s| s.feed_age = Duration::from_millis(400));
+    cmd_max(&mut s, &mut p, start_at(&dir.path().join("m.mp4")), dir.path(), 0).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    let st = cmd(&mut s, &mut p, json!({"action": "status"}), dir.path()).await.unwrap();
+    assert_eq!(st["duration_s"], json!(1.0));
+}
+
+#[tokio::test]
 async fn media_t25_ended_on_its_own_is_collected_once() {
     let dir = tempfile::tempdir().unwrap();
     let (mut s, mut p) = (slot(), phone());
