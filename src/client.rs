@@ -90,15 +90,18 @@ pub async fn connect(ep: &Endpoint) -> std::io::Result<Conn> {
 
 /// The request line (with its newline).
 pub fn request_line(stamp: &str, cmd: &str, args: &Value) -> String {
-    request_line_for(stamp, cmd, args, None)
+    request_line_for(stamp, cmd, args, None, false)
 }
 
-fn request_line_for(stamp: &str, cmd: &str, args: &Value, pause_file: Option<&Path>) -> String {
+fn request_line_for(stamp: &str, cmd: &str, args: &Value, pause_file: Option<&Path>, default_scope: bool) -> String {
     let mut body = json!({"build": stamp, "cmd": cmd, "args": args});
-    if let Some(path) = pause_file
-        && let Some(obj) = body.as_object_mut()
-    {
-        obj.insert("pause_file".into(), json!(path));
+    if let Some(obj) = body.as_object_mut() {
+        if let Some(path) = pause_file {
+            obj.insert("pause_file".into(), json!(path));
+        }
+        if default_scope {
+            obj.insert("default_scope".into(), json!(true));
+        }
     }
     let mut s = body.to_string();
     s.push('\n');
@@ -118,19 +121,24 @@ fn connection_lost() -> Fail {
 
 /// Send one request to the phone's daemon (starting it when needed) and
 /// return its reply as it came (an envelope, or the raw `ping` reply).
-pub async fn request(udid: &str, cmd: &str, args: Value) -> Res<Value> {
+pub async fn request(udid: &str, cmd: &str, args: Value, default_scope: bool) -> Res<Value> {
     let ep = Endpoint::for_udid(udid);
-    let opts = Opts { stamp: crate::build::stamp(), spawn: true, pause_file: Some(crate::paths::fleet_state_file()) };
+    let opts = Opts {
+        stamp: crate::build::stamp(),
+        spawn: true,
+        pause_file: Some(crate::paths::fleet_state_file()),
+        default_scope,
+    };
     request_at(&ep, cmd, args, &opts).await
 }
 
 /// Send one request and return the reply as it came, or the client's failure,
 /// noting it in the event log. `since` is when the caller's work began (its
 /// failures' `elapsed_ms`). The CLI and the MCP server both send this way.
-pub async fn forward(udid: &str, cmd: &str, args: Value, since: Instant) -> Value {
+pub async fn forward(udid: &str, cmd: &str, args: Value, default_scope: bool, since: Instant) -> Value {
     let started = Instant::now();
     crate::events::record("request", "started", 0, json!({"udid": udid, "command": cmd}));
-    let v = match request(udid, cmd, args).await {
+    let v = match request(udid, cmd, args, default_scope).await {
         Ok(v) => v,
         Err(f) => f.to_json(since.elapsed().as_millis() as u64),
     };
@@ -166,11 +174,13 @@ pub struct Opts {
     pub spawn: bool,
     /// Pause state file to enforce alongside the daemon's own watch.
     pub pause_file: Option<PathBuf>,
+    /// True when the caller omitted `--udid` and auto-selected the default phone.
+    pub default_scope: bool,
 }
 
 pub async fn request_at(ep: &Endpoint, cmd: &str, args: Value, opts: &Opts) -> Res<Value> {
     let pause_file = opts.pause_file.as_deref().map(crate::paths::absolute_path);
-    let line = request_line_for(&opts.stamp, cmd, &args, pause_file.as_deref());
+    let line = request_line_for(&opts.stamp, cmd, &args, pause_file.as_deref(), opts.default_scope);
     for attempt in 1..=BUILD_ATTEMPTS {
         let mut conn = if opts.spawn {
             connect_or_start(ep).await?
@@ -571,7 +581,7 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(2)).await;
             r.get_mut().write_all(b"{\"ok\":true,\"outcome\":\"done\",\"elapsed_ms\":1}\n").await.unwrap();
         });
-        let opts = Opts { stamp: "s".into(), spawn: false, pause_file: None };
+        let opts = Opts { stamp: "s".into(), spawn: false, pause_file: None, default_scope: false };
         let sent = Instant::now();
         let v = request_at(&ep, "read", json!({}), &opts).await.unwrap();
         assert_eq!(v["ok"], true, "{v}");
@@ -623,7 +633,7 @@ mod tests {
             let again = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
             (line, again.is_ok())
         });
-        let opts = Opts { stamp: "s".into(), spawn: false, pause_file: None };
+        let opts = Opts { stamp: "s".into(), spawn: false, pause_file: None, default_scope: false };
         let e = request_at(&ep, "type", json!({"text": "x"}), &opts).await.unwrap_err();
         assert_eq!(e.code, "daemon_connection_lost");
         assert_eq!(e.message, "the daemon closed the connection before answering");
@@ -653,7 +663,7 @@ mod tests {
             let again = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
             usize::from(line.contains("\"type\"")) + usize::from(!more.is_empty()) + usize::from(again.is_ok())
         });
-        let opts = Opts { stamp: "s".into(), spawn: false, pause_file: None };
+        let opts = Opts { stamp: "s".into(), spawn: false, pause_file: None, default_scope: false };
         let e = request_at(&ep, "type", json!({"text": "x"}), &opts).await.unwrap_err();
         (e, server.await.unwrap())
     }
@@ -705,7 +715,7 @@ mod tests {
             }
             seen
         });
-        let opts = Opts { stamp: "s".into(), spawn: false, pause_file: None };
+        let opts = Opts { stamp: "s".into(), spawn: false, pause_file: None, default_scope: false };
         let e = request_at(&ep, "read", json!({}), &opts).await.unwrap_err();
         assert_eq!(e.code, "daemon_unreachable");
         assert_eq!(e.message, "the daemon keeps reporting an older build");

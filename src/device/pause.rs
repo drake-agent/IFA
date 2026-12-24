@@ -93,6 +93,8 @@ fn file_mtime_ns(path: &Path) -> Option<FileTime> {
 struct FileSnap {
     path: PathBuf,
     token: Option<String>,
+    #[serde(default)]
+    default_token: Option<String>,
     mtime: Option<FileTime>,
 }
 
@@ -104,14 +106,53 @@ fn parse_token_ts_ms(token: &str) -> Option<u64> {
     head.parse::<u64>().ok()
 }
 
+fn is_fresh_resume_token(
+    now_token: &str,
+    before_token: Option<&str>,
+    now_mtime: FileTime,
+    before_mtime: Option<FileTime>,
+    hold_mtime: Option<FileTime>,
+    hold_ts_ms: Option<u64>,
+) -> bool {
+    if Some(now_token) == before_token {
+        return false;
+    }
+    if let Some(bm) = before_mtime
+        && now_mtime < bm
+    {
+        return false;
+    }
+    if let Some(hm) = hold_mtime
+        && now_mtime < hm
+    {
+        return false;
+    }
+    if let Some(now_ts) = parse_token_ts_ms(now_token) {
+        if let Some(ht) = hold_ts_ms
+            && now_ts < ht
+        {
+            return false;
+        }
+        if let Some(bt) = before_token.and_then(parse_token_ts_ms)
+            && now_ts < bt
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Per-phone snapshot of watched pause files taken before/after a command that may
 /// end with `outcome=unknown`. Blocks further input on this phone until THIS phone
 /// receives a fresh explicit `resumed[udid]` token on a watched file written no
-/// earlier than this hold.
+/// earlier than this hold (or `resumed["default"]` when the hold originated from an
+/// unnamed default-scoped request).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct UnknownHold {
     udid: String,
     reason: String,
+    #[serde(default)]
+    allow_default_resume: bool,
     #[serde(default)]
     hold_mtime: Option<FileTime>,
     #[serde(default)]
@@ -120,12 +161,29 @@ pub(crate) struct UnknownHold {
 }
 
 impl UnknownHold {
-    pub(crate) fn snapshot(udid: &str, files: &[PathBuf], reason: impl Into<String>) -> Self {
+    pub(crate) fn snapshot(
+        udid: &str,
+        files: &[PathBuf],
+        reason: impl Into<String>,
+        allow_default_resume: bool,
+    ) -> Self {
         let snapshots = files
             .iter()
-            .map(|p| FileSnap { path: p.clone(), token: read_resume_token(p, udid), mtime: file_mtime_ns(p) })
+            .map(|p| FileSnap {
+                path: p.clone(),
+                token: read_resume_token(p, udid, false),
+                default_token: allow_default_resume.then(|| read_resume_token(p, "default", true)).flatten(),
+                mtime: file_mtime_ns(p),
+            })
             .collect();
-        UnknownHold { udid: udid.to_string(), reason: reason.into(), hold_mtime: None, hold_ts_ms: now_ms(), snapshots }
+        UnknownHold {
+            udid: udid.to_string(),
+            reason: reason.into(),
+            allow_default_resume,
+            hold_mtime: None,
+            hold_ts_ms: now_ms(),
+            snapshots,
+        }
     }
 
     pub(crate) fn save(&mut self, path: &Path) -> std::io::Result<()> {
@@ -155,6 +213,7 @@ impl UnknownHold {
                 return Some(UnknownHold {
                     udid: String::new(),
                     reason: "unreadable daemon unknown-outcome hold file".into(),
+                    allow_default_resume: false,
                     hold_mtime: None,
                     hold_ts_ms: None,
                     snapshots: Vec::new(),
@@ -167,6 +226,7 @@ impl UnknownHold {
                 return Some(UnknownHold {
                     udid: String::new(),
                     reason: "corrupt daemon unknown-outcome hold file".into(),
+                    allow_default_resume: false,
                     hold_mtime: None,
                     hold_ts_ms: None,
                     snapshots: Vec::new(),
@@ -186,49 +246,53 @@ impl UnknownHold {
 
     pub(crate) fn is_active(&self) -> bool {
         for snap in &self.snapshots {
-            let Some(now_token) = read_resume_token(&snap.path, &self.udid) else { continue };
-            if Some(&now_token) == snap.token.as_ref() {
-                continue;
-            }
             let Some(now_mtime) = file_mtime_ns(&snap.path) else { continue };
-            if let Some(bm) = snap.mtime
-                && now_mtime < bm
+            if let Some(now_token) = read_resume_token(&snap.path, &self.udid, false)
+                && is_fresh_resume_token(
+                    &now_token,
+                    snap.token.as_deref(),
+                    now_mtime,
+                    snap.mtime,
+                    self.hold_mtime,
+                    self.hold_ts_ms,
+                )
             {
-                continue;
+                return false;
             }
-            if let Some(hm) = self.hold_mtime
-                && now_mtime < hm
+            if self.allow_default_resume
+                && let Some(now_default) = read_resume_token(&snap.path, "default", true)
+                && is_fresh_resume_token(
+                    &now_default,
+                    snap.default_token.as_deref(),
+                    now_mtime,
+                    snap.mtime,
+                    self.hold_mtime,
+                    self.hold_ts_ms,
+                )
             {
-                continue;
+                return false;
             }
-            if let Some(now_ts) = parse_token_ts_ms(&now_token) {
-                if let Some(ht) = self.hold_ts_ms
-                    && now_ts < ht
-                {
-                    continue;
-                }
-                if let Some(bt) = snap.token.as_deref().and_then(parse_token_ts_ms)
-                    && now_ts < bt
-                {
-                    continue;
-                }
-            }
-            return false;
         }
         true
     }
 }
 
-/// Read ONLY this phone's explicit `resumed[udid]` token (ignoring `"default"`).
+/// Read a phone's explicit `resumed[udid]` token (or `resumed["default"]` when `match_default` is true).
 /// Returns `None` if the file is missing, unreadable, unparseable, or lacks a token.
-fn read_resume_token(path: &Path, udid: &str) -> Option<String> {
+fn read_resume_token(path: &Path, target: &str, match_default: bool) -> Option<String> {
     let text = read_state(path).ok()??;
     let StrictJson(Value::Object(root)) = serde_json::from_str::<StrictJson>(&text).ok()? else {
         return None;
     };
     root.get("resumed").and_then(Value::as_object).and_then(|map| {
         map.iter()
-            .find(|(k, _)| !k.eq_ignore_ascii_case("default") && k.eq_ignore_ascii_case(udid))
+            .find(|(k, _)| {
+                if match_default {
+                    k.eq_ignore_ascii_case("default")
+                } else {
+                    !k.eq_ignore_ascii_case("default") && k.eq_ignore_ascii_case(target)
+                }
+            })
             .and_then(|(_, v)| v.as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_string)
@@ -242,6 +306,7 @@ pub struct PauseWatch {
     files: Vec<PathBuf>,
     hold: Option<UnknownHold>,
     in_flight_hold: Option<PathBuf>,
+    in_flight_default_scope: bool,
 }
 
 impl PauseWatch {
@@ -253,7 +318,13 @@ impl PauseWatch {
                 deduped.push(file);
             }
         }
-        PauseWatch { udid: udid.into(), files: deduped, hold: None, in_flight_hold: None }
+        PauseWatch {
+            udid: udid.into(),
+            files: deduped,
+            hold: None,
+            in_flight_hold: None,
+            in_flight_default_scope: false,
+        }
     }
 
     pub(crate) fn with_hold(mut self, hold: Option<UnknownHold>) -> Self {
@@ -261,8 +332,9 @@ impl PauseWatch {
         self
     }
 
-    pub(crate) fn with_in_flight_hold(mut self, path: Option<PathBuf>) -> Self {
+    pub(crate) fn with_in_flight_hold(mut self, path: Option<PathBuf>, default_scope: bool) -> Self {
         self.in_flight_hold = path;
+        self.in_flight_default_scope = default_scope;
         self
     }
 
@@ -288,6 +360,7 @@ impl PauseWatch {
                 &self.udid,
                 &self.files,
                 "previous input ended abruptly before finishing: inspect the screen before resuming",
+                self.in_flight_default_scope,
             );
             if let Err(err) = h.save(hold_path) {
                 return Err(paused_err(&format!("cannot persist daemon unknown-outcome hold ({err})")));

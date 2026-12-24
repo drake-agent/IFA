@@ -61,6 +61,7 @@ impl crate::script::Calls for DaemonCalls<'_> {
                 self.state.request_pause.as_ref(),
                 self.state.unknown_hold.as_ref(),
                 self.state.in_flight_hold.as_ref(),
+                self.state.request_default_scope,
             )
             .map_or(Ok(()), |w| w.check()),
         }

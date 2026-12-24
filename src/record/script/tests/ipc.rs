@@ -41,7 +41,7 @@ async fn with_daemon(setup: Setup, body: impl Future<Output = ()>) {
 
 /// One `record_script` request, as the CLI and MCP send it.
 async fn call(ep: &Endpoint, args: Value) -> Value {
-    let opts = Opts { stamp: crate::build::stamp(), spawn: false, pause_file: None };
+    let opts = Opts { stamp: crate::build::stamp(), spawn: false, pause_file: None, default_scope: false };
     request_at(ep, "record_script", args, &opts).await.unwrap()
 }
 

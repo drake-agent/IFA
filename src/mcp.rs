@@ -184,6 +184,7 @@ pub struct Call {
     pub name: &'static str,
     pub args: Value,
     pub phone: Phone,
+    pub default_scope: bool,
 }
 
 impl Call {
@@ -291,16 +292,20 @@ impl Server {
                     None | Some(Value::Null) => json!({}),
                     Some(a) => a.clone(),
                 };
+                let mut default_scope = false;
                 let phone = if PHONELESS.contains(&name) {
                     Phone::None
                 } else {
                     match take_udid(&mut args) {
                         Ok(Some(u)) => Phone::Udid(u),
-                        Ok(None) => self.default.clone().map_or(Phone::Select, Phone::Udid),
+                        Ok(None) => {
+                            default_scope = true;
+                            self.default.clone().map_or(Phone::Select, Phone::Udid)
+                        }
                         Err(f) => Phone::Bad(f),
                     }
                 };
-                return Some(Routed::Call(Box::new(Call { id, name, args, phone })));
+                return Some(Routed::Call(Box::new(Call { id, name, args, phone, default_scope })));
             }
             _ => rpc_error(id, -32601, "method not found"),
         };
@@ -320,13 +325,20 @@ impl Server {
                 _ => None,
             },
         };
-        let result = self.call(phone.as_deref(), call.name, call.args, started).await;
+        let result = self.call(phone.as_deref(), call.name, call.args, call.default_scope, started).await;
         tool_reply(call.id, result)
     }
 
     /// One tool call on `udid` (`None` only for a phone-less tool): the
     /// command's result object.
-    pub async fn call(&self, udid: Option<&str>, name: &str, args: Value, started: Instant) -> Value {
+    pub async fn call(
+        &self,
+        udid: Option<&str>,
+        name: &str,
+        args: Value,
+        default_scope: bool,
+        started: Instant,
+    ) -> Value {
         let local = |r: Res<crate::reply::Fields>| envelope(r, started.elapsed().as_millis() as u64);
         match (name, udid) {
             ("ifa_scripts", _) => local(Ok(crate::scripts::listing())),
@@ -343,7 +355,7 @@ impl Server {
                 Err(f) => local(Err(f)),
             },
             (_, Some(udid)) => match forward_request(name, args) {
-                Ok((cmd, a)) => crate::client::forward(udid, &cmd, a, started).await,
+                Ok((cmd, a)) => crate::client::forward(udid, &cmd, a, default_scope, started).await,
                 Err(f) => local(Err(f)),
             },
         }

@@ -161,7 +161,7 @@ async fn send(flag: Option<&str>, command: &Command) -> Value {
     {
         return local(Ok(f));
     }
-    crate::client::forward(&udid, &cmd, args, process_start()).await
+    crate::client::forward(&udid, &cmd, args, flag.is_none(), process_start()).await
 }
 
 async fn mcp(flag: Option<&str>, tools: Option<&str>) -> i32 {

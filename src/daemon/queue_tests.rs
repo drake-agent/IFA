@@ -56,7 +56,14 @@ fn daemon_with(dir: &Path, fake: &Fake, tune: impl FnOnce(&mut Daemon)) -> Arc<D
         "s".into(),
         config,
         Endpoint::in_dir(dir, "FAKE"),
-        State { ctx: Some(ctx), recovered: Vec::new(), request_pause: None, unknown_hold: None, in_flight_hold: None },
+        State {
+            ctx: Some(ctx),
+            recovered: Vec::new(),
+            request_pause: None,
+            request_default_scope: false,
+            unknown_hold: None,
+            in_flight_hold: None,
+        },
     );
     d.extra = EXTRA;
     tune(&mut d);
@@ -69,7 +76,7 @@ fn daemon_with(dir: &Path, fake: &Fake, tune: impl FnOnce(&mut Daemon)) -> Arc<D
 }
 
 fn opts() -> Opts {
-    Opts { stamp: "s".into(), spawn: false, pause_file: None }
+    Opts { stamp: "s".into(), spawn: false, pause_file: None, default_scope: false }
 }
 
 fn stops(d: &Daemon) -> Vec<u64> {
@@ -535,7 +542,7 @@ async fn daemon_enforces_both_its_own_and_request_pause_files() {
         &d.ep,
         "tap",
         json!({"target": "OK"}),
-        &Opts { stamp: "s".into(), spawn: false, pause_file: Some(req_state.clone()) },
+        &Opts { stamp: "s".into(), spawn: false, pause_file: Some(req_state.clone()), default_scope: false },
     )
     .await
     .unwrap();
@@ -571,7 +578,7 @@ async fn daemon_budget_timeout_preserves_pause_error_and_inputs_sent() {
         &ep,
         "batch",
         json!({"steps": [{"tap": "OK"}, {"sleep": 3000}]}),
-        &Opts { stamp: "s".into(), spawn: false, pause_file: Some(req_state.clone()) },
+        &Opts { stamp: "s".into(), spawn: false, pause_file: Some(req_state.clone()), default_scope: false },
     )
     .await
     .unwrap();
@@ -598,7 +605,7 @@ async fn daemon_budget_timeout_preserves_pause_error_and_inputs_sent() {
         &ep,
         "batch",
         json!({"steps": [{"tap": ["OK", "OK"]}, {"sleep": 3000}]}),
-        &Opts { stamp: "s".into(), spawn: false, pause_file: Some(req_state.clone()) },
+        &Opts { stamp: "s".into(), spawn: false, pause_file: Some(req_state.clone()), default_scope: false },
     )
     .await
     .unwrap();
@@ -919,4 +926,66 @@ async fn unknown_hold_blocks_stale_backup_early_resume_write_error_and_reply_los
     assert_eq!(res5b["ok"], false, "{res5b}");
     assert_eq!(res5b["error"]["code"], crate::codes::PAUSED_FOR_HUMAN, "{res5b}");
     assert_eq!(fake5.with(|s| s.gesture_log.len()), 0, "must send 0 taps when hold cannot be saved");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn default_scoped_unknown_hold_clears_on_default_resume_without_weakening_named_holds() {
+    // 1. Unnamed (default_scope=true) request interrupted by default pause -> default resume clears hold!
+    let dir = short_dir();
+    let state = dir.path().join("state.json");
+    let fake = recordable();
+    fake.with(|s| s.fail_gesture = Some(Fail::unknown(crate::codes::INPUT_FAILED, "lost")));
+    let d = daemon_with(dir.path(), &fake, |d| d.pause_file = Some(state.clone()));
+    let cmd_script = "script";
+    let cmd_key = "key";
+    let key_a = json!({"key": "a"});
+    let default_opts = Opts { pause_file: Some(state.clone()), default_scope: true, ..opts() };
+    let named_opts = Opts { pause_file: Some(state.clone()), default_scope: false, ..opts() };
+
+    let err = request_at(&d.ep, cmd_script, json!({"code": "tap({x:100,y:200})"}), &default_opts).await.unwrap();
+    assert_eq!(err["outcome"], "unknown", "{err}");
+
+    // Blocked before resume.
+    let blocked = request_at(&d.ep, cmd_key, key_a.clone(), &default_opts).await.unwrap();
+    assert_eq!(blocked["error"]["code"], crate::codes::PAUSED_FOR_HUMAN, "{blocked}");
+    assert_eq!(fake.with(|s| s.key_presses.len()), 0);
+
+    // If a separate named pause exists on this phone, default resume alone must NOT bypass that named pause!
+    std::fs::write(
+        &state,
+        r#"{"version":1,"paused":{"fake":{"paused":true,"reason":"OTP"}},"resumed":{"default":"r1-default-1"}}"#,
+    )
+    .unwrap();
+    let still_named_paused = request_at(&d.ep, cmd_key, key_a.clone(), &default_opts).await.unwrap();
+    assert_eq!(still_named_paused["error"]["code"], crate::codes::PAUSED_FOR_HUMAN, "{still_named_paused}");
+    assert_eq!(fake.with(|s| s.key_presses.len()), 0);
+
+    // Clearing the named pause leaves the fresh default resume token -> unnamed hold clears cleanly!
+    std::fs::write(&state, r#"{"version":1,"paused":{},"resumed":{"default":"r1-default-1"}}"#).unwrap();
+    let ok = request_at(&d.ep, cmd_key, key_a.clone(), &default_opts).await.unwrap();
+    assert_eq!(ok["ok"], true, "{ok}");
+    assert_eq!(fake.with(|s| s.key_presses.len()), 1);
+
+    // 2. Named (default_scope=false) unknown hold must NOT clear on default resume, and an unnamed
+    //    follow-up request must NOT downgrade the active named hold.
+    fake.with(|s| s.fail_gesture = Some(Fail::unknown(crate::codes::INPUT_FAILED, "named-lost")));
+    let err_named = request_at(&d.ep, cmd_script, json!({"code": "tap({x:100,y:200})"}), &named_opts).await.unwrap();
+    assert_eq!(err_named["outcome"], "unknown", "{err_named}");
+
+    // Unnamed follow-up hits the active named hold and cannot downgrade allow_default_resume.
+    let blocked_unnamed = request_at(&d.ep, cmd_key, key_a.clone(), &default_opts).await.unwrap();
+    assert_eq!(blocked_unnamed["error"]["code"], crate::codes::PAUSED_FOR_HUMAN, "{blocked_unnamed}");
+
+    // Writing a new default resume token must NOT release the named unknown hold.
+    std::fs::write(&state, r#"{"version":1,"paused":{},"resumed":{"default":"r1-default-2"}}"#).unwrap();
+    let still_blocked = request_at(&d.ep, cmd_key, key_a.clone(), &named_opts).await.unwrap();
+    assert_eq!(still_blocked["error"]["code"], crate::codes::PAUSED_FOR_HUMAN, "{still_blocked}");
+    assert_eq!(fake.with(|s| s.key_presses.len()), 1);
+
+    // Explicit per-phone resume token DOES clear the named hold.
+    std::fs::write(&state, r#"{"version":1,"paused":{},"resumed":{"default":"r1-default-2","fake":"r1-named-1"}}"#)
+        .unwrap();
+    let resumed_named = request_at(&d.ep, cmd_key, key_a, &named_opts).await.unwrap();
+    assert_eq!(resumed_named["ok"], true, "{resumed_named}");
+    assert_eq!(fake.with(|s| s.key_presses.len()), 2);
 }

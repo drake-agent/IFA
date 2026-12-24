@@ -20,6 +20,7 @@ pub(super) struct Running {
     pub back: Option<Arc<Back>>,
     pub pause_files: Vec<PathBuf>,
     pub may_send_input: bool,
+    pub default_scope: bool,
 }
 
 /// The session state behind its fair lock, and who holds it now.
@@ -65,17 +66,19 @@ impl Watched {
             back,
             pause_files: Vec::new(),
             may_send_input: false,
+            default_scope: false,
         }));
         Held { state, running: &self.running }
     }
 }
 
 impl Held<'_> {
-    pub fn note_pause(&self, pause_files: Vec<PathBuf>, may_send_input: bool) {
+    pub fn note_pause(&self, pause_files: Vec<PathBuf>, may_send_input: bool, default_scope: bool) {
         self.running.send_modify(|slot| {
             if let Some(r) = slot.as_mut() {
                 r.pause_files = pause_files;
                 r.may_send_input = may_send_input;
+                r.default_scope = default_scope;
             }
         });
     }

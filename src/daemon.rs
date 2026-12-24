@@ -93,6 +93,8 @@ struct State {
     recovered: Vec<crate::record::script::Recovered>,
     /// Extra pause file passed by the active client request, if any.
     request_pause: Option<PathBuf>,
+    /// True when the active request originated from an unnamed default-scoped call.
+    request_default_scope: bool,
     /// In-memory hold after an `unknown` input outcome until a watched pause file changes.
     unknown_hold: Option<crate::device::pause::UnknownHold>,
     /// Daemon-private hold file refreshed immediately before every input in this request.
@@ -268,7 +270,7 @@ fn watchdog(daemon: std::sync::Weak<Daemon>) {
         let secs = (r.budget + d.extra).as_secs();
         if r.may_send_input && !r.pause_files.is_empty() {
             let reason = format!("daemon_timeout after {secs} s: inspect the screen before resuming");
-            let _ = crate::device::pause::UnknownHold::snapshot(&d.udid, &r.pause_files, reason)
+            let _ = crate::device::pause::UnknownHold::snapshot(&d.udid, &r.pause_files, reason, r.default_scope)
                 .save(&unknown_hold_path(&d.ep));
         }
         d.cleanup_files();
@@ -312,6 +314,8 @@ struct Request {
     args: Value,
     #[serde(default)]
     pause_file: Option<PathBuf>,
+    #[serde(default)]
+    default_scope: bool,
 }
 
 async fn run(udid: &str) -> Result<(), String> {
@@ -367,7 +371,14 @@ pub(crate) async fn serve_phone(setup: Setup) -> Result<(), String> {
         stamp,
         config,
         ep,
-        State { ctx: None, recovered, request_pause: None, unknown_hold: None, in_flight_hold: None },
+        State {
+            ctx: None,
+            recovered,
+            request_pause: None,
+            request_default_scope: false,
+            unknown_hold: None,
+            in_flight_hold: None,
+        },
     );
     (daemon.drafts, daemon.scripts, daemon.pause_file, daemon.link) = (drafts, scripts, pause_file, link);
     let daemon = Arc::new(daemon);
@@ -593,9 +604,15 @@ async fn serve(daemon: Arc<Daemon>, conn: Conn, back: Option<Arc<Back>>) {
         || command.name == "dnd"
         || command.name == "doctor";
     state.request_pause = req.pause_file;
+    state.request_default_scope = req.default_scope;
     state.in_flight_hold = may_send.then(|| hold_path.clone());
-    let active_pause =
-        pause_watch(&daemon, state.request_pause.as_ref(), state.unknown_hold.as_ref(), state.in_flight_hold.as_ref());
+    let active_pause = pause_watch(
+        &daemon,
+        state.request_pause.as_ref(),
+        state.unknown_hold.as_ref(),
+        state.in_flight_hold.as_ref(),
+        state.request_default_scope,
+    );
     if let Some(ctx) = state.ctx.as_mut() {
         ctx.session.set_pause(active_pause.clone());
     }
@@ -604,15 +621,17 @@ async fn serve(daemon: Arc<Daemon>, conn: Conn, back: Option<Arc<Back>>) {
     if let Some(watch) = &active_pause
         && !watch.files().is_empty()
     {
-        state.note_pause(watch.files().to_vec(), may_send);
+        state.note_pause(watch.files().to_vec(), may_send, req.default_scope);
         if may_send && state.unknown_hold.is_none() {
             let reason =
                 format!("previous `{cmd}` ended abruptly before finishing: inspect the screen before resuming");
-            let mut hold = crate::device::pause::UnknownHold::snapshot(&daemon.udid, watch.files(), reason);
+            let mut hold =
+                crate::device::pause::UnknownHold::snapshot(&daemon.udid, watch.files(), reason, req.default_scope);
             if let Err(err) = hold.save(&hold_path) {
                 state.request_pause = None;
+                state.request_default_scope = false;
                 state.in_flight_hold = None;
-                let default_pause = pause_watch(&daemon, None, state.unknown_hold.as_ref(), None);
+                let default_pause = pause_watch(&daemon, None, state.unknown_hold.as_ref(), None, false);
                 if let Some(ctx) = state.ctx.as_mut() {
                     ctx.session.set_pause(default_pause);
                 }
@@ -704,15 +723,17 @@ async fn serve(daemon: Arc<Daemon>, conn: Conn, back: Option<Arc<Back>>) {
         if sent {
             let reason =
                 format!("previous `{cmd}` ended with unknown outcome ({}): inspect the screen before resuming", f.code);
-            let mut hold = crate::device::pause::UnknownHold::snapshot(&daemon.udid, watch.files(), reason);
+            let mut hold =
+                crate::device::pause::UnknownHold::snapshot(&daemon.udid, watch.files(), reason, req.default_scope);
             let _ = hold.save(&hold_path);
             state.unknown_hold = Some(hold);
             keep_hold = true;
         }
     }
     state.request_pause = None;
+    state.request_default_scope = false;
     state.in_flight_hold = None;
-    let default_pause = pause_watch(&daemon, None, state.unknown_hold.as_ref(), None);
+    let default_pause = pause_watch(&daemon, None, state.unknown_hold.as_ref(), None, false);
     if let Some(ctx) = state.ctx.as_mut() {
         ctx.session.set_pause(default_pause);
     }
@@ -748,13 +769,14 @@ async fn serve(daemon: Arc<Daemon>, conn: Conn, back: Option<Arc<Back>>) {
                 let reason = format!(
                     "previous `{cmd}` lost its client reply before finishing: inspect the screen before resuming"
                 );
-                let mut hold = crate::device::pause::UnknownHold::snapshot(&daemon.udid, watch.files(), reason);
+                let mut hold =
+                    crate::device::pause::UnknownHold::snapshot(&daemon.udid, watch.files(), reason, req.default_scope);
                 let _ = hold.save(&hold_path);
                 state.unknown_hold = Some(hold);
             } else {
                 state.unknown_hold = crate::device::pause::UnknownHold::load(&hold_path);
             }
-            let updated_pause = pause_watch(&daemon, None, state.unknown_hold.as_ref(), None);
+            let updated_pause = pause_watch(&daemon, None, state.unknown_hold.as_ref(), None, false);
             if let Some(ctx) = state.ctx.as_mut() {
                 ctx.session.set_pause(updated_pause);
             }
@@ -777,6 +799,7 @@ fn pause_watch(
     request_pause: Option<&PathBuf>,
     unknown_hold: Option<&crate::device::pause::UnknownHold>,
     in_flight_hold: Option<&PathBuf>,
+    in_flight_default_scope: bool,
 ) -> Option<PauseWatch> {
     let mut files = Vec::new();
     if let Some(p) = &daemon.pause_file {
@@ -788,7 +811,7 @@ fn pause_watch(
     (!files.is_empty() || unknown_hold.is_some()).then(|| {
         PauseWatch::new(&daemon.udid, files)
             .with_hold(unknown_hold.cloned())
-            .with_in_flight_hold(in_flight_hold.cloned())
+            .with_in_flight_hold(in_flight_hold.cloned(), in_flight_default_scope)
     })
 }
 
@@ -796,12 +819,13 @@ fn pause_watch(
 fn ctx_of<'a>(daemon: &Daemon, state: &'a mut State) -> &'a mut Ctx {
     let recovered = &mut state.recovered;
     let request_pause = state.request_pause.as_ref();
+    let request_default_scope = state.request_default_scope;
     let unknown_hold = state.unknown_hold.as_ref();
     let in_flight_hold = state.in_flight_hold.as_ref();
     state.ctx.get_or_insert_with(|| {
         let link = (daemon.link)(&daemon.udid, daemon.config.clone());
         let mut session = crate::device::session::Session::new(link, daemon.config.clone());
-        session.set_pause(pause_watch(daemon, request_pause, unknown_hold, in_flight_hold));
+        session.set_pause(pause_watch(daemon, request_pause, unknown_hold, in_flight_hold, request_default_scope));
         let mut ctx = Ctx::new(daemon.udid.clone(), daemon.config.clone(), session);
         ctx.script_recorder = crate::record::script::Slot::new(&daemon.udid, daemon.drafts.clone());
         ctx.scripts = daemon.scripts.clone();
