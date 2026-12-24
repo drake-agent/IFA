@@ -16,17 +16,21 @@
     return field;
   }
 
-  function focusSearch(dismissPopups) {
+  function typeQuery(query, { submit = false, dismissPopups } = {}) {
     let trigger = searchField(true);
     if (!trigger && dismissPopups) {
       dismissPopups();
       trigger = searchField(true);
     }
     if (!trigger) throw new Error('쿠팡 검색창을 찾을 수 없습니다');
+    const before = trigger.value ?? '';
     root.tap(centerOf(trigger), { timeout_ms: 0 });
     root.sleep(400);
-    searchField();
+    if ((searchField().value ?? '') !== before) throw new Error('쿠팡 검색창 내용이 바뀌었습니다');
+    // An identical paste raises value_unchanged, so type would withhold submission.
+    if (submit && before === query) return root.key('Return');
+    return root.type(query, { clear: before !== '', submit });
   }
 
-  root.coupang = { focusSearch, searchField };
+  root.coupang = { typeQuery, searchField };
 })(globalThis);

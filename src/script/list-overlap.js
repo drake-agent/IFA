@@ -1,4 +1,4 @@
-// Read pages of { y, item } rows in display order. This assumes Toss transactions,
+// Read pages of { y, h, item } rows in display order. This assumes Toss transactions,
 // Toss accounts and Coupang orders keep their relative order while scrolling.
 // Toss accounts use 'name' as stableKey when a balance changes in place.
 globalThis.createListReader = function (topY, stableKey) {
@@ -26,9 +26,10 @@ globalThis.createListReader = function (topY, stableKey) {
     return shifts;
   }
 
-  function align(rows, shift) {
+  function align(rows, shift, maxShift) {
     const matches = new Map();
     const used = new Set();
+    let flexed = 0;
     function pair(distance, tolerance, same) {
       for (const row of rows) {
         if (matches.has(row)) continue;
@@ -43,6 +44,27 @@ globalThis.createListReader = function (topY, stableKey) {
 
     // One exact pair anchors the displacement for unmatched balance updates.
     pair(shift, 4, sameItem);
+    // A resized row moves the rows below it together. Extend that block upward
+    // only through consecutive, identical items on both pages.
+    if (shift > 0 && matches.size >= 1) {
+      for (let i = rows.length - 2; i >= 0; i--) {
+        const row = rows[i];
+        const below = matches.get(rows[i + 1]);
+        if (!below || matches.has(row)) continue;
+        const prev = previous[previous.indexOf(below) - 1];
+        if (!prev || used.has(prev) || !sameItem(prev, row)) continue;
+        const rowShift = prev.y - row.y;
+        if (rowShift <= 0 || rowShift > maxShift) continue;
+        const gapDelta = (rows[i + 1].y - row.y) - (below.y - prev.y);
+        const heightDelta = row.h != null && prev.h != null ? row.h - prev.h : null;
+        const fitsHeight = heightDelta !== null && Math.abs(gapDelta - heightDelta) < 4;
+        const fitsDistinct = !sameItem(prev, below) && Math.abs(gapDelta) <= 24 && Math.abs(rowShift - shift) <= 24;
+        if (!fitsHeight && !fitsDistinct) continue;
+        matches.set(row, prev);
+        used.add(prev);
+        flexed++;
+      }
+    }
     // A single row moving down, even beside a fixed bar, cannot establish a rebound.
     if (shift < 0 && used.size < 2) return null;
     if (stableKey && used.size >= 1) {
@@ -56,7 +78,7 @@ globalThis.createListReader = function (topY, stableKey) {
         !moving.every(([curr, prev]) => p.y < prev.y && row.y > curr.y) &&
         !moving.every(([curr, prev]) => p.y > prev.y && row.y < curr.y));
     }
-    return { matches, used };
+    return { matches, used, flexed };
   }
 
   function lexLess(a, b) {
@@ -66,10 +88,11 @@ globalThis.createListReader = function (topY, stableKey) {
 
   function matchPage(rows, height) {
     if (!previous.length || !rows.length) return { matches: new Map(), shift: 0, explained: false };
-    const stationary = align(rows, 0);
-    const repeated = stationary.matches.size === previous.length;
     const step = steps * 0.36 * height; // geometry::scroll_step, with 1% of the screen for rounding per step
     const slack = steps * 0.01 * height;
+    const maxShift = step + slack;
+    const stationary = align(rows, 0, maxShift);
+    const repeated = stationary.matches.size === previous.length;
     // Across a blank reading, an unchanged page gives no evidence of how far either scroll went.
     const expectedShift = steps > 1 && repeated && rows.length === previous.length ? 0 : step;
     // With no known top edge, the first row marks where the list becomes visible.
@@ -77,13 +100,13 @@ globalThis.createListReader = function (topY, stableKey) {
     let best;
     let bestScore;
     let explained = false;
-    for (const shift of candidateShifts(rows, step + slack)) {
-      const aligned = shift === 0 ? stationary : align(rows, shift);
+    for (const shift of candidateShifts(rows, maxShift)) {
+      const aligned = shift === 0 ? stationary : align(rows, shift, maxShift);
       if (!aligned) continue;
-      const { matches, used } = aligned;
+      const { matches, used, flexed } = aligned;
       // Equal rows can fit both new repeats and a movement, forward or zero,
       // that explains the whole page as already read.
-      explained ||= shift >= 0 &&
+      explained ||= !flexed && shift >= 0 &&
         rows.every((row) => matches.has(row) && sameItem(matches.get(row), row)) &&
         previous.every((prev) => used.has(prev) || prev.y - shift < visibleTop);
 
@@ -105,7 +128,7 @@ globalThis.createListReader = function (topY, stableKey) {
       // explain the same pattern with the outgoing rows hidden above the list.
       const distance = Math.abs(expectedShift - shift);
       if (repeated && !gaps && !premature && distance <= slack) intrusion = 0;
-      const score = [gaps, Number(shift < 0), intrusion, Number(premature), distance];
+      const score = [gaps, Number(shift < 0), intrusion, Number(premature), flexed, distance];
       if (!bestScore || lexLess(score, bestScore)) {
         bestScore = score;
         best = { matches, shift };

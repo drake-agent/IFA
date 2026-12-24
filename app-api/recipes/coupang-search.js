@@ -188,9 +188,8 @@ launch(app, { restart });
 sleep(800);
 dismissPopups();
 
-coupang.focusSearch(dismissPopups);
 // Autocomplete can change focus before Return.
-const typed = type(query, { clear: true, submit: false });
+const typed = coupang.typeQuery(query, { dismissPopups });
 if (typed.outcome === 'unknown' || typed.value !== query) {
   throw new Error('쿠팡 검색어 입력을 확인할 수 없습니다');
 }

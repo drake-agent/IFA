@@ -47,13 +47,21 @@ export function validateUdid(udid) {
   return udid;
 }
 
+function unverifiedTyping(part) {
+  const warning = part?.warning?.code ?? part?.warning;
+  if (warning === 'value_unchanged' || warning === 'value_change_unknown') return part.value == null;
+  // A verify recipe can also return { verified: false } without attempting input.
+  return (part?.verified === false && part.value == null && (part.sent === true || 'value' in part)) ||
+    warning === 'value_unreadable' || warning === 'clear_not_observed' || warning === 'value_empty';
+}
+
 // Normalize runner, script and adapter results before trusting a success flag.
 // An explicit unknown always wins, including over a successful outer script.
 export function outcomeOf(result) {
   if (result?.exitCode === 2 || result?.state === 'unknown' || result?.confirmation?.state === 'unknown') return 'unknown';
   for (const part of [result, result?.outputs, result?.answer, result?.output]) {
     if (part?.outcome === 'unknown' || part?.error?.outcome === 'unknown' ||
-        part?.outcomeUnknown === true || part?.error?.outcomeUnknown === true) return 'unknown';
+        part?.outcomeUnknown === true || part?.error?.outcomeUnknown === true || unverifiedTyping(part)) return 'unknown';
   }
   return result?.outcome ?? result?.error?.outcome;
 }

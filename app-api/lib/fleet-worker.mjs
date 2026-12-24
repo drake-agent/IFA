@@ -6,6 +6,16 @@ import { fingerprintReading, isAuthOrLockScreen } from './fleet-workflow.mjs';
 import { outcomeOf, phoneKey, runCheckedRecipe, runnerError, runnerSucceeded } from './ifa-runner.mjs';
 import { setJobState } from './fleet-job-state.mjs';
 
+// Only the immediately preceding draft result can authorize cleanup on this phone.
+function ownsDraft(job, step) {
+  const prepare = job.workflow.steps[job.currentStepIndex - 1];
+  const result = job.stepResults.findLast((r) => r.stepId !== step.id);
+  return prepare?.kind === 'script' && !prepare.code && prepare.recipe === 'kakao-send-prepare' &&
+    prepare.args.stage === 'draft' && prepare.args.app === step.args.app &&
+    prepare.args.room === step.args.room && prepare.args.message === (step.args.expectedMessage ?? step.args.message) &&
+    result?.stepId === prepare.id && result.ok && result.output?.wroteDraft === true;
+}
+
 function visionFailure(result, originalMessage) {
   const error = result?.error || result;
   const code = result?.code || error?.code || 'vision_recovery_failed';
@@ -331,6 +341,10 @@ export class FleetWorker {
 
   async _runScript(job, step, retry = false) {
     const { udid } = job;
+    if (step.recipe === 'kakao-send-cancel' && step.args.clearInput !== false && step.args.clearInput !== 'false' &&
+        !ownsDraft(job, step)) {
+      return { ok: false, code: 'not_owned', message: 'Fleet did not write this draft', outcome: 'not_sent' };
+    }
     const res = step.code
       ? await this.runner.runScriptCode(step.code, step.args, { udid })
       : await runCheckedRecipe(this.runner, step.recipe, step.args, { udid });
@@ -437,6 +451,8 @@ export class FleetWorker {
 
       for (let attempt = 0; attempt <= retries; attempt += 1) {
         if (attempt > 0 && delayMs > 0) await sleep(delayMs);
+        const held = this._heldByPause(udid);
+        if (held) return held;
 
         if (step.recipe) {
           const res = await this.runner.runRecipe(step.recipe, step.args, { udid });

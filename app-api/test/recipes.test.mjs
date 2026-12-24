@@ -575,6 +575,25 @@ const listRecipes = [
   ['coupang-orders', 'orders'],
 ];
 
+for (const [recipe, key] of listRecipes) {
+  test(`${recipe} counts the overlap once when its first row grows by 6pt`, () => {
+    const rows = [...'ABCDEFGHIJ'].map((name, i) => listElement(`${name}, 1,000원`, 200 + 100 * i, 100));
+    const first = visibleList(rows, 0);
+    rows[3].frame.h += 6;
+    for (const row of rows.slice(4)) row.frame.y += 6;
+    const items = readList(recipe, [first, visibleList(rows, 300)])[key];
+    assert.equal(items.map((item) => item.rawLabel[0]).join(''), 'ABCDEFGHIJ');
+
+    // Only two rows overlap when cards are taller; a 6pt resize leaves a single exact anchor.
+    const tall = [...'ABCDEF'].map((name, i) => listElement(`${name}, 1,000원`, 200 + 180 * i, 180));
+    const tallFirst = visibleList(tall, 0);
+    tall[2].frame.h += 6;
+    for (const row of tall.slice(3)) row.frame.y += 6;
+    const tallItems = readList(recipe, [tallFirst, visibleList(tall, 300)])[key];
+    assert.equal(tallItems.map((item) => item.rawLabel[0]).join(''), 'ABCDEF');
+  });
+}
+
 test('Toss and Coupang preserve display order across a forward scroll even with reversed input', () => {
   const rows = Array.from({ length: 10 }, (_, i) => listElement(`항목 ${i}, 1,000원`, 200 + 100 * i));
   // Only the accessibility tree order changes. All visible rows move up together.
@@ -1075,6 +1094,26 @@ function chat(value = '') {
   };
 }
 
+test('a matching bubble below a different button title cannot authorize a send', () => {
+  const phone = chat('hello');
+  phone.room = 'Room B';
+  const read = phone.currentScreen.bind(phone);
+  const bubble = listElement('Room A', 96, 30, 'text');
+  phone.currentScreen = () => {
+    const screen = read();
+    screen.elements[0].role = 'button';
+    screen.elements.unshift(bubble, listElement('Back', 48, 40, 'button'));
+    return screen;
+  };
+  assert.throws(() => runRecipeMock('kakao-send-confirm', approved, phone), /유일하게/);
+  bubble.frame.y = 84;
+  assert.equal(runRecipeMock('kakao-send-cancel', draftArgs, phone).outputs.skippedReason, 'room_mismatch');
+  assert.equal(phone.calls.some((c) => c.cmd === 'tap' || c.cmd === 'type'), false);
+  assert.equal(phone.value, 'hello');
+  phone.room = 'Room A';
+  assert.equal(runRecipeMock('kakao-send-confirm', approved, phone).outputs.sent, true);
+});
+
 test('room digits belong to the name unless separated as a member count', () => {
   const phone = chat('hello');
   phone.room = 'RoomA2';
@@ -1089,6 +1128,19 @@ test('room digits belong to the name unless separated as a member count', () => 
   }
   phone.history = ['12,000원'];
   assert.equal(runRecipeMock('kakao-read', args, phone).outputs.hasMoneyUi, true);
+});
+
+test('cancel leaves a pre-existing identical draft alone when prepare did not write it', () => {
+  const phone = chat('hello');
+  const { wroteDraft } = runRecipeMock('kakao-send-prepare', draftArgs, phone).outputs;
+  assert.equal(wroteDraft, false);
+  for (const flag of [wroteDraft, String(wroteDraft)]) {
+    const { outputs } = runRecipeMock('kakao-send-cancel', { ...draftArgs, wroteDraft: flag }, phone);
+    assert.equal(outputs.cleared, false);
+    assert.equal(outputs.skippedReason, 'not_owned');
+    assert.equal(phone.value, 'hello');
+    assert.equal(phone.writes().length, 0);
+  }
 });
 
 test('cancel requires a room and exact expected message before any phone command', () => {
@@ -1167,6 +1219,36 @@ test('confirm requires exact fresh pre-send evidence for typed and previously pr
   }
 });
 
+test('a matching incoming message cannot prove delivery with a nonempty composer', () => {
+  for (const screen_changed of [false, true]) {
+    const phone = chat('hello');
+    phone.onTap = () => {
+      phone.history.push('hello');
+      return { screen_changed };
+    };
+    const { outputs } = runRecipeMock('kakao-send-confirm', approved, phone);
+    assert.equal(outputs.sent, false);
+    assert.equal(outputs.outcome, 'unknown');
+    assert.equal(outputs.error.code, 'send_unverified');
+    assert.equal(phone.value, 'hello');
+    assert.equal(phone.sends().length, 1);
+  }
+});
+
+test('an unreadable composer needs both a changed screen and a new transcript entry', () => {
+  for (const screen_changed of [false, true]) {
+    const phone = chat('hello');
+    phone.onTap = () => {
+      phone.value = null;
+      phone.history.push('hello');
+      return { screen_changed };
+    };
+    const { outputs } = runRecipeMock('kakao-send-confirm', approved, phone);
+    assert.equal(outputs.sent, screen_changed);
+    if (!screen_changed) assert.equal(outputs.outcome, 'unknown');
+  }
+});
+
 test('confirm requires composer clearance or a new exact transcript entry in the approved room', () => {
   for (const change of [{ missing: true }, { value: null }, { value: 'hello' }, { value: ' ' },
     { value: '', room: 'Room A2' }, { missing: true, history: ['hello', 'hello'] }]) {
@@ -1240,6 +1322,24 @@ test('pre-existing identical text is never retyped or owned by the confirmation'
 });
 
 for (const recipe of ['coupang-search', 'coupang-product']) {
+  test(recipe + ' preserves manual input made during focus and never clears an empty field', () => {
+    const field = { role: 'search_field', value: '', frame: { x: 20, y: 100, w: 300, h: 40 } };
+    const args = { query: 'soap', maxScrolls: 0 };
+    const phone = {
+      calls: [], currentScreen: () => makeReading([field]),
+      onTap() { field.value = 'manual entry'; },
+      onType(text) { field.value = text; },
+    };
+    assert.throws(() => runRecipeMock(recipe, args, phone), /검색/);
+    assert.equal(field.value, 'manual entry');
+    assert.equal(phone.calls.some((c) => ['type', 'key'].includes(c.cmd)), false);
+
+    field.value = '';
+    const { calls } = runRecipeMock(recipe, args, { currentScreen: phone.currentScreen });
+    assert.equal(calls.find((c) => c.cmd === 'type').payload.opts.clear, false);
+    assert.equal(calls.filter((c) => c.cmd === 'key' || c.payload.opts?.submit).length, 1);
+  });
+
   test(recipe + ' requires a search field before writing and submitting', () => {
     const field = { role: 'text_field', value: 'test message', frame: { x: 20, y: 150, w: 300, h: 40 } };
     const search = { ...field, placeholder: '검색' };
@@ -1260,6 +1360,15 @@ for (const recipe of ['coupang-search', 'coupang-product']) {
     }
   });
 }
+
+test('coupang-product resubmits an existing query without a paste that would withhold Return', () => {
+  const field = { role: 'search_field', value: 'soap', frame: { x: 20, y: 100, w: 300, h: 40 } };
+  const { calls } = runRecipeMock('coupang-product', { query: 'soap', maxScrolls: 0 }, {
+    currentScreen: () => makeReading([field]),
+  });
+  assert.equal(calls.some((c) => c.cmd === 'type'), false);
+  assert.deepEqual(calls.filter((c) => c.cmd === 'key').map((c) => c.payload.name), ['Return']);
+});
 
 test('a read failure after clear or send leaves the outcome unknown without repeating input', () => {
   for (const action of ['cancel', 'confirm']) {

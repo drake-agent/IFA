@@ -81,6 +81,7 @@ for (;;) {
 
     rows.push({
       y: el.frame.y,
+      h: el.frame.h,
       item: {
         date: dm ? dm[1] : pageDate,
         merchant: merchant || text,

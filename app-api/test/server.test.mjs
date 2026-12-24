@@ -189,6 +189,75 @@ test('KakaoTalk 2-step send enforces separate confirm token, explicit approval, 
   }
 });
 
+test('HTTP preserves uncertain input and the pause across restart without AI fallback', async (t) => {
+  let calls = 0;
+  let observations = 0;
+  const options = {
+    fleetOptions: { stateDir: tempState(t) },
+    runner: { async runRecipe() {
+      if (++calls > 1) return { ok: true, outputs: {} };
+      return {
+        ok: false, exitCode: 2, outcome: 'unknown', failed_call: { cmd: 'type' },
+        error: { code: 'script_failed', message: 'Typing failed' },
+      };
+    } },
+    aiFallback: async () => { observations++; return { ok: true, answer: {} }; },
+  };
+  let srv = await startTestServer(options);
+  t.after(() => srv.close());
+  const search = () => postJson(srv.baseUrl + '/v1/apps/coupang/search', { query: 'soap', udid: 'phone-a' });
+  const result = await search();
+  assert.equal(result.status, 502);
+  assert.equal(result.body.error.outcome, 'unknown');
+  assert.equal(result.body.path, 'recipe');
+  assert.equal(observations, 0);
+  assert.equal((await search()).body.error.code, 'paused_for_human');
+  await srv.close();
+  srv = await startTestServer(options);
+  assert.equal((await search()).body.error.code, 'paused_for_human');
+  assert.equal(calls, 1);
+  await postJson(srv.baseUrl + '/v1/devices/phone-a/resume', {});
+  assert.equal((await search()).status, 200);
+  assert.equal(calls, 2);
+});
+
+test('HTTP distinguishes unknown input from launch and read-only scrolling', async (t) => {
+  let failure;
+  const srv = await startTestServer({
+    fleetOptions: { stateDir: tempState(t) },
+    runner: { async runRecipe() {
+      return { ok: false, outcome: 'unknown', exitCode: 2, error: { code: 'script_failed' }, ...failure };
+    } },
+    aiFallback: async () => ({ ok: true, answer: {} }),
+  });
+  t.after(() => srv.close());
+  for (const [path, fields, pause] of [
+    ['coupang/search', { inputs_sent: 1, failed_call: { cmd: 'launch' } }, false],
+    ['coupang/search', { inputs_sent: 1 }, false],
+    ['coupang/search', { inputs_sent: 1, failed_call: { cmd: 'tap', outcome: 'not_sent' } }, false],
+    ['coupang/search', { inputs_sent: 4, failed_call: { cmd: 'scroll', outcome: 'unknown' } }, false],
+    ['coupang/orders', { inputs_sent: 1, failed_call: { cmd: 'tap', outcome: 'not_sent' } }, false],
+    ['toss/accounts', { inputs_sent: 3, failed_call: { cmd: 'scroll' } }, false],
+    ['coupang/search', {}, true],
+    ['coupang/product-details', { inputs_sent: 3 }, true],
+    ['coupang/search', { failed_call: { cmd: 'key' } }, true],
+    ['kakao/read', { failed_call: { cmd: 'tap' } }, true],
+  ]) {
+    failure = fields;
+    const result = await postJson(srv.baseUrl + '/v1/apps/' + path, { query: 'soap', room: 'Room A' });
+    assert.equal(result.body.path, pause ? 'recipe' : 'ai');
+    assert.equal(srv.pauseController.status().paused, pause);
+    if (pause) {
+      assert.equal(srv.pauseController.snapshot().default.persistent, true);
+      srv.pauseController.resume();
+    }
+  }
+  failure = { inputs_sent: 1, failed_call: { cmd: 'tap', outcome: 'not_sent' }, error: { code: 'guarded_action' } };
+  const guarded = await postJson(srv.baseUrl + '/v1/apps/toss/accounts', {});
+  assert.equal(guarded.status, 409);
+  assert.equal(srv.pauseController.status().paused, false);
+});
+
 test('read-only AI fallback recovers from real IFA outcome=unknown script_failed, and /ask blocks send/reply & bad schema', async () => {
   const runner = {
     async runRecipe() {
