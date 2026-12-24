@@ -280,6 +280,31 @@ test('unverified send responses cannot become sent even if the script completed'
   }
 });
 
+test('every unverified send shape pauses the phone of the confirmation before its turn ends', async () => {
+  // Real case: the confirm recipe reports unknown, finishes without evidence, or its runner throws.
+  for (const recipe of [
+    async () => ({ ok: false, outcome: 'unknown', error: { code: 'script_failed' } }),
+    async () => ({ ok: true, outputs: {} }),
+    async () => { throw new Error('runner crashed'); },
+  ]) {
+    for (const udid of ['phone-a', null]) {
+      const store = new ConfirmationStore();
+      const queue = new CallQueue();
+      const { confirmationId } = store.createPending({ udid, room: 'Room A', message: 'hello' });
+      const { call } = await confirmAndSend({
+        store, queue, confirmationId,
+        approval: { approve: true, expectedRoom: 'Room A', expectedMessage: 'hello' },
+        send: (pending) => runKakaoAction({ runRecipe: recipe }, 'confirm', pending),
+      });
+      assert.equal(call.confirmation.state, 'unknown');
+      const pause = queue.pauseController.status(udid);
+      assert.equal(pause.paused, true);
+      assert.match(pause.reason, /could not be verified.*Check the phone before resuming/);
+      assert.equal(queue.pauseController.activePause('phone-b') === null, udid !== null);
+    }
+  }
+});
+
 test('a pause while cleanup is queued leaves a single explicit retry available after resume', async () => {
   const store = new ConfirmationStore();
   const pause = new PauseController();

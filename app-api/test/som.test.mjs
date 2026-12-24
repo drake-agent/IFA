@@ -492,6 +492,52 @@ for (const surface of ['HTTP', 'MCP']) {
   });
 }
 
+for (const udid of ['phone-a', undefined]) {
+  test(`typing killed midway pauses ${udid || 'every phone'} until an explicit resume, also after a restart`, async (t) => {
+    // Real case: the OS or an operator kills ifa while an agent is typing on the phone.
+    const stateDir = mkdtempSync(join(tmpdir(), 'ifa-som-killed-'));
+    const previous = process.env.IFA_FLEET_STATE_DIR;
+    process.env.IFA_FLEET_STATE_DIR = stateDir; // The fake ifa keeps its log and gate there.
+    const ifa = heldRunner(stateDir);
+    const options = { ifa: { bin: ifa.bin }, fleetOptions: { stateDir, enforceProcessLock: true } };
+    let srv = await startTestServer(options);
+    t.after(async () => {
+      ifa.release();
+      await srv.close();
+      if (previous === undefined) delete process.env.IFA_FLEET_STATE_DIR;
+      else process.env.IFA_FLEET_STATE_DIR = previous;
+      rmSync(stateDir, { recursive: true, force: true });
+    });
+    const post = async (path, body) => (await postJson(srv.baseUrl + path, body)).body;
+    const type = () => post('/v1/som/type', { udid, text: 'hello' });
+
+    ifa.release();
+    assert.equal((await post('/v1/som/observe', { udid, som: false })).state, 'succeeded');
+    ifa.hold();
+    const started = ifa.calls().length;
+    const typing = type();
+    await ifa.waitForStart(started + 1);
+    ifa.kill();
+    const killed = await typing;
+    assert.equal(killed.error.outcome, 'unknown');
+    assert.equal(killed.error.code, 'invalid_ifa_output');
+    assert.match(killed.error.message, /SIGKILL/);
+
+    ifa.release();
+    assert.equal((await post('/v1/som/tap', { udid, target: '@e1' })).error?.code, 'paused_for_human');
+    assert.equal((await type()).error?.code, 'paused_for_human');
+    assert.equal(ifa.calls().length, started + 1);
+
+    await srv.close();
+    srv = await startTestServer(options);
+    assert.equal((await type()).error?.code, 'paused_for_human');
+    assert.equal(ifa.calls().length, started + 1);
+    assert.equal((await post(`/v1/devices/${udid || 'default'}/resume`, {})).wasPaused, true);
+    assert.equal((await type()).state, 'succeeded');
+    assert.equal(ifa.calls().length, started + 2);
+  });
+}
+
 for (const flags of [['--udid', 'phone-a'], []]) {
   test(`standalone unverified typing persists across commands (${flags[1] || 'unnamed'})`, (t) => {
     const { stateDir, som, inputs } = standalone(t);
