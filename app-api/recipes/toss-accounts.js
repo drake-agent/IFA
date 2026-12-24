@@ -49,7 +49,7 @@ for (;;) {
     const label = el.label.trim();
     if (SKIP_LABELS.test(label)) continue;
     const item = parseAccountLabel(label);
-    if (item) rows.push({ y: el.frame.y, item });
+    if (item) rows.push({ y: el.frame.y, h: el.frame.h, item });
   }
   accounts.push(...newAccounts(rows, screenSize(cur).height));
 

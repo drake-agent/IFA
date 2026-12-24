@@ -7,13 +7,13 @@ import { outcomeOf, phoneKey, runCheckedRecipe, runnerError, runnerSucceeded } f
 import { setJobState } from './fleet-job-state.mjs';
 
 // Only the immediately preceding draft result can authorize cleanup on this phone.
-function ownsDraft(job, args) {
+function ownsDraft(job, step) {
   const prepare = job.workflow.steps[job.currentStepIndex - 1];
-  const result = job.stepResults.at(-1);
+  const result = job.stepResults.findLast((r) => r.stepId !== step.id);
   return prepare?.kind === 'script' && !prepare.code && prepare.recipe === 'kakao-send-prepare' &&
-    prepare.args.stage === 'draft' && prepare.args.app === args.app &&
-    prepare.args.room === args.room && prepare.args.message === (args.expectedMessage ?? args.message) &&
-    result?.ok && result.output?.wroteDraft === true;
+    prepare.args.stage === 'draft' && prepare.args.app === step.args.app &&
+    prepare.args.room === step.args.room && prepare.args.message === (step.args.expectedMessage ?? step.args.message) &&
+    result?.stepId === prepare.id && result.ok && result.output?.wroteDraft === true;
 }
 
 function visionFailure(result, originalMessage) {
@@ -342,7 +342,7 @@ export class FleetWorker {
   async _runScript(job, step, retry = false) {
     const { udid } = job;
     if (step.recipe === 'kakao-send-cancel' && step.args.clearInput !== false && step.args.clearInput !== 'false' &&
-        !ownsDraft(job, step.args)) {
+        !ownsDraft(job, step)) {
       return { ok: false, code: 'not_owned', message: 'Fleet did not write this draft', outcome: 'not_sent' };
     }
     const res = step.code

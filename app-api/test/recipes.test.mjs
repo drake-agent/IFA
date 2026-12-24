@@ -583,6 +583,14 @@ for (const [recipe, key] of listRecipes) {
     for (const row of rows.slice(4)) row.frame.y += 6;
     const items = readList(recipe, [first, visibleList(rows, 300)])[key];
     assert.equal(items.map((item) => item.rawLabel[0]).join(''), 'ABCDEFGHIJ');
+
+    // Only two rows overlap when cards are taller; a 6pt resize leaves a single exact anchor.
+    const tall = [...'ABCDEF'].map((name, i) => listElement(`${name}, 1,000원`, 200 + 180 * i, 180));
+    const tallFirst = visibleList(tall, 0);
+    tall[2].frame.h += 6;
+    for (const row of tall.slice(3)) row.frame.y += 6;
+    const tallItems = readList(recipe, [tallFirst, visibleList(tall, 300)])[key];
+    assert.equal(tallItems.map((item) => item.rawLabel[0]).join(''), 'ABCDEF');
   });
 }
 

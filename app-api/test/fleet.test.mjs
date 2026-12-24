@@ -1527,6 +1527,44 @@ test('Fleet cancel cannot clear a draft that prepare found already typed', async
   assert.deepEqual(calls, ['kakao-send-prepare', 'kakao-send-prepare']);
 });
 
+test('Fleet cancel keeps draft ownership across a retry after a pre-input failure', async (t) => {
+  const stateDir = makeTempDir();
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const device = 'phone-a';
+  const args = { room: 'Room A', message: 'hello' };
+  let composer = '';
+  let cancelAttempts = 0;
+  const fleet = new FleetManager({
+    stateDir, captureScreenshotOnStuck: false,
+    runner: { async runRecipe(recipe) {
+      if (recipe === 'kakao-send-prepare') {
+        composer = args.message;
+        return { ok: true, outputs: { prepared: true, ...args, typedValue: composer, wroteDraft: true } };
+      }
+      cancelAttempts += 1;
+      if (cancelAttempts === 1) {
+        return { ok: false, outcome: 'not_sent', error: { code: 'no_device', message: 'disconnected' } };
+      }
+      composer = '';
+      return { ok: true, outputs: { cleared: true } };
+    } },
+  });
+  const workflow = { steps: [
+    { recipe: 'kakao-send-prepare', args: { ...args, stage: 'draft' } },
+    { recipe: 'kakao-send-cancel', args },
+  ] };
+  const { jobId } = fleet.enqueue({ device, workflow });
+  const stuck = await fleet.waitForJob(jobId);
+  assert.equal(stuck.state, 'paused_stuck');
+  assert.equal(cancelAttempts, 1);
+  assert.equal(composer, 'hello');
+  fleet.resumeDevice(device, { action: 'retry' });
+  const done = await fleet.waitForJob(jobId);
+  assert.equal(done.state, 'done');
+  assert.equal(cancelAttempts, 2);
+  assert.equal(composer, '');
+});
+
 test('Fleet never retries an unverified Kakao clear through vision', async (t) => {
   const stateDir = makeTempDir();
   let attempts = 0;

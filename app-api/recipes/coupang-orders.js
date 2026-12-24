@@ -65,6 +65,7 @@ for (;;) {
     if (!pm && !sm) continue;
     rows.push({
       y: el.frame.y,
+      h: el.frame.h,
       item: {
         date: pageDate,
         status: sm ? sm[1] : null,
