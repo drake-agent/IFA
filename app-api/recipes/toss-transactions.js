@@ -92,7 +92,7 @@ for (;;) {
   }
   const added = newTransactions(rows, screenSize(cur).height, pageDate);
   transactions.push(...added.slice(0, limit - transactions.length));
-  const stuck = rows.length > 0 && added.length === 0;
+  const stuck = rows.length > 0 && added.length === 0 && !newTransactions.isHolding();
 
   if (transactions.length >= limit || scrolls >= maxScrolls || stuck) break;
   const moved = scroll('down');

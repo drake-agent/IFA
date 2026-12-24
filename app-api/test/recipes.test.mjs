@@ -735,10 +735,29 @@ for (const [recipe, key] of listRecipes) {
       // One page per reading at maxScrolls 6, so every scroll reports a change.
       const result = readList(recipe, Array(7).fill(page));
       assert.equal(result.count, count);
-      // Only toss-transactions stops when a page adds nothing.
-      assert.equal(result.scrolls, recipe === 'toss-transactions' ? 1 : 6);
+      assert.equal(result.scrolls, 6);
     });
   }
+
+  test(`Real case: a commuter with 20 equal fares still gets the shops below them from ${recipe}`, () => {
+    const labels = [...Array(20).fill(bus), '가게 A, -1,000원', '가게 B, -2,000원', '가게 C, -3,000원'];
+    const rows = labels.map((label, i) => listElement(label, 164 + 76 * i));
+    // The last scroll ends with the last shop at 772.
+    const pages = [0, 304, 608, 912, 1064].map((offset) => visibleList(rows, offset));
+    // coupang-orders returns at most 20 rows.
+    const expected = recipe === 'coupang-orders' ? labels.slice(0, 20) : labels;
+    assert.deepEqual(readList(recipe, pages)[key].map((item) => item.rawLabel), expected);
+  });
+
+  test(`Real case: a commuter with 11 fares 96pt apart still gets the shop below them from ${recipe}`, () => {
+    const labels = [...Array(11).fill(bus), '가게 A, -1,000원'];
+    const rows = labels.map((label, i) => listElement(label, 164 + 96 * i));
+    const items = readList(recipe, [0, 300, 600].map((offset) => visibleList(rows, offset)))[key];
+    assert.equal(items.at(-1).rawLabel, labels.at(-1));
+    // Without a known top edge the other recipes miss some of these repeats.
+    if (recipe === 'toss-transactions') assert.deepEqual(items.map((item) => item.rawLabel), labels);
+    else assert.ok(items.length >= 9, `${items.length} rows`);
+  });
 }
 
 test('Real case: a person scrolling a full step past a shop keeps the new equal fare below it', () => {
@@ -761,10 +780,9 @@ for (const [recipe, key] of listRecipes) {
     assert.deepEqual(result[key].map((item) => item.rawLabel), rows.map((row) => row.label));
   });
 
-  test(`${recipe} counts an identical page as not moved after a 304pt scroll at 76pt spacing`, () => {
+  test(`${recipe} does not count an unconfirmed final repeat across two 304pt scrolls at 76pt spacing`, () => {
     const rows = Array.from({ length: 16 }, (_, i) => listElement('카페, 1,000원', 240 + 76 * i, 76));
     const pages = [0, 304, 608].map((offset) => visibleList(rows, offset));
-    assert.deepEqual(pages[2], pages[1]);
     assert.equal(readList(recipe, pages).count, 12);
   });
 

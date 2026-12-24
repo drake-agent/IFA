@@ -6,6 +6,9 @@ globalThis.createListReader = function (topY, stableKey) {
   let previous = [];
   let steps = 1;
   let lastDate = null;
+  // Rows that may repeat ones already read. A later page with certainly new rows shows
+  // that the list moved and releases them; they are dropped when the reading ends first.
+  let held = [];
 
   function sameItem({ item: a }, { item: b }) {
     return a.rawLabel === b.rawLabel && (b.date === null || a.date === b.date);
@@ -62,7 +65,7 @@ globalThis.createListReader = function (topY, stableKey) {
   }
 
   function matchPage(rows, height) {
-    if (!previous.length || !rows.length) return { matches: new Map(), shift: 0 };
+    if (!previous.length || !rows.length) return { matches: new Map(), shift: 0, explained: false };
     const stationary = align(rows, 0);
     const repeated = stationary.matches.size === previous.length;
     const step = steps * 0.36 * height; // geometry::scroll_step, with 1% of the screen for rounding per step
@@ -73,13 +76,14 @@ globalThis.createListReader = function (topY, stableKey) {
     const visibleTop = topY || rows[0].y;
     let best;
     let bestScore;
+    let explained = false;
     for (const shift of candidateShifts(rows, step + slack)) {
       const aligned = shift === 0 ? stationary : align(rows, shift);
       if (!aligned) continue;
       const { matches, used } = aligned;
-      // Equal rows can fit both a short scroll and new repeats. When a scroll explains the
-      // whole page as already read, take the shortest one: a missed repeat beats an invented charge.
-      const alreadyRead = shift >= 0 &&
+      // Equal rows can fit both new repeats and a movement, forward or zero,
+      // that explains the whole page as already read.
+      explained ||= shift >= 0 &&
         rows.every((row) => matches.has(row) && sameItem(matches.get(row), row)) &&
         previous.every((prev) => used.has(prev) || prev.y - shift < visibleTop);
 
@@ -101,17 +105,17 @@ globalThis.createListReader = function (topY, stableKey) {
       // explain the same pattern with the outgoing rows hidden above the list.
       const distance = Math.abs(expectedShift - shift);
       if (repeated && !gaps && !premature && distance <= slack) intrusion = 0;
-      const score = [Number(!alreadyRead), alreadyRead ? shift : 0, gaps, Number(shift < 0), intrusion, Number(premature), distance];
+      const score = [gaps, Number(shift < 0), intrusion, Number(premature), distance];
       if (!bestScore || lexLess(score, bestScore)) {
         bestScore = score;
         best = { matches, shift };
       }
     }
-    return best;
+    return { ...best, explained };
   }
 
-  return function newItems(rows, height, lastHeaderDate = null) {
-    const { matches, shift } = matchPage(rows, height);
+  function newItems(rows, height, lastHeaderDate = null) {
+    const { matches, shift, explained } = matchPage(rows, height);
     steps = rows.length ? 1 : previous.length ? steps + 1 : 1;
     // A rebound reveals no new rows. Keep the furthest page and its date.
     if (shift < 0) return [];
@@ -125,6 +129,14 @@ globalThis.createListReader = function (topY, stableKey) {
     }
     if (lastHeaderDate !== null) lastDate = lastHeaderDate;
     if (rows.length) previous = rows;
-    return items;
-  };
+    if (!items.length) return [];
+    held.push(...items);
+    if (explained) return [];
+    const confirmed = held;
+    held = [];
+    return confirmed;
+  }
+
+  newItems.isHolding = () => held.length > 0;
+  return newItems;
 };
