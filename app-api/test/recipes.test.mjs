@@ -719,6 +719,39 @@ function* scrollCases(count = 500) {
 }
 
 for (const [recipe, key] of listRecipes) {
+  test(`Real case: a person whose list ends 100pt into a scroll gets no extra equal row from ${recipe}`, () => {
+    const shop = '가게 A, -1,000원';
+    const result = readList(recipe, [
+      [listElement(shop, 200), ...[400, 600, 800].map((y) => listElement(bus, y))],
+      [300, 500, 700].map((y) => listElement(bus, y)),
+    ]);
+    assert.equal(result.count, 4);
+    assert.deepEqual(result[key].map((item) => item.rawLabel), [shop, bus, bus, bus]);
+  });
+
+  for (const [count, spacing] of [[9, 76], [5, 152]]) {
+    test(`Real case: a person whose list is stuck on ${count} equal rows gets each row once from ${recipe}`, () => {
+      const page = Array.from({ length: count }, (_, i) => listElement(bus, 164 + spacing * i));
+      // One page per reading at maxScrolls 6, so every scroll reports a change.
+      const result = readList(recipe, Array(7).fill(page));
+      assert.equal(result.count, count);
+      // Only toss-transactions stops when a page adds nothing.
+      assert.equal(result.scrolls, recipe === 'toss-transactions' ? 1 : 6);
+    });
+  }
+}
+
+test('Real case: a person scrolling a full step past a shop keeps the new equal fare below it', () => {
+  const shop = '가게 A, -1,000원';
+  // A 100pt scroll also fits the fares, but would leave the shop visible at 140.
+  const { transactions } = readList('toss-transactions', [
+    [listElement(shop, 240), ...[340, 540, 740].map((y) => listElement(bus, y))],
+    [240, 440, 640].map((y) => listElement(bus, y)),
+  ]);
+  assert.deepEqual(transactions.map((t) => t.rawLabel), [shop, bus, bus, bus, bus]);
+});
+
+for (const [recipe, key] of listRecipes) {
   test(`${recipe} keeps a new repeat at the same y across a blank page and 600pt of scrolling`, () => {
     const rows = Array.from({ length: 18 }, (_, i) =>
       listElement(`${i === 3 || i === 11 ? '카페' : '항목 ' + i}, 1,000원`, 140 + 75 * i, 75));
@@ -728,10 +761,11 @@ for (const [recipe, key] of listRecipes) {
     assert.deepEqual(result[key].map((item) => item.rawLabel), rows.map((row) => row.label));
   });
 
-  test(`${recipe} reads all identical rows across two 304pt scrolls at 76pt spacing`, () => {
+  test(`${recipe} counts an identical page as not moved after a 304pt scroll at 76pt spacing`, () => {
     const rows = Array.from({ length: 16 }, (_, i) => listElement('카페, 1,000원', 240 + 76 * i, 76));
     const pages = [0, 304, 608].map((offset) => visibleList(rows, offset));
-    assert.equal(readList(recipe, pages).count, 16);
+    assert.deepEqual(pages[2], pages[1]);
+    assert.equal(readList(recipe, pages).count, 12);
   });
 
   test(`${recipe} counts an unchanged page of identical rows once across a blank reading`, () => {
