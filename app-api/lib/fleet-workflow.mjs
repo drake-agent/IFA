@@ -18,10 +18,6 @@ function canonicalStringify(value) {
   return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalStringify(value[k])}`).join(',')}}`;
 }
 
-export function extractCauseCode(result) {
-  return result?.reason?.code || result?.error?.code || 'step_failed';
-}
-
 export function isAuthOrLockScreen(reading) {
   const elements = reading?.elements || [];
   const text = elements
@@ -186,6 +182,15 @@ export function normalizeWorkflow(input, policy = {}) {
         }
       } else if (s.recipe) {
         assertRecipeAllowed(s.recipe, { allowedRecipes, blockedRecipes, forVerify: false });
+        // Validate before CLI string conversion, recovery or a stuck-job screenshot can run.
+        if (s.recipe === 'kakao-send-cancel' && args.clearInput !== false && args.clearInput !== 'false') {
+          const expected = args.expectedMessage ?? args.message;
+          if (![args.room, expected].every((v) => typeof v === 'string' && v.trim())) {
+            throw Object.assign(new Error('Draft cleanup requires a room and expected message'), {
+              status: 400, code: 'invalid_request',
+            });
+          }
+        }
       } else {
         throw Object.assign(new Error(`script step "${id}" requires \`recipe\` (or \`code\` when enabled)`), {
           status: 400,

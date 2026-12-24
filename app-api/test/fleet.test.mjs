@@ -1,15 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { heldRunner } from './held-runner.mjs';
 import { FleetManager } from '../lib/fleet.mjs';
+import { acquireProcessLock } from '../lib/fleet-store.mjs';
 import { PauseController } from '../lib/pause.mjs';
 import { SomController } from '../lib/som-controller.mjs';
 import { JOB_TRANSITIONS, TERMINAL, setJobState } from '../lib/fleet-job-state.mjs';
 import { createAppApiServer } from '../lib/http.mjs';
+import { handleFleetRoute } from '../lib/http-fleet.mjs';
 import { createAppApiMcpHandler } from '../lib/mcp.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -75,7 +79,10 @@ test('one stuck iPhone auto-pauses with screenshot while other iPhones finish un
     assert.equal(r1.state, 'done');
     assert.equal(r3.state, 'done');
     assert.equal(r2.state, 'paused_stuck');
-    assert.ok(r2.stuckScreenshotPath && existsSync(r2.stuckScreenshotPath));
+    // The pause is observable before the optional screenshot finishes.
+    await new Promise((resolve) => setImmediate(resolve));
+    const screenshotPath = fleet.getJob(j2.jobId).stuckScreenshotPath;
+    assert.ok(screenshotPath && existsSync(screenshotPath));
 
     // Phone 02's follow-up job stays safely queued behind the stuck job.
     assert.equal(fleet.getJob(j2Followup.jobId).state, 'queued');
@@ -345,6 +352,76 @@ test('canary rejects a genuinely not-ready phone at doctor without enqueueing, a
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+function fleetSnapshot(dir) {
+  const paths = ['devices.json', 'state.json', 'fleet.lock', ...readdirSync(join(dir, 'logs')).map((name) => join('logs', name))];
+  return Object.fromEntries(paths.map((name) => {
+    const path = join(dir, name);
+    return [name, existsSync(path) ? readFileSync(path, 'utf8') : null];
+  }));
+}
+
+test('fleet log lookups reject a mistyped alias without registering a ready device or writing logs', async (t) => {
+  const stateDir = makeTempDir();
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const fleet = new FleetManager({ stateDir, enforceProcessLock: true });
+  fleet.registerDevice({ udid: 'device-a', alias: 'phone-01' });
+  fleet.registerDevice({ udid: 'device-b', alias: 'phone-02' });
+  const before = fleetSnapshot(stateDir);
+  const cli = await runLocalFleetCli(['logs', 'phone-2'], { stateDir, bin: makeFakeIfa(stateDir).bin });
+  assert.equal(cli.code, 1);
+  assert.equal(JSON.parse(cli.err).error.code, 'device_not_found');
+  assert.throws(() => fleet.readDeviceLogs('phone-2'), { code: 'device_not_found', status: 404 });
+  const url = new URL('http://localhost/v1/fleet/devices/phone-2/logs');
+  await assert.rejects(handleFleetRoute({ method: 'GET', pathname: url.pathname, url, fleet }), {
+    code: 'device_not_found', status: 404,
+  });
+  const mcp = createAppApiMcpHandler({ runner: {}, fleet });
+  const reply = await mcp.handleMessage({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'fleet_logs', arguments: { device: 'phone-2' } },
+  });
+  assert.equal(reply.result.isError, true);
+  assert.equal(JSON.parse(reply.result.content[0].text).error.code, 'device_not_found');
+  assert.equal(fleet.readDeviceLogs('DEVICE-B').alias, 'phone-02');
+  assert.equal(fleet.getStatus().summary.total, 2);
+  assert.deepEqual(fleetSnapshot(stateDir), before);
+  fleet.close();
+});
+
+test('read-only status keeps only jobs updated during the live lock session running', (t) => {
+  const stateDir = makeTempDir();
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const owner = new FleetManager({ stateDir, enforceProcessLock: true });
+  const { startedAt } = JSON.parse(readFileSync(owner.lockPath));
+  const jobs = ['current', 'stale'].map((udid, i) => {
+    owner.registerDevice({ udid });
+    return {
+      udid, jobId: udid, state: 'running', currentStepIndex: 0,
+      workflow: { name: 'demo', steps: [{ recipe: 'demo' }] },
+      updatedAt: new Date(Date.parse(startedAt) - i).toISOString(),
+    };
+  });
+  writeFileSync(owner.statePath, JSON.stringify({ jobs, activeJobs: { current: 'current', stale: 'stale' } }));
+  const before = fleetSnapshot(stateDir);
+  const reader = new FleetManager({ stateDir, autoStartWorkers: false });
+  assert.equal(reader.getJob('current').state, 'running');
+  assert.equal(reader.getJob('stale').state, 'paused_stuck');
+  assert.equal(reader.getJob('stale').stuckOutcomeUnknown, true);
+  assert.equal(reader.getStatus().summary.paused, 1);
+  reader.close();
+  assert.deepEqual(fleetSnapshot(stateDir), before);
+  owner.close();
+
+  const offline = new FleetManager({ stateDir, autoStartWorkers: false });
+  assert.equal(offline.getJob('current').state, 'paused_stuck');
+  assert.equal(offline.getStatus().summary.paused, 2);
+  const restarted = new FleetManager({ stateDir, enforceProcessLock: true });
+  assert.equal(restarted.getJob('current').stuckReason, 'interrupted_before_completion');
+  restarted.close();
 });
 
 test('fleet persists state across restarts and safely marks crash-interrupted jobs as paused_stuck', () => {
@@ -1061,7 +1138,7 @@ function runLocalFleetCli(args, { bin, stateDir }) {
   return new Promise((resolveCli) => {
     const child = spawn(process.execPath, [FLEET_CLI, ...args], {
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, IFA_BIN: bin, IFA_FLEET_STATE_DIR: stateDir },
+      env: { ...process.env, APP_API_SERVER: '', IFA_BIN: bin, IFA_FLEET_STATE_DIR: stateDir },
     });
     let out = '';
     let err = '';
@@ -1113,4 +1190,275 @@ test('local fleet-cli runs a SoM scroll step on the runner and a paused phone bl
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// Real case: a Fleet process is killed and two processes restart at once; both read the dead owner's fleet.lock.
+for (const racedCheck of [1, 2]) {
+  test(`two processes reclaiming a killed owner's fleet.lock leave one writer (rival arrives at liveness check ${racedCheck})`, async (t) => {
+    const stateDir = makeTempDir();
+    const lockPath = join(stateDir, 'fleet.lock');
+    const deadPid = spawnSync(process.execPath, ['-e', '']).pid;
+    writeFileSync(lockPath, JSON.stringify({ pid: deadPid }));
+    const store = new URL('../lib/fleet-store.mjs', import.meta.url).href;
+    const code = `const { acquireProcessLock } = await import(${JSON.stringify(store)});
+      try { acquireProcessLock(${JSON.stringify(lockPath)}, ${JSON.stringify(stateDir)}); console.log('won'); }
+      catch (err) { console.log(err.code); }
+      setInterval(() => {}, 1000);`;
+    const lockPid = () => JSON.parse(readFileSync(lockPath, 'utf8')).pid;
+    let rival;
+    t.after(() => {
+      rival?.kill('SIGKILL');
+      rmSync(stateDir, { recursive: true, force: true });
+    });
+
+    const realKill = process.kill.bind(process);
+    let checks = 0;
+    const kill = t.mock.method(process, 'kill', (pid, signal) => {
+      if (pid === deadPid && ++checks === racedCheck) {
+        rival = spawn(process.execPath, ['--input-type=module', '-e', code], { stdio: ['ignore', 'pipe', 'ignore'] });
+        // The first check is before the reclaim, so the rival takes the lock; at the second it has to wait.
+        const until = Date.now() + (racedCheck === 1 ? 10_000 : 1000);
+        const nap = new Int32Array(new SharedArrayBuffer(4));
+        while (lockPid() === deadPid && Date.now() < until) Atomics.wait(nap, 0, 0, 20);
+      }
+      return realKill(pid, signal);
+    });
+    let mine = 'won';
+    try {
+      acquireProcessLock(lockPath, stateDir);
+    } catch (err) {
+      mine = err.code;
+    }
+    kill.mock.restore();
+
+    assert.ok(rival, 'the rival ran');
+    const [line] = await once(rival.stdout, 'data');
+    assert.deepEqual([mine, String(line).trim()].sort(), ['fleet_state_locked', 'won']);
+    assert.equal(lockPid(), mine === 'won' ? process.pid : rival.pid);
+  });
+}
+
+test('local resume holds fleet.lock until the resumed worker has saved its result and exited', async (t) => {
+  const stateDir = makeTempDir();
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const runner = heldRunner(stateDir);
+  const options = { stateDir, enforceProcessLock: true, autoStartWorkers: false };
+  const seed = new FleetManager(options);
+  seed.pauseDevice('phone-a');
+  const { jobId } = seed.enqueue({ device: 'phone-a', workflow: { recipe: 'first' } });
+  seed.close();
+
+  const cli = runLocalFleetCli(['resume', 'phone-a'], { bin: runner.bin, stateDir });
+  try {
+    await runner.waitForStart();
+    assert.throws(() => new FleetManager(options), { code: 'fleet_state_locked' });
+    const before = fleetSnapshot(stateDir);
+    const reader = new FleetManager({ stateDir, autoStartWorkers: false });
+    const status = await runLocalFleetCli(['status', '--json'], { bin: runner.bin, stateDir });
+    assert.equal(status.code, 0, status.err);
+    for (const board of [JSON.parse(status.out), reader.getStatus()]) {
+      assert.equal(board.devices[0].activeJob.state, 'running');
+      assert.equal(board.devices[0].activeJob.stuckOutcomeUnknown, false);
+      assert.equal(board.summary.running, 1);
+      assert.equal(board.summary.paused, 0);
+    }
+    reader.close();
+    assert.deepEqual(fleetSnapshot(stateDir), before);
+  } finally {
+    runner.release();
+    await cli;
+  }
+  assert.equal((await cli).code, 0);
+  assert.equal(existsSync(join(stateDir, 'fleet.lock')), false);
+  const next = new FleetManager(options);
+  assert.equal(next.getJob(jobId).state, 'done');
+  next.pauseDevice('phone-b');
+  next.close();
+  assert.equal(JSON.parse(readFileSync(join(stateDir, 'state.json'))).paused['phone-b'].paused, true);
+});
+
+for (const [label, failure, unknown] of [
+  ['explicit unknown', { outcome: 'unknown' }, true],
+  ['read-only flag with explicit unknown', { readOnly: true, outcome: 'unknown' }, true],
+  ['completed recovery with uncertain input', { ok: true, answer: { outcome: 'unknown' } }, true],
+  ['unverified mutating recovery', { error: { code: 'agent_disconnected' } }, true],
+  ['unknown flag', { outcomeUnknown: true }, true],
+  ['mutating timeout', { error: { code: 'ai_fallback_timeout' } }, true],
+  ['timeout error', { error: { code: 'ETIMEDOUT' } }, true],
+  ['confirmed not sent', { outcome: 'not_sent', error: { code: 'ai_fallback_timeout' } }, false],
+  ['read-only timeout', { readOnly: true, error: { code: 'ai_fallback_timeout' } }, false],
+]) {
+  test(`vision recovery preserves retry safety for ${label}`, async (t) => {
+    const stateDir = makeTempDir();
+    t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+    let calls = 0;
+    let request;
+    const { fleet } = createAppApiServer({
+      ...TEST_AUTH,
+      runner: { runRecipe: async () => ({ ok: ++calls > 1, outcome: 'not_sent' }) },
+      aiFallback: async (payload) => {
+        request = payload;
+        return { ok: false, ...failure };
+      },
+      fleetOptions: { stateDir },
+    });
+    const device = 'phone-a';
+    const { jobId } = fleet.enqueue({ device, workflow: { recipe: 'first', fallback: 'vision' } });
+    const stuck = await fleet.waitForJob(jobId);
+    assert.equal(request.readOnly, false);
+    assert.equal(stuck.state, 'paused_stuck');
+    assert.equal(stuck.stuckOutcomeUnknown, unknown);
+    if (failure.error) assert.equal(stuck.error.code, failure.error.code);
+    if (unknown) {
+      assert.throws(() => fleet.resumeDevice(device), { code: 'unknown_outcome_confirmation_required' });
+      assert.equal(calls, 1);
+    } else {
+      fleet.resumeDevice(device);
+      assert.equal((await fleet.waitForJob(jobId)).state, 'done');
+    }
+  });
+}
+
+for (const stage of ['observe', 'recovery']) {
+  test(`a pause during ${stage} defers the next vision action without reporting an unknown outcome`, async (t) => {
+    const stateDir = makeTempDir();
+    t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+    const device = 'phone-a';
+    let scripts = 0;
+    let recoveries = 0;
+    const fleet = new FleetManager({
+      stateDir,
+      runner: { runRecipe: async () => ({ ok: ++scripts > 1, outcome: 'not_sent' }) },
+      somController: { observe: async () => {
+        if (stage === 'observe') fleet.pauseDevice(device);
+      } },
+      visionHandler: async () => {
+        recoveries++;
+        if (stage === 'recovery') fleet.pauseDevice(device);
+        return { ok: true, retryStep: true };
+      },
+    });
+    const { jobId } = fleet.enqueue({ device, workflow: { recipe: 'first', fallback: 'vision' } });
+    const held = await fleet.waitForJob(jobId);
+    assert.equal(scripts, 1);
+    assert.equal(recoveries, stage === 'observe' ? 0 : 1);
+    assert.equal(held.heldByPause, true);
+    assert.equal(held.stuckOutcomeUnknown, false);
+    assert.equal(held.error, null);
+    fleet.resumeDevice(device);
+    assert.equal((await fleet.waitForJob(jobId)).state, 'done');
+    assert.equal(scripts, 2);
+  });
+}
+
+test('unknown step pauses inside the device lock before queued input or a slow failure screenshot', { timeout: 5000 }, async (t) => {
+  const stateDir = makeTempDir();
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const started = Promise.withResolvers();
+  const step = Promise.withResolvers();
+  const shot = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let inputs = 0;
+  const runner = {
+    runRecipe() {
+      started.resolve();
+      return step.promise;
+    },
+    async screenshot({ outputPath }) {
+      shot.resolve(JSON.parse(readFileSync(join(stateDir, 'state.json'))));
+      await release.promise;
+      writeFileSync(outputPath, 'fake');
+      return { ok: true };
+    },
+  };
+  const { fleet, queue } = createAppApiMcpHandler({ runner, fleetOptions: { stateDir } });
+  const udid = 'phone-a';
+  const { jobId } = fleet.enqueue({ device: udid, workflow: { recipe: 'first', pauseOnError: false } });
+  await started.promise;
+  const queued = queue.enqueue({ app: 'som', action: 'type', udid }, () => {
+    inputs++;
+    return { state: 'succeeded' };
+  });
+  step.resolve({ ok: false, outcome: 'unknown' });
+  const saved = await shot.promise;
+  try {
+    assert.equal((await queued).error?.code, 'paused_for_human');
+    assert.equal(inputs, 0);
+    assert.equal(saved.jobs[0].state, 'paused_stuck');
+    assert.equal(saved.jobs[0].stuckOutcomeUnknown, true);
+    assert.equal(saved.paused[udid].paused, true);
+    assert.equal(fleet.getStatus().devices[0].state, 'paused');
+    const other = await queue.enqueue({ app: 'som', action: 'type', udid: 'phone-b' }, () => ({}));
+    assert.equal(other.state, 'succeeded');
+    fleet.resumeDevice(udid, { action: 'abort' });
+  } finally {
+    release.resolve();
+    await queue.runExclusive(udid, () => {});
+  }
+  assert.equal(fleet.getJob(jobId).state, 'failed');
+  assert.equal(fleet.getJob(jobId).stuckScreenshotPath, null);
+});
+
+test('unverified SoM typing blocks the next Fleet input and requires confirmation to retry', async (t) => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let calls = 0;
+  const fleet = makeSomFleet(dir, {
+    async typeText() {
+      calls++;
+      return { ok: true, verified: false, value: null, warning: { code: 'value_unreadable' } };
+    },
+  });
+  const type = { kind: 'som', action: 'type', text: 'hello' };
+  const { jobId } = fleet.enqueue({ device: 'som-01', workflow: { steps: [type, type] } });
+  const stuck = await fleet.waitForJob(jobId);
+  assert.equal(calls, 1);
+  assert.equal(stuck.state, 'paused_stuck');
+  assert.equal(stuck.stuckOutcomeUnknown, true);
+  assert.equal(stuck.error.code, 'type_not_verified');
+  rejectsPlainRetry(fleet);
+});
+
+test('Fleet refuses incomplete Kakao draft cleanup before running any device command', (t) => {
+  const stateDir = makeTempDir();
+  const commands = [];
+  const runner = {
+    runRecipe() { commands.push('recipe'); },
+    screenshot() { commands.push('screenshot'); },
+  };
+  const fleet = new FleetManager({ runner, stateDir });
+  t.after(() => {
+    fleet.close();
+    rmSync(stateDir, { recursive: true, force: true });
+  });
+  fleet.registerDevice({ udid: 'phone-a', ready: true });
+  for (const args of [{}, { room: 'Room A' }, { message: 'hello' }, { room: 'Room A', expectedMessage: ' ' },
+    { room: 'Room A', message: 'hello', expectedMessage: 1 }]) {
+    const workflow = { recipe: 'kakao-send-cancel', args };
+    assert.throws(() => fleet.enqueue({ device: 'phone-a', workflow }), { code: 'invalid_request' });
+  }
+  assert.deepEqual(commands, []);
+});
+
+test('Fleet never retries an unverified Kakao clear through vision', async (t) => {
+  const stateDir = makeTempDir();
+  let attempts = 0;
+  let recoveries = 0;
+  const fleet = new FleetManager({
+    stateDir, captureScreenshotOnStuck: false,
+    runner: { async runRecipe() { attempts++; return { ok: true, outputs: { cleared: false, outcome: 'unknown' } }; } },
+    visionHandler: async () => { recoveries++; return { ok: true, retryStep: true }; },
+  });
+  t.after(() => {
+    fleet.close();
+    rmSync(stateDir, { recursive: true, force: true });
+  });
+  fleet.registerDevice({ udid: 'phone-a', ready: true });
+  const workflow = { recipe: 'kakao-send-cancel', args: { room: 'Room A', message: 'hello' }, fallback: 'vision' };
+  const { jobId } = fleet.enqueue({ device: 'phone-a', workflow });
+  const job = await fleet.waitForJob(jobId);
+  assert.equal(job.state, 'paused_stuck');
+  assert.equal(job.stuckOutcomeUnknown, true);
+  assert.equal(attempts, 1);
+  assert.equal(recoveries, 0);
 });

@@ -26,7 +26,11 @@ function stubRunner() {
         return {
           ok: true,
           outcome: 'done',
-          outputs: { prepared: true, sent: false, stage: args.stage, room: args.room, verifiedHeader: args.room, message: args.message },
+          outputs: {
+            prepared: true, sent: false, stage: args.stage,
+            wroteDraft: args.stage === 'draft', typedValue: args.stage === 'draft' ? args.message : null,
+            room: args.room, verifiedHeader: args.room, message: args.message,
+          },
         };
       }
       if (recipe === 'kakao-send-confirm') {

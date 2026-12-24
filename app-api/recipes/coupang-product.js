@@ -9,26 +9,11 @@ const PRICE_RE = /([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{3,})\s*원/;
 const RATING_RE = /(?:별점|평점)?\s*([0-5]\.[0-9])\s*(?:점)?/;
 const REVIEW_RE = /\(([0-9,]+)\)|([0-9,]+)\s*개\s*상품평|리뷰\s*([0-9,]+)/;
 
-function centerOf(el) {
-  return { x: Math.round(el.frame.x + el.frame.w / 2), y: Math.round(el.frame.y + el.frame.h / 2) };
-}
-
-function findSearchTrigger(elements) {
-  return (
-    elements.find((e) => e.on_screen !== false && e.frame && (e.role === 'search_field' || e.role === 'text_field') && e.frame.y < 240) ||
-    elements.find((e) => e.on_screen !== false && e.frame && e.frame.y < 240 && typeof e.label === 'string' && /쿠팡에서 검색|검색/.test(e.label))
-  );
-}
-
 launch(app, { restart: args.restart === true || args.restart === 'true' });
 sleep(700);
 
 if (query) {
-  const s = read();
-  const trigger = findSearchTrigger(s.elements || []);
-  if (!trigger) throw new Error('쿠팡 검색창을 찾을 수 없습니다');
-  tap(centerOf(trigger), { timeout_ms: 0 });
-  sleep(350);
+  coupang.focusSearch();
   type(query, { clear: true, submit: true });
   sleep(1500);
 }

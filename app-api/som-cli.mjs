@@ -9,40 +9,41 @@
  *   node app-api/som-cli.mjs scroll down --observe-after --som
  *   node app-api/som-cli.mjs wait-auth --timeout 30000 --som
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { readdirSync, renameSync, rmSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { createIfaRunner, validateUdid } from './lib/ifa-runner.mjs';
-import { PauseController } from './lib/pause.mjs';
+import { ensureDir, readJsonSafe, writeJsonAtomic } from './lib/fleet-store.mjs';
+import { createIfaRunner, phoneKey, validateUdid } from './lib/ifa-runner.mjs';
+import { pausedCall, StandalonePauseController } from './lib/pause.mjs';
 import { SomStore } from './lib/som.mjs';
 import { SomController } from './lib/som-controller.mjs';
 
 const STATE_DIR = join(tmpdir(), 'ifa-som-cli-state');
 
-function statePath(udid) {
-  mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
-  const key = (udid || 'default').replace(/[^A-Za-z0-9_-]/g, '_');
-  return join(STATE_DIR, `${key}.json`);
-}
-
-function loadSnapshotIntoStore(store, udid) {
-  const file = statePath(udid);
-  if (!existsSync(file)) return;
-  try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8'));
-    if (parsed && parsed.snapshotId && Array.isArray(parsed.marks)) {
-      store.byDevice.set((udid || 'default').toLowerCase(), parsed);
-    }
-  } catch {
-    // Ignore corrupt cache.
+function consumeSnapshots(store, file, udid) {
+  // Default and named marks can refer to the same phone. Remove aliases before claiming our key.
+  const names = udid ? [`${phoneKey(null)}.json`] : readdirSync(STATE_DIR);
+  for (const name of names) {
+    const other = join(STATE_DIR, name);
+    if (other !== file && /^[a-z0-9-]{1,128}\.json$/i.test(name)) rmSync(other, { force: true });
   }
-}
 
-function persistSnapshotFromStore(store, udid) {
-  const file = statePath(udid);
-  const entry = store.byDevice.get((udid || 'default').toLowerCase());
-  if (entry) {
-    writeFileSync(file, JSON.stringify(entry), { mode: 0o600 });
+  const claim = `${file}.${process.pid}.${randomUUID()}.claim`;
+  try {
+    renameSync(file, claim);
+  } catch (err) {
+    if (err.code === 'ENOENT') return;
+    throw err;
+  }
+  try {
+    const entry = readJsonSafe(claim, null);
+    if (entry?.udid != null && typeof entry.udid !== 'string') return;
+    if (entry?.snapshotId && Array.isArray(entry.marks) && phoneKey(entry.udid) === phoneKey(udid)) {
+      store.byDevice.set(phoneKey(udid), entry);
+    }
+  } finally {
+    unlinkSync(claim);
   }
 }
 
@@ -95,71 +96,43 @@ if (!cmd || cmd === '-h' || cmd === '--help' || flags.help) {
   process.exit(0);
 }
 
-const udid = validateUdid(flags.udid);
-const runner = createIfaRunner();
-const somStore = new SomStore({ defaultTtlMs: 120_000 });
-const pauseController = new PauseController();
-const controller = new SomController({ runner, pauseController, somStore });
-loadSnapshotIntoStore(somStore, udid);
-
-let result;
-if (cmd === 'observe') {
-  result = await controller.observe({
-    udid,
-    som: flags.som || Boolean(flags.out),
-    ocr: flags.ocr,
-    icons: flags.icons,
-    visionMode: flags.visionMode,
-    outputPath: flags.out,
-  });
-} else if (cmd === 'tap') {
-  if (!pos[0]) {
-    usage();
-    process.exit(1);
-  }
-  result = await controller.tap({
-    udid,
-    target: pos[0],
-    observeAfter: flags.observeAfter,
-    som: flags.som || flags.observeAfter,
-    ocr: flags.ocr,
-    icons: flags.icons,
-  });
-} else if (cmd === 'type') {
-  if (!pos[0] || pos[1] === undefined) {
-    usage();
-    process.exit(1);
-  }
-  result = await controller.type({
-    udid,
-    target: pos[0],
-    text: pos[1],
-    clear: flags.clear,
-    submit: flags.submit,
-    observeAfter: flags.observeAfter,
-    som: flags.som || flags.observeAfter,
-    ocr: flags.ocr,
-  });
-} else if (cmd === 'scroll') {
-  result = await controller.scroll({
-    udid,
-    direction: pos[0] || 'down',
-    observeAfter: flags.observeAfter || true,
-    som: flags.som || flags.observeAfter,
-    ocr: flags.ocr,
-  });
-} else if (cmd === 'wait-auth') {
-  result = await controller.waitAuth({
-    udid,
-    timeoutMs: flags.timeout,
-    som: flags.som,
-    ocr: flags.ocr,
-  });
-} else {
+if (!['observe', 'tap', 'type', 'scroll', 'wait-auth'].includes(cmd) ||
+    ((cmd === 'tap' || cmd === 'type') && !pos[0]) || (cmd === 'type' && pos[1] === undefined)) {
   usage();
   process.exit(1);
 }
 
-persistSnapshotFromStore(somStore, udid);
+const udid = validateUdid(flags.udid);
+const somStore = new SomStore({ defaultTtlMs: 120_000 });
+const pauseController = new StandalonePauseController();
+const controller = new SomController({ runner: createIfaRunner(), pauseController, somStore });
+ensureDir(STATE_DIR);
+const file = join(STATE_DIR, `${phoneKey(udid)}.json`);
+
+const { som, ocr, icons, observeAfter } = flags;
+const view = { udid, ocr, som: som || observeAfter, observeAfter };
+
+function runCommand() {
+  if (cmd === 'observe') {
+    return controller.observe({ udid, som: som || Boolean(flags.out), ocr, icons, visionMode: flags.visionMode, outputPath: flags.out });
+  }
+  if (cmd === 'wait-auth') return controller.waitAuth({ udid, timeoutMs: flags.timeout, som, ocr });
+
+  const refused = pausedCall(pauseController, udid);
+  if (refused) return refused;
+  consumeSnapshots(somStore, file, udid);
+  if (cmd === 'tap') return controller.tap({ ...view, target: pos[0], icons });
+  if (cmd === 'type') {
+    return controller.type({ ...view, target: pos[0], text: pos[1], clear: flags.clear, submit: flags.submit });
+  }
+  return controller.scroll({ ...view, direction: pos[0] || 'down', observeAfter: true, requireSnapshot: true });
+}
+
+const result = cmd === 'type' ? await pauseController.withWriteLock(udid, runCommand) : await runCommand();
+const observation = cmd === 'observe' ? result.answer : result.answer?.observation;
+if (result.state === 'succeeded' && observation?.snapshotId) {
+  const entry = somStore.getLatest(udid);
+  if (entry?.snapshotId === observation.snapshotId) writeJsonAtomic(file, entry);
+}
 console.log(JSON.stringify(result, null, 2));
 process.exit(result.state === 'succeeded' ? 0 : 1);

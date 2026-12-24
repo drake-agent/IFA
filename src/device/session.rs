@@ -66,11 +66,10 @@ pub struct Pasted {
 pub enum Intent<'a> {
     /// A touch or a hardware button.
     Gesture(&'a Gesture),
-    /// Keys or text typed on `screen`; `submit` when Return, Enter or Space
-    /// goes with it.
-    Typing { screen: &'a Screen, submit: bool },
+    /// Keys or text, with `submit` when Return, Enter or Space goes with it.
+    Typing { reading: &'a Reading, submit: bool },
     /// Return after text, judged on the screen the text left.
-    Submit { screen: &'a Screen },
+    Submit { reading: &'a Reading },
     /// An app brought to the front.
     Launch,
 }
@@ -289,17 +288,17 @@ impl Session {
         self.count(sent)
     }
 
-    /// Keys on a temporary keyboard, judged on `screen` (`submit` when
+    /// Keys on a temporary keyboard, judged on `reading` (`submit` when
     /// Return, Enter or Space is among them). A failure once the keys may
     /// have gone out is `unknown` `input_failed` with `sent_hint`.
     pub async fn send_keys(
         &mut self,
-        screen: &Screen,
+        reading: &Reading,
         keys: &[KeyCombo],
         submit: bool,
         sent_hint: fn() -> String,
     ) -> Res<()> {
-        self.check(Intent::Typing { screen, submit }).await?;
+        self.check(Intent::Typing { reading, submit }).await?;
         self.link.ensure_input().await?;
         if let Err(f) = self.link.keyboard_attach().await {
             return Err(Fail::not_sent(codes::KEYBOARD_FAILED, f.message));
@@ -320,20 +319,20 @@ impl Session {
 
     /// Paste `text` through the clipboard with `keys` on a temporary
     /// keyboard that stays attached (`close_keyboard` ends it), judged on
-    /// `screen` (`submit` when Return follows). `target` is what the text
+    /// `reading` (`submit` when Return follows). `target` is what the text
     /// goes to, or why there is none; it counts only after the gate. A
     /// failure once the keys may have gone out puts the clipboard back and
     /// is `unknown` `input_failed` with `sent_hint` and `clipboard_restored`.
     pub async fn paste<T>(
         &mut self,
-        screen: &Screen,
+        reading: &Reading,
         submit: bool,
         target: Res<T>,
         text: &str,
         keys: &[KeyCombo],
         sent_hint: fn() -> String,
     ) -> Res<(T, Pasted)> {
-        self.check(Intent::Typing { screen, submit }).await?;
+        self.check(Intent::Typing { reading, submit }).await?;
         let target = target?;
         let clear_only = text.is_empty();
         self.link.ensure_input().await?;
@@ -391,11 +390,11 @@ impl Session {
         }
     }
 
-    /// Return on the keyboard a paste left attached, judged on `screen`.
+    /// Return on the keyboard a paste left attached, judged on `reading`.
     /// `Err`: refused, nothing sent. `Ok(Err)`: Return may have gone out
     /// (`unknown` `input_failed` with `sent_hint`).
-    pub async fn press_return(&mut self, screen: &Screen, sent_hint: fn() -> String) -> Res<Res<()>> {
-        self.check(Intent::Submit { screen }).await?;
+    pub async fn press_return(&mut self, reading: &Reading, sent_hint: fn() -> String) -> Res<Res<()>> {
+        self.check(Intent::Submit { reading }).await?;
         let pressed = self.link.keyboard_press(&[KeyCombo::plain(0x28)]).await;
         self.inputs += 1;
         match pressed {

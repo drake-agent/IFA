@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { pausedOutcome } from './pause.mjs';
+import { outcomeOf, phoneKey } from './ifa-runner.mjs';
+import { pausedCall, PauseController } from './pause.mjs';
 import { LIMITS } from './settings.mjs';
 
 /**
@@ -7,7 +8,7 @@ import { LIMITS } from './settings.mjs';
  * Calls targeting the same UDID run strictly one at a time; different UDIDs run in parallel.
  */
 export class CallQueue {
-  constructor({ pauseController, maxStoredCalls = 500 }) {
+  constructor({ pauseController = new PauseController(), maxStoredCalls = 500 } = {}) {
     this.pauseController = pauseController;
     this.maxStoredCalls = maxStoredCalls;
     this.calls = new Map();
@@ -39,29 +40,23 @@ export class CallQueue {
    * touching the same iPhone concurrently.
    */
   runExclusive(udid, fn) {
-    const key = (udid || 'default').toLowerCase();
-    const prev = this.deviceTails.get(key) || Promise.resolve();
-    const resultPromise = prev.catch(() => {}).then(() => fn());
-    const nextTail = resultPromise.catch(() => {});
-    this.deviceTails.set(key, nextTail);
-    nextTail.finally(() => {
-      if (this.deviceTails.get(key) === nextTail) {
-        this.deviceTails.delete(key);
-      }
+    const key = phoneKey(udid);
+    const global = phoneKey(null);
+    // An unnamed action can touch any phone. Named phones may otherwise run in parallel.
+    const prior = key === global ? this.deviceTails.values() : [this.deviceTails.get(key), this.deviceTails.get(global)];
+    const result = Promise.all(prior).then(() => fn());
+    const tail = result.catch(() => {});
+    this.deviceTails.set(key, tail);
+    tail.then(() => {
+      if (this.deviceTails.get(key) === tail) this.deviceTails.delete(key);
     });
-    return resultPromise;
+    return result;
   }
 
-  /**
-   * Enqueue a job on a specific phone queue and optionally wait up to `waitMs`.
-   * The worker returns `{ state?, path?, answer?, confirmation?, error? }`.
-   * If the phone is paused when its turn comes, the worker does not run and the call ends
-   * `needs_user_control`. `runWhilePaused` is for workers that only look at the screen or
-   * check the pause themselves.
-   */
-  async enqueue({ app, action, udid = null, waitMs = LIMITS.defaultWaitMs, runWhilePaused = false }, worker) {
+  // Only observation can run while paused. A refused call can also settle its confirmation.
+  async enqueue(meta, worker) {
+    const { app, action, udid = null, waitMs = LIMITS.defaultWaitMs, runWhilePaused = false, onPaused } = meta;
     const callId = `call_${randomUUID()}`;
-    const key = (udid || 'default').toLowerCase();
     const record = {
       callId,
       app,
@@ -79,43 +74,31 @@ export class CallQueue {
     this.calls.set(callId, record);
     this._prune();
 
-    const prev = this.deviceTails.get(key) || Promise.resolve();
-    let resolveDone;
-    const donePromise = new Promise((r) => {
-      resolveDone = r;
-    });
-
-    const nextTail = prev
-      .catch(() => {})
-      .then(async () => {
-        record.state = 'running';
-        record.startedAt = new Date().toISOString();
-        try {
-          const pause = runWhilePaused ? { ok: true } : this.pauseController.assertNotPaused(udid);
-          const outcome = pause.ok ? await worker(record) : pausedOutcome(pause);
-          record.path = outcome.path ?? record.path ?? 'recipe';
-          record.state = outcome.state || 'succeeded';
-          if (outcome.answer !== undefined) record.answer = outcome.answer;
-          if (outcome.confirmation !== undefined) record.confirmation = outcome.confirmation;
-          if (outcome.error !== undefined) record.error = outcome.error;
-        } catch (err) {
-          record.state = 'failed';
-          record.error = {
-            code: err.code || 'internal_error',
-            message: err.message || String(err),
-            ...(err.hint ? { hint: err.hint } : {}),
-            ...(err.outcome ? { outcome: err.outcome } : {}),
-          };
-        } finally {
-          record.finishedAt = new Date().toISOString();
-          resolveDone(record);
+    const done = this.runExclusive(udid, async () => {
+      record.state = 'running';
+      record.startedAt = new Date().toISOString();
+      try {
+        const refused = runWhilePaused ? null : pausedCall(this.pauseController, udid, onPaused);
+        const outcome = refused ?? await worker(record);
+        record.path = outcome.path ?? record.path ?? 'recipe';
+        record.state = outcome.state || (outcome.ok === false ? 'failed' : 'succeeded');
+        if (outcome.answer !== undefined) record.answer = outcome.answer;
+        if (outcome.confirmation !== undefined) record.confirmation = outcome.confirmation;
+        if (outcome.error !== undefined) record.error = outcome.error;
+        if (outcomeOf(outcome) === 'unknown') {
+          if (record.state !== 'needs_user_control') record.state = 'failed';
+          record.error = { code: 'outcome_unknown', ...record.error, outcome: 'unknown' };
         }
-      });
-
-    this.deviceTails.set(key, nextTail);
-    nextTail.finally(() => {
-      if (this.deviceTails.get(key) === nextTail) {
-        this.deviceTails.delete(key);
+      } catch (err) {
+        record.state = 'failed';
+        record.error = {
+          code: err.code || 'internal_error',
+          message: err.message || String(err),
+          ...(err.hint ? { hint: err.hint } : {}),
+          outcome: outcomeOf(err),
+        };
+      } finally {
+        record.finishedAt = new Date().toISOString();
       }
     });
 
@@ -123,20 +106,12 @@ export class CallQueue {
       0,
       Math.min(LIMITS.maxWaitMs, Number.isFinite(Number(waitMs)) ? Number(waitMs) : LIMITS.defaultWaitMs),
     );
-    if (clampedWait === 0) {
-      return { ...record };
+    if (clampedWait > 0) {
+      let timer;
+      const timeout = new Promise((resolve) => { timer = setTimeout(resolve, clampedWait); });
+      await Promise.race([done, timeout]);
+      clearTimeout(timer);
     }
-
-    const timedOut = Symbol('timeout');
-    let timer;
-    const winner = await Promise.race([
-      donePromise,
-      new Promise((r) => {
-        timer = setTimeout(() => r(timedOut), clampedWait);
-      }),
-    ]);
-    clearTimeout(timer);
-
-    return winner === timedOut ? { ...record } : { ...winner };
+    return { ...record };
   }
 }

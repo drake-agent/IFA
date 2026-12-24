@@ -1,12 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { execFile, spawnSync } from 'node:child_process';
+import { existsSync, writeFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildSomMarks, parseMarkRef } from '../lib/som.mjs';
+import { buildSomMarks, parseMarkRef, SomStore } from '../lib/som.mjs';
 import { renderSomImage } from '../lib/som-render.mjs';
 import { detectVisionElements, resetVisionBackendCache, shutdownVisionSidecar } from '../lib/som-vision.mjs';
+import { fileURLToPath } from 'node:url';
+import { PauseController } from '../lib/pause.mjs';
+import { SomController } from '../lib/som-controller.mjs';
+import { createAppApiMcpHandler } from '../lib/mcp.mjs';
 import { createAppApiServer } from '../lib/http.mjs';
+import { heldRunner } from './held-runner.mjs';
 
 const TEST_TOKEN = 'test-api-token';
 const TEST_CONFIRM_TOKEN = 'test-confirm-token';
@@ -354,4 +360,295 @@ img.save(${JSON.stringify(shotPng)}, format="PNG")
     shutdownVisionSidecar();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+const fieldScreen = {
+  ok: true,
+  screen: { width: 390, height: 844 },
+  elements: [{ id: 'field', role: 'text_field', label: 'Search', frame: { x: 10, y: 20, w: 120, h: 40 } }],
+};
+
+test('SomStore named input invalidates an unnamed observation', () => {
+  const store = new SomStore();
+  store.save({ observation: buildSomMarks({ reading: fieldScreen }) });
+  store.invalidate('phone-a');
+  assert.equal(store.resolveTarget({ target: '@e1' }).ok, false);
+});
+
+test('SomStore unnamed input invalidates every named observation', () => {
+  const store = new SomStore();
+  const observation = buildSomMarks({ reading: fieldScreen });
+  for (const udid of [null, undefined, '']) {
+    store.save({ udid: 'phone-a', observation });
+    store.save({ udid: 'phone-b', observation });
+    store.invalidate(udid);
+    assert.equal(store.resolveTarget({ udid: 'phone-a', target: '@e1' }).ok, false);
+    assert.equal(store.resolveTarget({ udid: 'phone-b', target: '@e1' }).ok, false);
+  }
+});
+
+test('SomStore named input preserves other named observations', () => {
+  const store = new SomStore();
+  const observation = buildSomMarks({ reading: fieldScreen });
+  store.save({ udid: 'phone-a', observation });
+  store.save({ udid: 'phone-b', observation });
+  store.invalidate('phone-a');
+  assert.equal(store.resolveTarget({ udid: 'phone-a', target: '@e1' }).ok, false);
+  assert.equal(store.resolveTarget({ udid: 'phone-b', target: '@e1' }).ok, true);
+});
+
+test('SoM type reports the completed focus tap but sends no text after a pause', async () => {
+  const pauseController = new PauseController();
+  let types = 0;
+  const runner = {
+    readScreen: async () => fieldScreen,
+    tapPoint: async ({ udid }) => {
+      pauseController.pause(udid);
+      return { ok: true, outcome: 'done' };
+    },
+    typeText: async () => { types++; return { ok: true }; },
+  };
+  const som = new SomController({ runner, pauseController });
+  await som.observe({ udid: 'phone-a', som: false });
+  const result = await som.type({ udid: 'phone-a', target: '@e1', text: 'hello', settleMs: 10 });
+  assert.equal(types, 0);
+  assert.equal(result.state, 'needs_user_control');
+  assert.equal(result.error.code, 'paused_for_human');
+  assert.equal(result.answer.focused.ref, '@e1');
+  assert.equal(result.answer.focusOutcome, 'done');
+});
+
+test('SoM exposes unverified text and warnings without echoing requested text as typed', async () => {
+  for (const fields of [{ verified: false, value: null }, { warning: { code: 'value_unreadable' } }, { warning: 'clear_not_observed' }]) {
+    const runner = { typeText: async () => ({ ok: true, ...fields }) };
+    const som = new SomController({ runner, pauseController: new PauseController() });
+    const result = await som.type({ udid: 'phone-a', text: 'hello' });
+    assert.equal(result.error?.outcome, 'unknown');
+    assert.equal(result.answer.verified, false);
+    assert.equal(result.answer.typed, null);
+    if (fields.warning) assert.deepEqual(result.answer.warning, fields.warning);
+    assert.equal((await som.type({ udid: 'phone-a', text: 'again' })).error.code, 'paused_for_human');
+  }
+});
+
+function standalone(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'ifa-som-cli-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = join(dir, 'fake-ifa');
+  const log = join(dir, 'inputs');
+  writeFileSync(bin, `#!/bin/sh
+case " $* " in
+  *" read "*) if [ -f "$TMPDIR/fail-read" ]; then echo '{"ok":false}'; else echo '${JSON.stringify(fieldScreen)}'; fi ;;
+  *" screenshot "*) echo '{"ok":false}' ;;
+  *" type "*) echo "$*" >> "$TMPDIR/inputs"; echo '{"ok":true,"verified":false}' ;;
+  *) echo "$*" >> "$TMPDIR/inputs"; echo '{"ok":true,"outcome":"done"}' ;;
+esac
+`, { mode: 0o755 });
+  const stateDir = join(dir, 'fleet');
+  const env = { ...process.env, TMPDIR: dir, IFA_BIN: bin, IFA_FLEET_STATE_DIR: stateDir };
+  const run = (script, args) => spawnSync(process.execPath, [fileURLToPath(new URL('../' + script, import.meta.url)), ...args], {
+    encoding: 'utf8', input: 'n\n', timeout: 5000, env,
+  });
+  return {
+    stateDir, env, snapshots: join(dir, 'ifa-som-cli-state'),
+    inputs: () => existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [],
+    som(...args) {
+      const { stdout, stderr, status } = run('som-cli.mjs', args);
+      assert.ok(stdout, stderr);
+      return { status, ...JSON.parse(stdout) };
+    },
+    send: (udid) => run('kakao-send.mjs', ['--room', 'room-a', '--message', 'hello', '--udid', udid]),
+  };
+}
+
+for (const surface of ['HTTP', 'MCP']) {
+  test(`${surface} unverified typing persists a pause for standalone commands and restart`, async (t) => {
+    const { stateDir, som, send, inputs } = standalone(t);
+    const options = {
+      runner: { typeText: async () => ({ ok: true, verified: false }) },
+      fleetOptions: { stateDir, enforceProcessLock: true },
+    };
+    const args = { udid: 'phone-a', text: 'test' };
+    const api = surface === 'HTTP' ? await startTestServer(options) : createAppApiMcpHandler(options);
+    try {
+      const result = surface === 'HTTP'
+        ? (await postJson(api.baseUrl + '/v1/som/type', args)).body
+        : JSON.parse((await api.handleMessage({
+            id: 1, method: 'tools/call', params: { name: 'som_type', arguments: args },
+          })).result.content[0].text);
+      assert.equal(result.error.code, 'type_not_verified');
+      assert.equal(som('tap', '@e1', '--udid', args.udid).error?.code, 'paused_for_human');
+      assert.match(send(args.udid).stderr, /paused_for_human/);
+      assert.deepEqual(inputs(), []);
+    } finally {
+      await api.close?.();
+      api.fleet.close();
+    }
+    const restarted = createAppApiMcpHandler(options);
+    t.after(() => restarted.fleet.close());
+    assert.equal(restarted.pauseController.status(args.udid).paused, true);
+    restarted.pauseController.resume(args.udid);
+    assert.equal(JSON.parse(readFileSync(join(stateDir, 'state.json'))).paused[args.udid], undefined);
+  });
+}
+
+for (const flags of [['--udid', 'phone-a'], []]) {
+  test(`standalone unverified typing persists across commands (${flags[1] || 'unnamed'})`, (t) => {
+    const { stateDir, som, inputs } = standalone(t);
+    mkdirSync(stateDir);
+    const file = join(stateDir, 'state.json');
+    const jobs = [{ jobId: 'job-b', state: 'queued', udid: 'phone-b' }];
+    const paused = flags.length ? { 'phone-b': { udid: 'phone-b', paused: true } } : {};
+    writeFileSync(file, JSON.stringify({ version: 1, jobs, paused }));
+    assert.equal(som('observe', ...flags).status, 0);
+    assert.equal(som('type', '@e1', 'test', ...flags).error?.code, 'type_not_verified');
+    for (const args of [['tap', '@e1'], ['type', '@e1', 'again']]) {
+      assert.equal(som(...args, ...flags).error?.code, 'paused_for_human');
+    }
+    const saved = JSON.parse(readFileSync(file));
+    assert.deepEqual(saved.jobs, jobs);
+    assert.deepEqual(saved.paused['phone-b'], paused['phone-b']);
+    assert.equal(saved.paused[flags[1] || 'default'].paused, true);
+    assert.equal(inputs().length, 2);
+    assert.equal(existsSync(join(stateDir, 'fleet.lock')), false);
+  });
+}
+
+test('standalone type refuses input if another process owns the fleet snapshot', (t) => {
+  const { stateDir, som, inputs } = standalone(t);
+  const { fleet } = createAppApiMcpHandler({ runner: {}, fleetOptions: { stateDir, enforceProcessLock: true } });
+  try {
+    fleet.pauseDevice('phone-b');
+    const before = readFileSync(fleet.statePath, 'utf8');
+    assert.equal(som('observe', '--udid', 'phone-a').status, 0);
+    assert.equal(som('type', '@e1', 'test', '--udid', 'phone-a').error?.code, 'fleet_state_locked');
+    assert.deepEqual(inputs(), []);
+    assert.equal(readFileSync(fleet.statePath, 'utf8'), before);
+    assert.equal(JSON.parse(readFileSync(fleet.lockPath)).pid, process.pid);
+  } finally {
+    fleet.close();
+  }
+});
+
+test('standalone tap consumes the persisted mark across CLI invocations', (t) => {
+  const { som, inputs } = standalone(t);
+  assert.equal(som('observe', '--udid', 'phone-a').answer.marks[0].ref, '@e1');
+  assert.equal(som('tap', '@e1', '--udid', 'phone-a').status, 0);
+  const again = som('tap', '@e1', '--udid', 'phone-a');
+  assert.equal(again.error?.code, 'no_active_snapshot');
+  assert.equal(again.status, 1);
+  assert.equal(inputs().length, 1);
+});
+
+test('standalone type and scroll send no input without a snapshot to claim', (t) => {
+  const { som, inputs } = standalone(t);
+  for (const args of [['type', '@e1', 'hello'], ['scroll', 'down']]) {
+    const result = som(...args);
+    assert.equal(result.error?.code, 'no_active_snapshot');
+    assert.equal(result.status, 1);
+  }
+  assert.deepEqual(inputs(), []);
+});
+
+test('concurrent standalone taps consume one snapshot before the first input finishes', async (t) => {
+  const { som, inputs, stateDir, env, snapshots } = standalone(t);
+  assert.equal(som('observe').status, 0);
+  assert.ok(existsSync(join(snapshots, 'default.json')));
+  mkdirSync(stateDir, { recursive: true });
+  const runner = heldRunner(stateDir);
+  const cli = fileURLToPath(new URL('../som-cli.mjs', import.meta.url));
+  const first = new Promise((resolve) => {
+    execFile(process.execPath, [cli, 'tap', '@e1'], { env: { ...env, IFA_BIN: runner.bin }, timeout: 10000 },
+      (error, stdout, stderr) => resolve({ error, stdout, stderr }));
+  });
+  let completed;
+  try {
+    await runner.waitForStart();
+    assert.deepEqual(readdirSync(snapshots), []);
+    const second = som('tap', '@e1');
+    assert.equal(second.status, 1);
+    assert.equal(second.error?.code, 'no_active_snapshot');
+  } finally {
+    runner.release();
+    completed = await first;
+  }
+  assert.ifError(completed.error);
+  assert.equal(JSON.parse(completed.stdout).state, 'succeeded', completed.stderr);
+  assert.deepEqual([...runner.calls(), ...inputs()], ['tap 70,40']);
+});
+
+test('standalone named type consumes both its own and default marks and keeps other phones', (t) => {
+  const { som, snapshots } = standalone(t);
+  assert.equal(som('observe').status, 0);
+  assert.equal(som('observe', '--udid', 'phone-a').status, 0);
+  assert.equal(som('observe', '--udid', 'phone-b').status, 0);
+  assert.equal(som('type', '0001', 'hello', '--udid', 'phone-a').error?.code, 'type_not_verified');
+  assert.deepEqual(readdirSync(snapshots), ['phone-b.json']);
+});
+
+test('standalone unnamed scroll clears named marks and publishes only its new observation', (t) => {
+  const { som, snapshots } = standalone(t);
+  const before = som('observe').answer.snapshotId;
+  assert.equal(som('observe', '--udid', 'phone-a').status, 0);
+  assert.equal(som('observe', '--udid', 'phone-b').status, 0);
+  writeFileSync(join(snapshots, 'other.data.json'), '{}');
+  const scroll = som('scroll', 'down');
+  assert.equal(scroll.status, 0);
+  assert.deepEqual(readdirSync(snapshots).sort(), ['default.json', 'other.data.json']);
+  const saved = JSON.parse(readFileSync(join(snapshots, 'default.json')));
+  assert.notEqual(saved.snapshotId, before);
+  assert.equal(saved.snapshotId, scroll.answer.observation.snapshotId);
+});
+
+test('standalone tap never restores a claimed snapshot after a rejected target', (t) => {
+  const { som, inputs, snapshots } = standalone(t);
+  assert.equal(som('observe').status, 0);
+  assert.equal(som('tap', '@e9').error?.code, 'target_not_found');
+  assert.deepEqual(readdirSync(snapshots), []);
+  assert.deepEqual(inputs(), []);
+});
+
+test('standalone --observe-after publishes only a successful fresh observation', (t) => {
+  const { som, snapshots, env } = standalone(t);
+  const before = som('observe').answer.snapshotId;
+  const fresh = som('tap', '@e1', '--observe-after').answer.observation;
+  assert.notEqual(fresh.snapshotId, before);
+  assert.equal(JSON.parse(readFileSync(join(snapshots, 'default.json'))).snapshotId, fresh.snapshotId);
+  writeFileSync(join(env.TMPDIR, 'fail-read'), '');
+  assert.equal(som('tap', '@e1', '--observe-after').answer.observation, null);
+  assert.deepEqual(readdirSync(snapshots), []);
+});
+
+test('standalone observe and wait-auth preserve the last observation when reading fails', (t) => {
+  const { som, snapshots, env, inputs } = standalone(t);
+  const fresh = som('wait-auth').answer.observation;
+  const file = join(snapshots, 'default.json');
+  assert.equal(JSON.parse(readFileSync(file)).snapshotId, fresh.snapshotId);
+  writeFileSync(join(env.TMPDIR, 'fail-read'), '');
+  assert.equal(som('observe').status, 1);
+  assert.equal(som('wait-auth', '--timeout', '500').error?.code, 'auth_timeout');
+  assert.equal(JSON.parse(readFileSync(file)).snapshotId, fresh.snapshotId);
+  assert.deepEqual(inputs(), []);
+});
+
+test('standalone inputs honor named and global MCP pauses on disk while observation still works', async (t) => {
+  const { stateDir, som, send, inputs } = standalone(t);
+  const { handleMessage } = createAppApiMcpHandler({ runner: {}, fleetOptions: { stateDir } });
+  const control = (name, args) => handleMessage({ id: 1, method: 'tools/call', params: { name, arguments: args } });
+  const udid = 'phone-a';
+  await control('device_pause', { udid });
+  assert.equal(som('observe', '--udid', udid).status, 0);
+  for (const args of [['tap', '@e1'], ['type', '@e1', 'hello'], ['scroll', 'down']]) {
+    assert.equal(som(...args, '--udid', udid).error?.code, 'paused_for_human');
+  }
+  assert.equal(som('tap', '@e1').error?.code, 'paused_for_human');
+  assert.match(send(udid).stderr, /paused_for_human/);
+  await control('device_pause', {});
+  await control('device_resume', { udid });
+  assert.equal(som('tap', '@e1', '--udid', udid).error?.code, 'paused_for_human');
+  assert.match(send('phone-b').stderr, /paused_for_human/);
+  assert.deepEqual(inputs(), []);
+  await control('device_resume', {});
+  assert.equal(som('tap', '@e1', '--udid', udid).status, 0);
+  assert.equal(inputs().length, 1);
 });

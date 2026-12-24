@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 import { childEnv, env } from './settings.mjs';
 
 /**
@@ -184,6 +185,23 @@ export function validateAnswerAgainstShape(value, schema, path = '$') {
   return null;
 }
 
+// A shell can exit before its pipeline. Wait for the process group, including
+// workers that close their pipes or ignore SIGTERM, before releasing the phone.
+async function stopProcessGroup(pid) {
+  if (!pid) return;
+  try {
+    for (const signal of ['SIGTERM', 'SIGKILL']) {
+      process.kill(-pid, signal);
+      for (let i = 0; i < 10; i++) {
+        await delay(10);
+        process.kill(-pid, 0);
+      }
+    }
+  } catch (err) {
+    if (err.code !== 'ESRCH') throw err;
+  }
+}
+
 /**
  * Default pluggable AI fallback adapter.
  * If `APP_API_AI_FALLBACK_CMD` is set (e.g. a local script/agent runner using `ifa mcp`),
@@ -197,20 +215,27 @@ export function createCommandFallback(
   if (!cmd) return null;
   return async function runAiFallback(payload) {
     return new Promise((resolve) => {
-      const child = spawn(cmd, { shell: true, stdio: ['pipe', 'pipe', 'pipe'], env: childEnv() });
+      const posix = process.platform !== 'win32';
+      const child = spawn(cmd, { shell: true, detached: posix, stdio: ['pipe', 'pipe', 'pipe'], env: childEnv() });
       let out = '';
       let err = '';
       let settled = false;
 
-      const timer = setTimeout(() => {
+      const timer = setTimeout(async () => {
         if (settled) return;
         settled = true;
-        child.kill('SIGTERM');
-        setTimeout(() => child.kill('SIGKILL'), 2000).unref();
-        resolve({
-          ok: false,
-          error: { code: 'ai_fallback_timeout', message: `AI fallback exceeded ${timeoutMs}ms` },
-        });
+        const error = { code: 'ai_fallback_timeout', message: `AI fallback exceeded ${timeoutMs}ms` };
+        if (posix) {
+          try {
+            await stopProcessGroup(child.pid);
+          } catch (err) {
+            error.message += ` (process group cleanup failed: ${err.code})`;
+          }
+        } else {
+          child.kill('SIGTERM');
+          setTimeout(() => child.kill('SIGKILL'), 2000).unref();
+        }
+        resolve({ ok: false, outcome: payload.readOnly === true ? 'not_sent' : 'unknown', error });
       }, timeoutMs);
 
       child.stdout.on('data', (c) => {

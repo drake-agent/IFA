@@ -220,7 +220,7 @@ node app-api/som-cli.mjs wait-auth --timeout 30000 --som
 
 ### MCP 서버로 바로 붙이기 (Claude Code / T3 Code / Codex)
 
-`app-api/mcp-server.mjs`는 SoM(`som_observe`가 **인라인 PNG 이미지**까지 함께 반환) + 쿠팡/토스/카톡 레시피 + `device_pause`/`resume` + 멀티 아이폰 플릿(`fleet_*` 7종) **총 25개 툴**을 stdio MCP로 제공합니다.
+`app-api/mcp-server.mjs`는 화면 관찰과 조작, 쿠팡·토스·카톡 레시피, 기기 제어, 호출 상태 조회, 플릿 관리에 쓰는 **총 26개 툴**을 stdio MCP로 제공합니다. `som_observe`는 인라인 PNG 이미지도 반환합니다.
 
 ```bash
 claude mcp add ifa-apps -- node /절대경로/app-api/mcp-server.mjs
@@ -229,21 +229,25 @@ claude mcp add ifa-apps -- node /절대경로/app-api/mcp-server.mjs
 툴 이름:
 
 - `som_observe`, `som_tap`, `som_type`, `som_scroll`, `som_wait_auth`
-- `device_pause`, `device_resume`, `device_control_status`
+- `device_pause`, `device_resume`, `device_control_status`, `call_status`
 - `coupang_search`, `coupang_product`, `coupang_orders`
 - `toss_accounts`, `toss_transactions`
 - `kakao_chats`, `kakao_read`, `kakao_send_prepare`, `kakao_send_cancel`, `kakao_send_confirm`
 - `fleet_status`, `fleet_sync_devices`, `fleet_enqueue`, `fleet_logs`, `fleet_resume`, `fleet_canary`, `fleet_rollout`
 
+- 응답이 `pending: true`이고 상태가 `queued` 또는 `running`이면, 같은 요청을 다시 보내지 말고 `call_status`에 응답의 `callId`를 넘겨 결과를 확인하세요. 결과가 불명확하거나 호출 기록이 만료되어도 이미 실행됐을 수 있습니다. 재시도 전에 폰 화면을 확인하세요.
 - `kakao_send_confirm`은 AI 자가 승인을 막기 위해 **기본 비활성화**되어 있으며, `APP_API_CONFIRM_TOKEN` 환경변수를 설정한 경우에만 해당 `confirm_token`으로 승인 실행할 수 있습니다.
 
 `device_pause`(HTTP는 `/v1/devices/:udid/pause`)로 멈춘 폰에서는 쿠팡·토스·카톡 기능, `/ask`, SoM 조작이 모두 `paused_for_human`으로 끝나고, 화면 관찰(`som_observe`)과 `som_wait_auth`만 실행됩니다.
 
-- 멈추기 전에 줄 서 있던 호출도 차례가 오면 거절됩니다. 이미 실행 중이던 호출은 끝까지 갑니다.
+- 멈추기 전에 줄 서 있던 호출도 차례가 오면 거절됩니다. 폰에 이미 보낸 입력은 취소할 수 없습니다. 입력란을 탭한 뒤에 멈추면 이어지는 텍스트 입력은 보내지 않습니다.
 - UDID 없이 멈추면 모든 폰이 멈추고, UDID를 주면 그 폰만 멈춥니다. 플릿 작업에도 똑같이 적용됩니다.
-- 플릿 작업은 거절되지 않고 기다립니다. 실행 중이던 단계만 끝까지 가고, 재개하면 남은 단계를 이어서 실행합니다.
-- 모든 폰을 멈춘 상태에서 UDID 없이 재개하면 그 정지만 풀립니다. UDID로 따로 멈춘 폰과, 오류나 알 수 없는 결과로 멈춘 작업은 그대로 멈춰 있습니다.
-- UDID 없는 일시정지는 서버를 다시 시작하면 풀립니다.
+- 플릿 작업은 재개할 때까지 기다립니다. 각 단계와 화면 복구, 복구 후 재시도 직전에 정지 여부를 확인합니다.
+- UDID 없이 재개하면 전체 정지만 풀립니다. 여러 번 재개해도 따로 멈춘 폰은 해당 UDID로 재개할 때까지 기다립니다.
+- UDID 없이 직접 요청한 일시정지는 서버를 다시 시작하면 풀립니다. 입력 결과가 `type_not_verified`이면 UDID 지정 여부와 관계없이 재시작 후에도 정지가 유지됩니다. 폰의 입력란을 확인한 뒤 같은 범위로 재개하세요.
+- `som-cli.mjs`와 `kakao-send.mjs`도 같은 `IFA_FLEET_STATE_DIR`에서 정지 상태를 확인합니다. `observe`는 정지 중에도 쓸 수 있습니다.
+- `som-cli.mjs type`은 정지 상태를 저장할 수 있도록 입력 전에 Fleet 쓰기 잠금을 확보합니다. 서버가 잠금을 갖고 있으면 서버의 `som_type` 또는 `/v1/som/type`을 사용하세요.
+- SoM 입력에 쓴 화면 번호는 다시 쓸 수 없습니다. `--observe-after`로 새 번호를 받거나 `observe`를 다시 실행하세요.
 - 이 서버를 거치지 않고 `ifa`를 직접 부르는 명령은 막지 않습니다.
 
 ### HTTP API 엔드포인트
