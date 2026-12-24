@@ -270,15 +270,21 @@ impl InputSession {
         self.toucher.prime(&mut wire, service).await.map_err(|e| format!("hid primer: {e}"))
     }
 
-    /// Send one gesture on this session.
-    pub async fn run(&mut self, service: u64, gesture: &Gesture) -> Result<(), Attempt> {
-        let before = self.toucher.sent;
+    /// Send one gesture on this session, running `before_first` after any touch-gap wait.
+    pub async fn run(
+        &mut self,
+        service: u64,
+        gesture: &Gesture,
+        before_first: &(dyn Fn() -> Res<()> + Sync),
+    ) -> Result<(), Attempt> {
         let mut wire = SessionWire { touch: &mut self.touch, indigo: &mut self.indigo };
-        let r = self.toucher.run(&mut wire, service, gesture).await;
-        let now = Instant::now();
-        self.last_input = now;
-        self.last_gesture = Some(now);
-        r.map_err(|error| Attempt::Failed { sent: self.toucher.sent > before, error })
+        let r = self.toucher.run_checked(&mut wire, service, gesture, before_first).await;
+        if r.is_ok() {
+            let now = Instant::now();
+            self.last_input = now;
+            self.last_gesture = Some(now);
+        }
+        r
     }
 
     /// The button connection, opened on first use; then the touch
@@ -298,58 +304,51 @@ impl InputSession {
     }
 
     /// The temporary keyboard on a second HID connection.
-    pub async fn attach_keyboard(&mut self, tunnel: &Tunnel) -> Result<(), String> {
+    pub async fn attach_keyboard(&mut self, tunnel: &Tunnel, check: &(dyn Fn() -> Res<()> + Sync)) -> Res<()> {
         if self.keyboard.as_ref().is_some_and(|k| k.service.is_some()) {
             return Ok(());
         }
         if self.keyboard.is_none() {
-            let mut kb = hid(tunnel).await.map_err(|e| format!("hid service (keyboard): {e}"))?;
-            devices(&mut kb).await.map_err(|e| format!("hid service (keyboard): {e}"))?;
+            let mut kb = hid(tunnel)
+                .await
+                .map_err(|e| Fail::not_sent(crate::codes::KEYBOARD_FAILED, format!("hid service (keyboard): {e}")))?;
+            devices(&mut kb)
+                .await
+                .map_err(|e| Fail::not_sent(crate::codes::KEYBOARD_FAILED, format!("hid service (keyboard): {e}")))?;
             tokio::time::sleep(crate::env::input_warmup()).await;
             self.keyboard = Some(Keyboard { hid: kb, service: None });
         }
+        check()?;
         let kb = self.keyboard.as_mut().expect("keyboard connection");
         let service = within(CONNECT_LIMIT, kb.hid.create_main_keyboard())
             .await
-            .map_err(|e| format!("register keyboard: {e}"))?;
+            .map_err(|e| Fail::not_sent(crate::codes::KEYBOARD_FAILED, format!("register keyboard: {e}")))?;
         kb.service = Some(service);
         tokio::time::sleep(KEYBOARD_SETTLE).await;
         Ok(())
     }
 
-    /// Press combos on the attached keyboard.
-    pub async fn press(&mut self, steps: &[KeyStep]) -> Res<()> {
+    /// Press combos on the attached keyboard, checking `check` before each new key press.
+    pub async fn press(&mut self, steps: &[KeyStep], check: &(dyn Fn() -> Res<()> + Sync)) -> Res<()> {
         let Some(Keyboard { hid, service: Some(service) }) = self.keyboard.as_mut() else {
             return Err(Fail::not_sent(crate::codes::INPUT_FAILED, "no keyboard attached"));
         };
-        let mut sent = false;
-        for step in steps {
-            let r = match step {
-                KeyStep::Down(u) => {
-                    let usage = KeyboardUsage::new(u16::from(*u)).map_err(|e| e.to_string());
-                    match usage {
-                        Ok(usage) => within(DEVICES_LIMIT, hid.main_keyboard_key_down(service, usage)).await,
-                        Err(e) => Err(e),
-                    }
-                }
-                KeyStep::AllUp => within(DEVICES_LIMIT, hid.set_main_keyboard_usages(service, [])).await,
-                KeyStep::Wait(ms) => {
-                    tokio::time::sleep(Duration::from_millis(*ms)).await;
-                    Ok(())
-                }
-            };
-            if let Err(e) = r {
-                let f = Fail::new(
-                    if sent { crate::reply::Outcome::Unknown } else { crate::reply::Outcome::NotSent },
-                    crate::codes::INPUT_FAILED,
-                    format!("key: {e}"),
-                );
-                return Err(f);
+        struct HidKeyWire<'a> {
+            hid: &'a mut Hid,
+            service: &'a mut MainKeyboardService,
+        }
+        #[async_trait]
+        impl input::KeyWire for HidKeyWire<'_> {
+            async fn key_down(&mut self, usage: u8) -> Result<(), String> {
+                let usage = KeyboardUsage::new(u16::from(usage)).map_err(|e| e.to_string())?;
+                within(DEVICES_LIMIT, self.hid.main_keyboard_key_down(self.service, usage)).await
             }
-            if !matches!(step, KeyStep::Wait(_)) {
-                sent = true;
+            async fn all_up(&mut self) -> Result<(), String> {
+                within(DEVICES_LIMIT, self.hid.set_main_keyboard_usages(self.service, [])).await
             }
         }
+        let mut wire = HidKeyWire { hid, service };
+        input::press_steps(&mut wire, steps, check).await?;
         self.last_input = Instant::now();
         Ok(())
     }
@@ -363,10 +362,13 @@ impl InputSession {
             .map_err(|e| format!("remove keyboard: {e}"))
     }
 
-    /// Lift held fingers (2 s limit).
+    /// Lift held fingers, buttons, and keys (2 s limit).
     pub async fn lift(&mut self, _tunnel: &Tunnel) {
         let mut wire = SessionWire { touch: &mut self.touch, indigo: &mut self.indigo };
         let _ = tokio::time::timeout(input::LIFT_LIMIT, self.toucher.lift(&mut wire)).await;
+        if let Some(Keyboard { hid, service: Some(service) }) = self.keyboard.as_mut() {
+            let _ = tokio::time::timeout(input::LIFT_LIMIT, hid.set_main_keyboard_usages(service, [])).await;
+        }
     }
 
     pub fn give_up(mut self) -> Abandoned {

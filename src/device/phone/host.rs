@@ -93,12 +93,15 @@ impl Phone {
 #[async_trait]
 impl Host for Phone {
     async fn ready(&mut self) -> Res<()> {
-        self.prepare_input().await.map(|_| ())
+        self.check_pause()?;
+        self.prepare_input().await?;
+        self.check_pause()
     }
 
     async fn attempt(&mut self, gesture: &Gesture) -> Result<(), Attempt> {
         let several = self.several();
         let front_named = !self.system_ui;
+        let pause_check = self.pause_check.clone();
         let (Some(t), Some(s)) = (self.tunnel.as_ref(), self.input_session.as_mut()) else {
             return Err(Attempt::Failed { sent: false, error: "no input session".into() });
         };
@@ -119,7 +122,12 @@ impl Host for Phone {
                 }
             }
         };
-        let r = s.run(service, gesture).await;
+        let check = || match &pause_check {
+            Some(f) => f(),
+            None => Ok(()),
+        };
+        check().map_err(Attempt::Refused)?;
+        let r = s.run(service, gesture, &check).await;
         s.front_named = front_named;
         r
     }

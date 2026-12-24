@@ -10,7 +10,7 @@
  *   node app-api/som-cli.mjs wait-auth --timeout 30000 --som
  */
 import { randomUUID } from 'node:crypto';
-import { readdirSync, renameSync, rmSync, unlinkSync } from 'node:fs';
+import { existsSync, readdirSync, renameSync, rmSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { ensureDir, readJsonSafe, writeJsonAtomic } from './lib/fleet-store.mjs';
@@ -128,7 +128,24 @@ function runCommand() {
   return controller.scroll({ ...view, direction: pos[0] || 'down', observeAfter: true, requireSnapshot: true });
 }
 
-const result = cmd === 'type' ? await pauseController.withWriteLock(udid, runCommand) : await runCommand();
+const isInput = cmd === 'tap' || cmd === 'type' || cmd === 'scroll';
+let result;
+if (!isInput) {
+  result = await runCommand();
+} else {
+  const refused = pausedCall(pauseController, udid);
+  if (refused) {
+    result = refused;
+  } else if ((cmd === 'tap' || cmd === 'scroll') && !existsSync(file)) {
+    result = {
+      state: 'failed',
+      path: 'som',
+      error: { code: 'no_active_snapshot', message: 'No active SoM snapshot for this phone. Run observe first.' },
+    };
+  } else {
+    result = await pauseController.withWriteLock(udid, runCommand);
+  }
+}
 const observation = cmd === 'observe' ? result.answer : result.answer?.observation;
 if (result.state === 'succeeded' && observation?.snapshotId) {
   const entry = somStore.getLatest(udid);

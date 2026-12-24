@@ -124,6 +124,7 @@ it, so a variable changed later reaches the daemon only after `ifa stop`.
 |---|---|
 | `IFA_STATE_DIR` | Replaces the state dir (section 3). Keep it short on macOS: the socket path must fit about 104 bytes. |
 | `IFA_CONFIG_DIR` | Replaces the config dir (section 3). |
+| `IFA_FLEET_STATE_DIR` | Folder whose `state.json` is checked for human-takeover pauses before every device input (default `~/.local/state/ifa/fleet`). |
 
 ### 2.4 Other variables read
 

@@ -3,7 +3,7 @@ import { networkInterfaces as osNetworkInterfaces } from 'node:os';
 import { createAppServices } from './app-services.mjs';
 import { confirmAndSend, DEFAULT_KAKAO_BUNDLE, runKakaoAction } from './confirmations.mjs';
 import { pausedCall } from './pause.mjs';
-import { recipeCall, runnerError, runnerSucceeded, validateUdid } from './ifa-runner.mjs';
+import { mayHaveSentInput, recipeCall, runnerError, runnerSucceeded, validateUdid } from './ifa-runner.mjs';
 import { createRequestAuth } from './http-auth.mjs';
 import { handleFleetRoute } from './http-fleet.mjs';
 import { handleSomRoute } from './http-som.mjs';
@@ -16,18 +16,6 @@ import { env } from './settings.mjs';
 
 const SUPPORTED_APPS = new Set(['coupang', 'toss', 'kakao']);
 const MAX_BODY_BYTES = 64 * 1024;
-
-function mayHaveSentInput(recipe, result) {
-  const call = result.failed_call;
-  // An unknown call stops the script, so every earlier call already settled.
-  if (call) return call.outcome !== 'not_sent' &&
-    ['type', 'key', 'tap', 'button', 'swipe', 'pinch'].includes(call.cmd);
-  if (recipe !== 'coupang-search' && recipe !== 'coupang-product') return false;
-  // Both recipes launch first. IFA counts launch itself as one input.
-  if (result.inputs_sent != null) return result.inputs_sent > 1;
-  // An adapter can report only script_failed when the search field was never found.
-  return result.exitCode === 2 || result.error?.code !== 'script_failed';
-}
 
 function sendJson(res, status, body) {
   const payload = JSON.stringify(body);
@@ -108,10 +96,18 @@ export function createAppApiServer(options = {}) {
     const res = await runner.runRecipe(recipe, args, { udid });
     const call = recipeCall(res);
     if (call.state === 'succeeded') return call;
-    if (call.error.outcome === 'unknown' && mayHaveSentInput(recipe, res)) {
-      pauseController.pause(udid, {
-        reason: 'Recipe input could not be verified. Check the phone before resuming.', persistent: true,
-      });
+    if (call.error.code === 'paused_for_human') {
+      if (call.error.outcome === 'unknown') {
+        pauseController.pinUnknownOutcome(
+          udid,
+          'Recipe input could not be verified. Check the phone before resuming.',
+          { preserveReason: true },
+        );
+      }
+      return call;
+    }
+    if (call.error.outcome === 'unknown' && mayHaveSentInput(res)) {
+      pauseController.pinUnknownOutcome(udid, 'Recipe input could not be verified. Check the phone before resuming.');
       return call;
     }
     // A launch can leave the script outcome unknown. Only read-only observation is safe here.
@@ -261,7 +257,7 @@ export function createAppApiServer(options = {}) {
         }
         if (method === 'POST' && action === 'pause') {
           const body = await readJsonBody(req);
-          sendJson(res, 200, pauseController.pause(udid, { reason: body.reason }));
+          sendJson(res, 200, fleet.pauseAndPersist(udid, { reason: body.reason }));
           return;
         }
         if (method === 'POST' && action === 'resume') {
@@ -507,6 +503,13 @@ export function createAppApiServer(options = {}) {
               restart: body.restart,
             });
             if (prepared.state !== 'succeeded') {
+              if (prepared.error?.outcome === 'unknown') {
+                pauseController.pinUnknownOutcome(
+                  udid,
+                  'KakaoTalk draft preparation could not be verified. Check the phone before resuming.',
+                  { preserveReason: prepared.error?.code === 'paused_for_human' },
+                );
+              }
               return prepared;
             }
             const pending = confirmations.createPending({
@@ -683,7 +686,26 @@ export function createAppApiServer(options = {}) {
     }
   });
 
-  server.on('close', () => fleet.close());
+  let fleetClosed = false;
+  const finishClose = () => {
+    if (fleetClosed) return;
+    fleetClosed = true;
+    fleet.close();
+  };
+  const drainAndClose = async () => {
+    fleet.beginShutdown();
+    while (!queue.isIdle() || fleet.hasActiveWorkers()) {
+      await Promise.allSettled([queue.drain(), fleet.drainWorkers()]);
+    }
+    finishClose();
+  };
+  server.on('close', () => {
+    if (queue.isIdle() && !fleet.hasActiveWorkers()) {
+      finishClose();
+    } else {
+      drainAndClose().catch(() => finishClose());
+    }
+  });
 
-  return { server, queue, confirmations, pauseController, somController, runner, fleet };
+  return { server, queue, confirmations, pauseController, somController, runner, fleet, drainAndClose };
 }

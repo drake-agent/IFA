@@ -3,6 +3,7 @@
 //! so whatever holds the session is watched.
 
 use std::ops::{Deref, DerefMut};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,8 @@ pub(super) struct Running {
     pub budget: Duration,
     pub started: Instant,
     pub back: Option<Arc<Back>>,
+    pub pause_files: Vec<PathBuf>,
+    pub may_send_input: bool,
 }
 
 /// The session state behind its fair lock, and who holds it now.
@@ -56,8 +59,25 @@ impl Watched {
     }
 
     fn held<'a>(&'a self, state: MutexGuard<'a, State>, budget: Duration, back: Option<Arc<Back>>) -> Held<'a> {
-        self.running.send_replace(Some(Running { budget, started: Instant::now(), back }));
+        self.running.send_replace(Some(Running {
+            budget,
+            started: Instant::now(),
+            back,
+            pause_files: Vec::new(),
+            may_send_input: false,
+        }));
         Held { state, running: &self.running }
+    }
+}
+
+impl Held<'_> {
+    pub fn note_pause(&self, pause_files: Vec<PathBuf>, may_send_input: bool) {
+        self.running.send_modify(|slot| {
+            if let Some(r) = slot.as_mut() {
+                r.pause_files = pause_files;
+                r.may_send_input = may_send_input;
+            }
+        });
     }
 }
 

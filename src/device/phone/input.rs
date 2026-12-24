@@ -9,7 +9,7 @@ use idevice::core_device::{
     DIGITIZER_SURFACE_MAIN_TOUCHSCREEN, TOUCHSCREEN_STATE_CONTACT, TOUCHSCREEN_STATE_RELEASE, TouchscreenContact,
     build_multitouch_report, build_touchscreen_report,
 };
-use tokio::time::{Instant, sleep, sleep_until};
+use tokio::time::{Instant, sleep_until};
 
 use crate::i18n::t;
 use crate::model::display::{ActiveDisplay, Canvas, Space};
@@ -37,32 +37,69 @@ pub struct Held {
     pub contacts: [TouchscreenContact; 2],
 }
 
-/// Per-session touch state: reports written, the last release, held fingers.
+/// Per-session touch state: reports written, the last release, held fingers or buttons.
 #[derive(Debug, Default)]
 pub struct Toucher {
     pub sent: u64,
     pub last_release: Option<Instant>,
     pub held: Option<Held>,
+    pub held_touch: Option<(u64, (u16, u16))>,
+    pub held_button: Option<(u16, u16)>,
 }
 
 fn lifted(contacts: [TouchscreenContact; 2]) -> [TouchscreenContact; 2] {
     contacts.map(|c| TouchscreenContact { touching: false, ..c })
 }
 
+const PAUSE_POLL: Duration = Duration::from_millis(25);
+
+fn may_have_sent(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("timed out") || lower.contains(crate::codes::TIMEOUT) || lower.contains("no answer")
+}
+
+async fn sleep_until_checked(deadline: Instant, check: &(dyn Fn() -> Res<()> + Sync)) -> Res<()> {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return check();
+        }
+        sleep_until((now + PAUSE_POLL).min(deadline)).await;
+        check()?;
+    }
+}
+
+async fn sleep_checked(duration: Duration, check: &(dyn Fn() -> Res<()> + Sync)) -> Res<()> {
+    sleep_until_checked(Instant::now() + duration, check).await
+}
+
 impl Toucher {
     async fn write(&mut self, wire: &mut dyn Wire, service: u64, bytes: Vec<u8>) -> Result<(), String> {
-        wire.report(service, bytes).await?;
-        self.sent += 1;
-        Ok(())
+        match wire.report(service, bytes).await {
+            Ok(()) => {
+                self.sent += 1;
+                Ok(())
+            }
+            Err(e) => {
+                if may_have_sent(&e) {
+                    self.sent += 1;
+                }
+                Err(e)
+            }
+        }
     }
 
     async fn contact(&mut self, wire: &mut dyn Wire, service: u64, (x, y): (u16, u16)) -> Result<(), String> {
+        self.held_touch = Some((service, (x, y)));
         self.write(wire, service, build_touchscreen_report(TOUCHSCREEN_STATE_CONTACT, x, y, None)).await
     }
 
     async fn release(&mut self, wire: &mut dyn Wire, service: u64, (x, y): (u16, u16)) -> Result<(), String> {
         let r = self.write(wire, service, build_touchscreen_report(TOUCHSCREEN_STATE_RELEASE, x, y, None)).await;
         self.last_release = Some(Instant::now());
+        if r.is_ok() {
+            self.held_touch = None;
+        }
         r
     }
 
@@ -78,6 +115,13 @@ impl Toucher {
         }
     }
 
+    async fn gap_checked(&self, check: &(dyn Fn() -> Res<()> + Sync)) -> Res<()> {
+        match self.last_release {
+            Some(at) => sleep_until_checked(at + TOUCH_GAP, check).await,
+            None => check(),
+        }
+    }
+
     /// Wait until the close settle after the last release has passed.
     pub async fn settle(&self) {
         if let Some(at) = self.last_release {
@@ -86,48 +130,104 @@ impl Toucher {
     }
 
     /// Send one gesture's reports. A button goes through `wire.button`.
+    #[cfg(test)]
     pub async fn run(&mut self, wire: &mut dyn Wire, service: u64, gesture: &Gesture) -> Result<(), String> {
+        match self.run_checked(wire, service, gesture, &|| Ok(())).await {
+            Ok(()) => Ok(()),
+            Err(Attempt::Failed { error, .. }) => Err(error),
+            Err(Attempt::Refused(f)) => Err(f.message),
+        }
+    }
+
+    /// Send one gesture's reports, running `before_input` after waits and right
+    /// before each new hardware contact/press leaves. Once a finger or button is
+    /// pressed, its release always runs.
+    pub async fn run_checked(
+        &mut self,
+        wire: &mut dyn Wire,
+        service: u64,
+        gesture: &Gesture,
+        before_input: &(dyn Fn() -> Res<()> + Sync),
+    ) -> Result<(), Attempt> {
+        let before = self.sent;
+        let map_err = |sent: u64, error: String| Attempt::Failed { sent: sent > before, error };
         match gesture {
             Gesture::Tap { on, at, hold_ms } => {
-                self.gap().await;
+                self.gap_checked(before_input).await.map_err(Attempt::Refused)?;
                 let p = on.to_report(*at);
-                self.contact(wire, service, p).await?;
-                sleep(Duration::from_millis(*hold_ms)).await;
-                self.release(wire, service, p).await
+                if let Err(e) = self.contact(wire, service, p).await {
+                    return Err(map_err(self.sent, e));
+                }
+                let paused = sleep_checked(Duration::from_millis(*hold_ms), before_input).await.err();
+                let released = self.release(wire, service, p).await;
+                if let Some(f) = paused {
+                    return Err(Attempt::Refused(f.after_input()));
+                }
+                released.map_err(|e| map_err(self.sent, e))
             }
             Gesture::DoubleTap { on, at } => {
-                self.gap().await;
+                self.gap_checked(before_input).await.map_err(Attempt::Refused)?;
                 let p = on.to_report(*at);
-                self.contact(wire, service, p).await?;
-                sleep(Duration::from_millis(50)).await;
-                self.release(wire, service, p).await?;
-                sleep(Duration::from_millis(80)).await;
-                self.contact(wire, service, p).await?;
-                sleep(Duration::from_millis(50)).await;
-                self.release(wire, service, p).await
+                if let Err(e) = self.contact(wire, service, p).await {
+                    return Err(map_err(self.sent, e));
+                }
+                let paused1 = sleep_checked(Duration::from_millis(50), before_input).await.err();
+                let rel1 = self.release(wire, service, p).await;
+                if let Some(f) = paused1 {
+                    return Err(Attempt::Refused(f.after_input()));
+                }
+                if let Err(e) = rel1 {
+                    return Err(map_err(self.sent, e));
+                }
+                if let Err(f) = sleep_checked(Duration::from_millis(80), before_input).await {
+                    return Err(Attempt::Refused(f.after_input()));
+                }
+                if let Err(e) = self.contact(wire, service, p).await {
+                    return Err(map_err(self.sent, e));
+                }
+                let paused2 = sleep_checked(Duration::from_millis(50), before_input).await.err();
+                let rel2 = self.release(wire, service, p).await;
+                if let Some(f) = paused2 {
+                    return Err(Attempt::Refused(f.after_input()));
+                }
+                rel2.map_err(|e| map_err(self.sent, e))
             }
             Gesture::Drag { on, from, to, duration_ms, flick } => {
-                self.gap().await;
+                self.gap_checked(before_input).await.map_err(Attempt::Refused)?;
                 let samples = crate::geometry::drag_samples(*from, *to, *duration_ms, *flick);
-                self.drag(wire, service, on, &samples).await
+                self.drag_checked(wire, service, on, &samples, before_input, before).await
             }
             Gesture::Pinch { plan, .. } => {
-                self.gap().await;
-                self.pinch(wire, service, plan).await
+                self.gap_checked(before_input).await.map_err(Attempt::Refused)?;
+                self.pinch_checked(wire, service, plan, before_input, before).await
             }
             Gesture::Button { page, usage, hold_ms } => {
-                wire.button(*page, *usage, true).await?;
+                before_input().map_err(Attempt::Refused)?;
+                self.held_button = Some((*page, *usage));
+                if let Err(e) = wire.button(*page, *usage, true).await {
+                    if may_have_sent(&e) {
+                        self.sent += 1;
+                    }
+                    return Err(map_err(self.sent, e));
+                }
                 self.sent += 1;
-                sleep(Duration::from_millis(*hold_ms)).await;
-                wire.button(*page, *usage, false).await?;
-                self.sent += 1;
-                Ok(())
+                let paused = sleep_checked(Duration::from_millis(*hold_ms), before_input).await.err();
+                let released = wire.button(*page, *usage, false).await;
+                if released.is_ok() {
+                    self.held_button = None;
+                    self.sent += 1;
+                }
+                if let Some(f) = paused {
+                    return Err(Attempt::Refused(f.after_input()));
+                }
+                released.map_err(|e| map_err(self.sent, e))
             }
         }
     }
 
     /// Contact samples at their times, then always a release at the last
     /// point sent (also after a failed sample).
+    #[cfg(test)]
     pub async fn drag(
         &mut self,
         wire: &mut dyn Wire,
@@ -135,11 +235,34 @@ impl Toucher {
         on: &Canvas,
         samples: &[(f64, (f64, f64))],
     ) -> Result<(), String> {
+        let before = self.sent;
+        match self.drag_checked(wire, service, on, samples, &|| Ok(()), before).await {
+            Ok(()) => Ok(()),
+            Err(Attempt::Failed { error, .. }) => Err(error),
+            Err(Attempt::Refused(f)) => Err(f.message),
+        }
+    }
+
+    async fn drag_checked(
+        &mut self,
+        wire: &mut dyn Wire,
+        service: u64,
+        on: &Canvas,
+        samples: &[(f64, (f64, f64))],
+        before_input: &(dyn Fn() -> Res<()> + Sync),
+        before: u64,
+    ) -> Result<(), Attempt> {
         let start = Instant::now();
         let mut last: Option<(u16, u16)> = None;
         let mut failure = None;
+        let mut paused = None;
         for (at_ms, point) in samples {
-            sleep_until(start + Duration::from_micros((at_ms.max(0.0) * 1000.0) as u64)).await;
+            if let Err(f) =
+                sleep_until_checked(start + Duration::from_micros((at_ms.max(0.0) * 1000.0) as u64), before_input).await
+            {
+                paused = Some(if self.sent > before { f.after_input() } else { f });
+                break;
+            }
             let p = on.to_report(*point);
             last = Some(p);
             if let Err(e) = self.contact(wire, service, p).await {
@@ -151,47 +274,105 @@ impl Toucher {
             Some(p) => self.release(wire, service, p).await,
             None => Ok(()),
         };
+        if let Some(f) = paused {
+            return Err(Attempt::Refused(f));
+        }
         match failure {
-            Some(e) => Err(e),
-            None => released,
+            Some(error) => Err(Attempt::Failed { sent: self.sent > before, error }),
+            None => released.map_err(|error| Attempt::Failed { sent: self.sent > before, error }),
         }
     }
 
     /// The two-finger frames; once any frame may have gone out the pair is
     /// lifted, and remembered until the lift goes through.
+    #[cfg(test)]
     pub async fn pinch(&mut self, wire: &mut dyn Wire, service: u64, plan: &PinchPlan) -> Result<(), String> {
+        let before = self.sent;
+        match self.pinch_checked(wire, service, plan, &|| Ok(()), before).await {
+            Ok(()) => Ok(()),
+            Err(Attempt::Failed { error, .. }) => Err(error),
+            Err(Attempt::Refused(f)) => Err(f.message),
+        }
+    }
+
+    async fn pinch_checked(
+        &mut self,
+        wire: &mut dyn Wire,
+        service: u64,
+        plan: &PinchPlan,
+        before_input: &(dyn Fn() -> Res<()> + Sync),
+        before: u64,
+    ) -> Result<(), Attempt> {
         let start = Instant::now();
         let at = |ms: f64| start + Duration::from_micros((ms.max(0.0) * 1000.0) as u64);
         let mut failure = None;
+        let mut paused = None;
         for frame in &plan.frames {
-            sleep_until(at(frame.at_ms)).await;
+            if let Err(f) = sleep_until_checked(at(frame.at_ms), before_input).await {
+                paused = Some(if self.sent > before { f.after_input() } else { f });
+                break;
+            }
             self.held = Some(Held { service, contacts: frame.contacts });
-            let bytes = build_multitouch_report(&frame.contacts, None).map_err(|e| e.to_string())?;
+            let bytes = match build_multitouch_report(&frame.contacts, None) {
+                Ok(b) => b,
+                Err(e) => {
+                    failure = Some(e.to_string());
+                    break;
+                }
+            };
             if let Err(e) = self.write(wire, service, bytes).await {
                 failure = Some(e);
                 break;
             }
         }
-        if failure.is_none() {
-            sleep_until(at(plan.lift_ms)).await;
+        if failure.is_none()
+            && paused.is_none()
+            && let Err(f) = sleep_until_checked(at(plan.lift_ms), before_input).await
+        {
+            paused = Some(if self.sent > before { f.after_input() } else { f });
         }
         let lift = self.lift(wire).await;
+        if let Some(f) = paused {
+            return Err(Attempt::Refused(f));
+        }
         match failure {
-            Some(e) => Err(e),
-            None => lift,
+            Some(error) => Err(Attempt::Failed { sent: self.sent > before, error }),
+            None => lift.map_err(|error| Attempt::Failed { sent: self.sent > before, error }),
         }
     }
 
-    /// Lift held fingers, if any.
+    /// Lift any held fingers or release any held button.
     pub async fn lift(&mut self, wire: &mut dyn Wire) -> Result<(), String> {
-        let Some(held) = self.held.clone() else { return Ok(()) };
-        let bytes = build_multitouch_report(&lifted(held.contacts), None).map_err(|e| e.to_string())?;
-        let r = self.write(wire, held.service, bytes).await;
-        self.last_release = Some(Instant::now());
-        if r.is_ok() {
-            self.held = None;
+        let mut first_err = None;
+        if let Some(held) = self.held.clone() {
+            let bytes = build_multitouch_report(&lifted(held.contacts), None).map_err(|e| e.to_string())?;
+            let r = self.write(wire, held.service, bytes).await;
+            self.last_release = Some(Instant::now());
+            if r.is_ok() {
+                self.held = None;
+            } else if first_err.is_none() {
+                first_err = r.err();
+            }
         }
-        r
+        if let Some((service, p)) = self.held_touch {
+            let r = self.release(wire, service, p).await;
+            if r.is_err() && first_err.is_none() {
+                first_err = r.err();
+            }
+        }
+        if let Some((page, usage)) = self.held_button {
+            let r = wire.button(page, usage, false).await;
+            if r.is_ok() {
+                self.held_button = None;
+                self.sent += 1;
+            } else if first_err.is_none() {
+                first_err = r.err();
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
@@ -283,7 +464,12 @@ pub async fn send(host: &mut dyn Host, gesture: &Gesture) -> Res<()> {
     host.ready().await?;
     let error = match host.attempt(gesture).await {
         Ok(()) => return Ok(()),
-        Err(Attempt::Refused(f)) => return Err(f),
+        Err(Attempt::Refused(f)) => {
+            if f.outcome != crate::reply::Outcome::NotSent {
+                host.abandon().await;
+            }
+            return Err(f);
+        }
         Err(Attempt::Failed { sent: true, error }) => {
             host.abandon().await;
             return Err(failed(&error, true));
@@ -295,7 +481,12 @@ pub async fn send(host: &mut dyn Host, gesture: &Gesture) -> Res<()> {
     host.ready().await?;
     match host.attempt(gesture).await {
         Ok(()) => Ok(()),
-        Err(Attempt::Refused(f)) => Err(f),
+        Err(Attempt::Refused(f)) => {
+            if f.outcome != crate::reply::Outcome::NotSent {
+                host.abandon().await;
+            }
+            Err(f)
+        }
         Err(Attempt::Failed { sent, error }) => {
             host.abandon().await;
             Err(failed(&error, sent))
@@ -329,6 +520,70 @@ pub fn key_steps(combos: &[crate::model::gesture::KeyCombo]) -> Result<Vec<KeySt
         steps.push(KeyStep::Wait(80));
     }
     Ok(steps)
+}
+
+/// The keyboard transport behind [`press_steps`].
+#[async_trait]
+pub trait KeyWire: Send {
+    async fn key_down(&mut self, usage: u8) -> Result<(), String>;
+    async fn all_up(&mut self) -> Result<(), String>;
+}
+
+/// Send keyboard steps, running `before_input` before every key press.
+/// If paused while any key is held, release all keys first.
+pub async fn press_steps(
+    wire: &mut dyn KeyWire,
+    steps: &[KeyStep],
+    before_input: &(dyn Fn() -> Res<()> + Sync),
+) -> Res<()> {
+    let mut sent = false;
+    let mut held = false;
+    for step in steps {
+        let r = match step {
+            KeyStep::Down(u) => {
+                if let Err(f) = before_input() {
+                    if held {
+                        let _ = wire.all_up().await;
+                    }
+                    return Err(if sent { f.after_input() } else { f });
+                }
+                wire.key_down(*u).await
+            }
+            KeyStep::AllUp => wire.all_up().await,
+            KeyStep::Wait(ms) => {
+                if let Err(f) = sleep_checked(Duration::from_millis(*ms), before_input).await {
+                    if held {
+                        let _ = wire.all_up().await;
+                    }
+                    return Err(if sent { f.after_input() } else { f });
+                }
+                Ok(())
+            }
+        };
+        if let Err(e) = r {
+            if matches!(step, KeyStep::Down(_) | KeyStep::AllUp) && may_have_sent(&e) {
+                sent = true;
+            }
+            let f = Fail::new(
+                if sent { crate::reply::Outcome::Unknown } else { crate::reply::Outcome::NotSent },
+                crate::codes::INPUT_FAILED,
+                format!("key: {e}"),
+            );
+            return Err(f);
+        }
+        match step {
+            KeyStep::Down(_) => {
+                sent = true;
+                held = true;
+            }
+            KeyStep::AllUp => {
+                sent = true;
+                held = false;
+            }
+            KeyStep::Wait(_) => {}
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -654,5 +909,414 @@ mod tests {
             ]
         );
         assert!(key_steps(&[KeyCombo::plain(0x00)]).unwrap_err().starts_with("key usage 0x00: "));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_checked_blocks_second_tap_paused_during_touch_gap() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut wire = Fake::default();
+        let mut toucher = Toucher::default();
+        let tap = Gesture::Tap { on: Canvas::plain(10.0, 10.0), at: (5.0, 5.0), hold_ms: 50 };
+        let paused = Arc::new(AtomicBool::new(false));
+        let check_flag = paused.clone();
+        let check = move || {
+            if check_flag.load(Ordering::SeqCst) {
+                Err(Fail::not_sent(crate::codes::PAUSED_FOR_HUMAN, "paused during touch gap"))
+            } else {
+                Ok(())
+            }
+        };
+
+        toucher.run_checked(&mut wire, 257, &tap, &check).await.unwrap();
+        assert_eq!(wire.out.len(), 2);
+
+        let flip = paused.clone();
+        let flipper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            flip.store(true, Ordering::SeqCst);
+        });
+        let err = toucher.run_checked(&mut wire, 257, &tap, &check).await.unwrap_err();
+        flipper.await.unwrap();
+        match err {
+            Attempt::Refused(f) => {
+                assert_eq!(f.code, crate::codes::PAUSED_FOR_HUMAN);
+                assert_eq!(f.outcome, crate::reply::Outcome::NotSent);
+            }
+            other => panic!("expected Refused(PAUSED_FOR_HUMAN), got {other:?}"),
+        }
+        assert_eq!(wire.out.len(), 2, "no touch report may leave after pause during TOUCH_GAP");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mid_gesture_pause_blocks_double_tap_drag_pinch_and_keys() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let make_check = |flag: Arc<AtomicBool>| {
+            move || {
+                if flag.load(Ordering::SeqCst) {
+                    Err(Fail::not_sent(crate::codes::PAUSED_FOR_HUMAN, "paused mid gesture"))
+                } else {
+                    Ok(())
+                }
+            }
+        };
+
+        // 1. DoubleTap paused at 70ms (between tap 1 release and tap 2 contact at 130ms).
+        let paused = Arc::new(AtomicBool::new(false));
+        let check = make_check(paused.clone());
+        let mut wire = Fake::default();
+        let mut toucher = Toucher::default();
+        let dt = Gesture::DoubleTap { on: Canvas::plain(10.0, 10.0), at: (5.0, 5.0) };
+        let flip = paused.clone();
+        let flipper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            flip.store(true, Ordering::SeqCst);
+        });
+        let err = toucher.run_checked(&mut wire, 257, &dt, &check).await.unwrap_err();
+        flipper.await.unwrap();
+        assert!(
+            matches!(err, Attempt::Refused(ref f) if f.code == crate::codes::PAUSED_FOR_HUMAN && f.outcome == crate::reply::Outcome::Unknown)
+        );
+        assert_eq!(wire.out.len(), 2, "only tap 1 down+up should be sent, never tap 2");
+
+        // 2. Drag paused at 70ms stops subsequent contacts and still lifts the finger.
+        let paused = Arc::new(AtomicBool::new(false));
+        let check = make_check(paused.clone());
+        let mut wire = Fake::default();
+        let mut toucher = Toucher::default();
+        let drag = Gesture::Drag {
+            on: Canvas::plain(400.0, 800.0),
+            from: (200.0, 600.0),
+            to: (200.0, 200.0),
+            duration_ms: 200,
+            flick: false,
+        };
+        let flip = paused.clone();
+        let flipper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            flip.store(true, Ordering::SeqCst);
+        });
+        let err = toucher.run_checked(&mut wire, 257, &drag, &check).await.unwrap_err();
+        flipper.await.unwrap();
+        assert!(
+            matches!(err, Attempt::Refused(ref f) if f.code == crate::codes::PAUSED_FOR_HUMAN && f.outcome == crate::reply::Outcome::Unknown)
+        );
+        let full_samples = crate::geometry::drag_samples((200.0, 600.0), (200.0, 200.0), 200, false).len();
+        assert!(wire.out.len() < full_samples, "drag must stop early on pause");
+        assert_eq!(
+            xy(&wire.out.last().unwrap().1).0,
+            TOUCHSCREEN_STATE_RELEASE,
+            "drag must still send release on pause"
+        );
+
+        // 3. Pinch paused at 70ms stops remaining frames (100ms, 160ms) and lifts held fingers.
+        let paused = Arc::new(AtomicBool::new(false));
+        let check = make_check(paused.clone());
+        let mut wire = Fake::default();
+        let mut toucher = Toucher::default();
+        let pinch = Gesture::Pinch { on: Canvas::plain(400.0, 800.0), plan: plan() };
+        let flip = paused.clone();
+        let flipper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            flip.store(true, Ordering::SeqCst);
+        });
+        let err = toucher.run_checked(&mut wire, 257, &pinch, &check).await.unwrap_err();
+        flipper.await.unwrap();
+        assert!(
+            matches!(err, Attempt::Refused(ref f) if f.code == crate::codes::PAUSED_FOR_HUMAN && f.outcome == crate::reply::Outcome::Unknown)
+        );
+        assert_eq!(wire.out.len(), 3, "frames at 0ms and 40ms + immediate lift only");
+        assert!(toucher.held.is_none(), "held pinch fingers must be lifted");
+
+        // 4. Clear+paste key sequence paused at 70ms stops before backspace and Cmd+V.
+        #[derive(Default)]
+        struct FakeKeyWire(Vec<Option<u8>>);
+        #[async_trait]
+        impl KeyWire for FakeKeyWire {
+            async fn key_down(&mut self, usage: u8) -> Result<(), String> {
+                self.0.push(Some(usage));
+                Ok(())
+            }
+            async fn all_up(&mut self) -> Result<(), String> {
+                self.0.push(None);
+                Ok(())
+            }
+        }
+        let paused = Arc::new(AtomicBool::new(false));
+        let check = make_check(paused.clone());
+        let mut kw = FakeKeyWire::default();
+        let combos = [
+            KeyCombo { usage: 0x04, modifiers: [Some(0xE3), None, None, None] },
+            KeyCombo::plain(0x2A),
+            KeyCombo { usage: 0x19, modifiers: [Some(0xE3), None, None, None] },
+        ];
+        let steps = key_steps(&combos).unwrap();
+        let flip = paused.clone();
+        let flipper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            flip.store(true, Ordering::SeqCst);
+        });
+        let err = press_steps(&mut kw, &steps, &check).await.unwrap_err();
+        flipper.await.unwrap();
+        assert_eq!(err.code, crate::codes::PAUSED_FOR_HUMAN);
+        assert_eq!(err.outcome, crate::reply::Outcome::Unknown);
+        assert_eq!(kw.0, vec![Some(0xE3), Some(0x04), None], "backspace and Cmd+V must not fire");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lift_releases_single_touch_and_button_after_cancellation() {
+        // 1. Long press cancelled after 1s leaves held_touch tracked; lift() sends release.
+        let mut wire = Fake::default();
+        let mut toucher = Toucher::default();
+        let hold = Gesture::Tap { on: Canvas::plain(100.0, 100.0), at: (50.0, 50.0), hold_ms: 2000 };
+        let timed =
+            tokio::time::timeout(Duration::from_secs(1), toucher.run_checked(&mut wire, 257, &hold, &|| Ok(()))).await;
+        assert!(timed.is_err(), "long press should have timed out while held");
+        assert_eq!(wire.out.len(), 1);
+        assert_eq!(xy(&wire.out[0].1).0, TOUCHSCREEN_STATE_CONTACT);
+        assert!(toucher.held_touch.is_some());
+        toucher.lift(&mut wire).await.unwrap();
+        assert!(toucher.held_touch.is_none());
+        assert_eq!(wire.out.len(), 2);
+        assert_eq!(xy(&wire.out[1].1).0, TOUCHSCREEN_STATE_RELEASE);
+
+        // 2. Button press cancelled after 100ms leaves held_button tracked; lift() sends button up.
+        #[derive(Default)]
+        struct BtnWire(Vec<(u16, u16, bool)>);
+        #[async_trait]
+        impl Wire for BtnWire {
+            async fn report(&mut self, _service: u64, _bytes: Vec<u8>) -> Result<(), String> {
+                Ok(())
+            }
+            async fn button(&mut self, page: u16, usage: u16, down: bool) -> Result<(), String> {
+                self.0.push((page, usage, down));
+                Ok(())
+            }
+        }
+        let mut bwire = BtnWire::default();
+        let mut btoucher = Toucher::default();
+        let btn = Gesture::Button { page: 12, usage: 0xE9, hold_ms: 200 };
+        let timed_b =
+            tokio::time::timeout(Duration::from_millis(100), btoucher.run_checked(&mut bwire, 0, &btn, &|| Ok(())))
+                .await;
+        assert!(timed_b.is_err());
+        assert_eq!(bwire.0, vec![(12, 0xE9, true)]);
+        assert!(btoucher.held_button.is_some());
+        btoucher.lift(&mut bwire).await.unwrap();
+        assert!(btoucher.held_button.is_none());
+        assert_eq!(bwire.0, vec![(12, 0xE9, true), (12, 0xE9, false)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_write_timeout_counts_as_sent_without_retrying() {
+        #[derive(Default)]
+        struct TimeoutWire {
+            reports: usize,
+            buttons: usize,
+            lifted_reports: usize,
+            lifted_buttons: usize,
+            timeout_first: bool,
+        }
+        #[async_trait]
+        impl Wire for TimeoutWire {
+            async fn report(&mut self, _service: u64, bytes: Vec<u8>) -> Result<(), String> {
+                if xy(&bytes).0 == TOUCHSCREEN_STATE_RELEASE {
+                    self.lifted_reports += 1;
+                    return Ok(());
+                }
+                self.reports += 1;
+                if self.timeout_first {
+                    self.timeout_first = false;
+                    return Err("timed out after 5000 ms".into());
+                }
+                Ok(())
+            }
+            async fn button(&mut self, _page: u16, _usage: u16, down: bool) -> Result<(), String> {
+                if !down {
+                    self.lifted_buttons += 1;
+                    return Ok(());
+                }
+                self.buttons += 1;
+                if self.timeout_first {
+                    self.timeout_first = false;
+                    return Err("timed out after 5000 ms".into());
+                }
+                Ok(())
+            }
+        }
+        struct HostWithWire {
+            wire: TimeoutWire,
+            toucher: Toucher,
+            readies: usize,
+        }
+        #[async_trait]
+        impl Host for HostWithWire {
+            async fn ready(&mut self) -> Res<()> {
+                self.readies += 1;
+                Ok(())
+            }
+            async fn attempt(&mut self, g: &Gesture) -> Result<(), Attempt> {
+                self.toucher.run_checked(&mut self.wire, 257, g, &|| Ok(())).await
+            }
+            async fn abandon(&mut self) {
+                let _ = self.toucher.lift(&mut self.wire).await;
+                self.toucher = Toucher::default();
+            }
+        }
+
+        let tap = Gesture::Tap { on: Canvas::plain(10.0, 10.0), at: (5.0, 5.0), hold_ms: 50 };
+        let mut h = HostWithWire {
+            wire: TimeoutWire { timeout_first: true, ..Default::default() },
+            toucher: Toucher::default(),
+            readies: 0,
+        };
+        let err = send(&mut h, &tap).await.unwrap_err();
+        assert_eq!(err.outcome, crate::reply::Outcome::Unknown);
+        assert_eq!(h.readies, 1, "timed-out first touch must not retry");
+        assert_eq!(h.wire.reports, 1);
+        assert_eq!(h.wire.lifted_reports, 1, "abandon must still lift timed-out touch");
+
+        let btn = Gesture::Button { page: 12, usage: 0xE9, hold_ms: 80 };
+        let mut hb = HostWithWire {
+            wire: TimeoutWire { timeout_first: true, ..Default::default() },
+            toucher: Toucher::default(),
+            readies: 0,
+        };
+        let err_b = send(&mut hb, &btn).await.unwrap_err();
+        assert_eq!(err_b.outcome, crate::reply::Outcome::Unknown);
+        assert_eq!(hb.readies, 1, "timed-out first button must not retry");
+        assert_eq!(hb.wire.buttons, 1);
+        assert_eq!(hb.wire.lifted_buttons, 1, "abandon must still release timed-out button");
+
+        struct TimeoutKeyWire;
+        #[async_trait]
+        impl KeyWire for TimeoutKeyWire {
+            async fn key_down(&mut self, _usage: u8) -> Result<(), String> {
+                Err("timed out after 5000 ms".into())
+            }
+            async fn all_up(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let steps = key_steps(&[KeyCombo::plain(0x04)]).unwrap();
+        let err_k = press_steps(&mut TimeoutKeyWire, &steps, &|| Ok(())).await.unwrap_err();
+        assert_eq!(err_k.outcome, crate::reply::Outcome::Unknown);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn long_press_releases_promptly_when_paused_mid_hold() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut wire = Fake::default();
+        let mut toucher = Toucher::default();
+        let paused = Arc::new(AtomicBool::new(false));
+        let flag = paused.clone();
+        let check = move || {
+            if flag.load(Ordering::SeqCst) {
+                Err(Fail::not_sent(crate::codes::PAUSED_FOR_HUMAN, "paused during hold"))
+            } else {
+                Ok(())
+            }
+        };
+        let started = Instant::now();
+        let flip = paused.clone();
+        let flipper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            flip.store(true, Ordering::SeqCst);
+        });
+        let hold = Gesture::Tap { on: Canvas::plain(100.0, 100.0), at: (50.0, 50.0), hold_ms: 60_000 };
+        let err = toucher.run_checked(&mut wire, 257, &hold, &check).await.unwrap_err();
+        flipper.await.unwrap();
+        assert!(
+            matches!(err, Attempt::Refused(ref f) if f.code == crate::codes::PAUSED_FOR_HUMAN && f.outcome == crate::reply::Outcome::Unknown)
+        );
+        assert_eq!(wire.out.len(), 2, "contact and immediate release must both be sent");
+        assert_eq!(xy(&wire.out[1].1).0, TOUCHSCREEN_STATE_RELEASE);
+        let release_at = wire.out[1].2 - started;
+        assert!(
+            release_at <= Duration::from_millis(150),
+            "60s long press must release promptly after pause at 100ms, got {release_at:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_gesture_with_failed_release_still_abandons_and_lifts() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FailFirstReleaseHost {
+            wire: Fake,
+            toucher: Toucher,
+            paused: Arc<AtomicBool>,
+            abandons: usize,
+        }
+        #[async_trait]
+        impl Host for FailFirstReleaseHost {
+            async fn ready(&mut self) -> Res<()> {
+                Ok(())
+            }
+            async fn attempt(&mut self, g: &Gesture) -> Result<(), Attempt> {
+                let flag = self.paused.clone();
+                let check = move || {
+                    if flag.load(Ordering::SeqCst) {
+                        Err(Fail::not_sent(crate::codes::PAUSED_FOR_HUMAN, "paused mid hold"))
+                    } else {
+                        Ok(())
+                    }
+                };
+                self.toucher.run_checked(&mut self.wire, 257, g, &check).await
+            }
+            async fn abandon(&mut self) {
+                self.abandons += 1;
+                let _ = self.toucher.lift(&mut self.wire).await;
+            }
+        }
+
+        let paused = Arc::new(AtomicBool::new(false));
+        let flip = paused.clone();
+        let flipper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            flip.store(true, Ordering::SeqCst);
+        });
+        let mut host = FailFirstReleaseHost {
+            // Write 0 = contact (succeeds), Write 1 = first release (fails), Write 2 = lift release (succeeds).
+            wire: Fake { fail_once_at: Some(1), ..Default::default() },
+            toucher: Toucher::default(),
+            paused,
+            abandons: 0,
+        };
+        let hold = Gesture::Tap { on: Canvas::plain(100.0, 100.0), at: (50.0, 50.0), hold_ms: 500 };
+        let err = send(&mut host, &hold).await.unwrap_err();
+        flipper.await.unwrap();
+        assert_eq!(err.code, crate::codes::PAUSED_FOR_HUMAN);
+        assert_eq!(err.outcome, crate::reply::Outcome::Unknown);
+        assert_eq!(host.abandons, 1, "must abandon session when pause happens after input");
+        assert!(host.toucher.held_touch.is_none(), "lift in abandon must release stuck finger");
+        assert_eq!(host.wire.out.len(), 2);
+        assert_eq!(xy(&host.wire.out[1].1).0, TOUCHSCREEN_STATE_RELEASE);
+
+        // P1-29: drag where sample 2 contact and inline release both fail still keeps held_touch so lift() releases it.
+        let mut wire_d = Fake { fail_from: Some(1), ..Default::default() };
+        let mut toucher_d = Toucher::default();
+        let drag = Gesture::Drag {
+            on: Canvas::plain(400.0, 800.0),
+            from: (200.0, 600.0),
+            to: (200.0, 200.0),
+            duration_ms: 100,
+            flick: false,
+        };
+        assert!(toucher_d.run_checked(&mut wire_d, 257, &drag, &|| Ok(())).await.is_err());
+        assert!(
+            toucher_d.held_touch.is_some(),
+            "held_touch must remain set after failed sample + failed inline release"
+        );
+        wire_d.fail_from = None;
+        toucher_d.lift(&mut wire_d).await.unwrap();
+        assert!(toucher_d.held_touch.is_none());
+        assert_eq!(xy(&wire_d.out.last().unwrap().1).0, TOUCHSCREEN_STATE_RELEASE);
     }
 }

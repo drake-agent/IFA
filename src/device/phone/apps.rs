@@ -82,10 +82,15 @@ fn launch_failed(message: String) -> Fail {
     Fail::unknown(crate::codes::LAUNCH_FAILED, message).hint(hint)
 }
 
-/// Launch; the pid. Any failure may have reached the phone.
-pub async fn launch(tunnel: &Tunnel, req: &LaunchRequest) -> Result<i64, Fail> {
+/// Launch; the pid. Any failure after `launch_application` starts may have reached the phone.
+pub async fn launch(
+    tunnel: &Tunnel,
+    req: &LaunchRequest,
+    check: &(dyn Fn() -> crate::reply::Res<()> + Sync),
+) -> Result<i64, Fail> {
     let started = std::time::Instant::now();
     let mut apps = connect(tunnel).await.map_err(|e| Fail::not_sent(crate::codes::LAUNCH_FAILED, e))?;
+    check()?;
     let left = Duration::from_secs(30).saturating_sub(started.elapsed());
     let args: Vec<&str> = req.arguments.iter().map(String::as_str).collect();
     let mut env = plist::Dictionary::new();

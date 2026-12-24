@@ -16,14 +16,26 @@ function tempState(t) {
 }
 
 async function startTestServer(options = {}) {
-  const ctx = createAppApiServer({ apiToken: TEST_TOKEN, confirmToken: TEST_CONFIRM_TOKEN, aiFallback: null, ...options });
+  const ownStateDir = options.fleetOptions?.stateDir ? null : mkdtempSync(join(tmpdir(), 'ifa-server-'));
+  const fleetOptions = ownStateDir ? { stateDir: ownStateDir, ...options.fleetOptions } : options.fleetOptions;
+  const ctx = createAppApiServer({
+    apiToken: TEST_TOKEN,
+    confirmToken: TEST_CONFIRM_TOKEN,
+    aiFallback: null,
+    ...options,
+    fleetOptions,
+  });
   await new Promise((resolve) => ctx.server.listen(0, '127.0.0.1', resolve));
   const { port } = ctx.server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
   return {
     ...ctx,
     baseUrl,
-    close: () => new Promise((resolve) => ctx.server.close(resolve)),
+    close: () => new Promise((resolve) => ctx.server.close(() => {
+      ctx.fleet.close();
+      if (ownStateDir) rmSync(ownStateDir, { recursive: true, force: true });
+      resolve();
+    })),
   };
 }
 
@@ -233,11 +245,13 @@ test('HTTP distinguishes unknown input from launch and read-only scrolling', asy
   t.after(() => srv.close());
   for (const [path, fields, pause] of [
     ['coupang/search', { inputs_sent: 1, failed_call: { cmd: 'launch' } }, false],
+    ['coupang/search', { inputs_sent: 1, failed_call: { cmd: 'launch', outcome: 'unknown' }, reason: { code: 'launch_not_verified' } }, true],
     ['coupang/search', { inputs_sent: 1 }, false],
     ['coupang/search', { inputs_sent: 1, failed_call: { cmd: 'tap', outcome: 'not_sent' } }, false],
-    ['coupang/search', { inputs_sent: 4, failed_call: { cmd: 'scroll', outcome: 'unknown' } }, false],
+    ['coupang/search', { inputs_sent: 4, failed_call: { cmd: 'scroll', outcome: 'unknown' } }, true],
     ['coupang/orders', { inputs_sent: 1, failed_call: { cmd: 'tap', outcome: 'not_sent' } }, false],
-    ['toss/accounts', { inputs_sent: 3, failed_call: { cmd: 'scroll' } }, false],
+    ['toss/accounts', { inputs_sent: 1, failed_call: { cmd: 'scroll', outcome: 'not_sent' } }, false],
+    ['toss/accounts', { inputs_sent: 3, failed_call: { cmd: 'scroll' } }, true],
     ['coupang/search', {}, true],
     ['coupang/product-details', { inputs_sent: 3 }, true],
     ['coupang/search', { failed_call: { cmd: 'key' } }, true],

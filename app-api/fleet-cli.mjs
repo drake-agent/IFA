@@ -172,9 +172,9 @@ async function main() {
       alias: flags.alias || null,
       tags: flags.tags ? csv(flags.tags) : [],
       network: flags['gateway-url'] || flags.region || flags.ip ? {
-        gatewayCheckUrl: flags['gateway-url'] || null,
-        expectedRegion: flags.region || null,
-        expectedIp: flags.ip || null,
+        ...(flags['gateway-url'] ? { gatewayCheckUrl: flags['gateway-url'] } : {}),
+        ...(flags.region ? { expectedRegion: flags.region } : {}),
+        ...(flags.ip ? { expectedIp: flags.ip } : {}),
       } : null,
     };
     if (serverUrl) return remote('/v1/fleet/devices', registration);

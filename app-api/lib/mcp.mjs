@@ -1,6 +1,6 @@
 import { createAppServices } from './app-services.mjs';
 import { confirmAndSend, DEFAULT_KAKAO_BUNDLE, runKakaoAction } from './confirmations.mjs';
-import { outcomeOf, recipeCall, validateUdid } from './ifa-runner.mjs';
+import { mayHaveSentInput, outcomeOf, recipeCall, validateUdid } from './ifa-runner.mjs';
 import { env, LIMITS } from './settings.mjs';
 
 export const MCP_TOOLS = [
@@ -512,7 +512,11 @@ export function createAppApiMcpHandler(options = {}) {
     }
 
     if (name === 'device_pause') {
-      return stripImageAndFormatToolResult({ ok: true, control: pauseController.pause(udid, { reason: args.reason }) }, false);
+      try {
+        return stripImageAndFormatToolResult({ ok: true, control: fleet.pauseAndPersist(udid, { reason: args.reason }) }, false);
+      } catch (err) {
+        return stripImageAndFormatToolResult({ ok: false, error: { code: err.code || 'pause_failed', message: err.message } }, true);
+      }
     }
     if (name === 'device_resume') {
       try {
@@ -538,7 +542,17 @@ export function createAppApiMcpHandler(options = {}) {
     if (recipeMap[name]) {
       const spec = recipeMap[name];
       const res = await queue.enqueue({ app: spec.app, action: name, udid }, async () => {
-        return recipeCall(await runner.runRecipe(spec.recipe, spec.map(args), { udid }));
+        const raw = await runner.runRecipe(spec.recipe, spec.map(args), { udid });
+        const call = recipeCall(raw);
+        if (call.state !== 'succeeded' && call.error?.outcome === 'unknown' &&
+            (call.error?.code === 'paused_for_human' || mayHaveSentInput(raw))) {
+          pauseController.pinUnknownOutcome(
+            udid,
+            'Recipe input could not be verified. Check the phone before resuming.',
+            { preserveReason: call.error?.code === 'paused_for_human' },
+          );
+        }
+        return call;
       });
       return formatCall(res);
     }
@@ -557,7 +571,16 @@ export function createAppApiMcpHandler(options = {}) {
       const res = await queue.enqueue({ app: 'kakao', action: 'send_prepare', udid }, async () => {
         const request = { udid, appBundle: DEFAULT_KAKAO_BUNDLE, room, message, stage };
         const prepared = await runKakaoAction(runner, 'prepare', request);
-        if (prepared.state !== 'succeeded') return prepared;
+        if (prepared.state !== 'succeeded') {
+          if (prepared.error?.outcome === 'unknown') {
+            pauseController.pinUnknownOutcome(
+              udid,
+              'KakaoTalk draft preparation could not be verified. Check the phone before resuming.',
+              { preserveReason: prepared.error?.code === 'paused_for_human' },
+            );
+          }
+          return prepared;
+        }
         const pending = confirmations.createPending({ ...request, preview: prepared.answer });
         return {
           state: 'needs_confirmation',

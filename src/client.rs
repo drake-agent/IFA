@@ -90,7 +90,17 @@ pub async fn connect(ep: &Endpoint) -> std::io::Result<Conn> {
 
 /// The request line (with its newline).
 pub fn request_line(stamp: &str, cmd: &str, args: &Value) -> String {
-    let mut s = json!({"build": stamp, "cmd": cmd, "args": args}).to_string();
+    request_line_for(stamp, cmd, args, None)
+}
+
+fn request_line_for(stamp: &str, cmd: &str, args: &Value, pause_file: Option<&Path>) -> String {
+    let mut body = json!({"build": stamp, "cmd": cmd, "args": args});
+    if let Some(path) = pause_file
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("pause_file".into(), json!(path));
+    }
+    let mut s = body.to_string();
     s.push('\n');
     s
 }
@@ -110,7 +120,7 @@ fn connection_lost() -> Fail {
 /// return its reply as it came (an envelope, or the raw `ping` reply).
 pub async fn request(udid: &str, cmd: &str, args: Value) -> Res<Value> {
     let ep = Endpoint::for_udid(udid);
-    let opts = Opts { stamp: crate::build::stamp(), spawn: true };
+    let opts = Opts { stamp: crate::build::stamp(), spawn: true, pause_file: Some(crate::paths::fleet_state_file()) };
     request_at(&ep, cmd, args, &opts).await
 }
 
@@ -154,10 +164,13 @@ pub struct Opts {
     pub stamp: String,
     /// Start a daemon when none answers.
     pub spawn: bool,
+    /// Pause state file to enforce alongside the daemon's own watch.
+    pub pause_file: Option<PathBuf>,
 }
 
 pub async fn request_at(ep: &Endpoint, cmd: &str, args: Value, opts: &Opts) -> Res<Value> {
-    let line = request_line(&opts.stamp, cmd, &args);
+    let pause_file = opts.pause_file.as_deref().map(crate::paths::absolute_path);
+    let line = request_line_for(&opts.stamp, cmd, &args, pause_file.as_deref());
     for attempt in 1..=BUILD_ATTEMPTS {
         let mut conn = if opts.spawn {
             connect_or_start(ep).await?
@@ -558,7 +571,7 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(2)).await;
             r.get_mut().write_all(b"{\"ok\":true,\"outcome\":\"done\",\"elapsed_ms\":1}\n").await.unwrap();
         });
-        let opts = Opts { stamp: "s".into(), spawn: false };
+        let opts = Opts { stamp: "s".into(), spawn: false, pause_file: None };
         let sent = Instant::now();
         let v = request_at(&ep, "read", json!({}), &opts).await.unwrap();
         assert_eq!(v["ok"], true, "{v}");
@@ -610,7 +623,7 @@ mod tests {
             let again = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
             (line, again.is_ok())
         });
-        let opts = Opts { stamp: "s".into(), spawn: false };
+        let opts = Opts { stamp: "s".into(), spawn: false, pause_file: None };
         let e = request_at(&ep, "type", json!({"text": "x"}), &opts).await.unwrap_err();
         assert_eq!(e.code, "daemon_connection_lost");
         assert_eq!(e.message, "the daemon closed the connection before answering");
@@ -640,7 +653,7 @@ mod tests {
             let again = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
             usize::from(line.contains("\"type\"")) + usize::from(!more.is_empty()) + usize::from(again.is_ok())
         });
-        let opts = Opts { stamp: "s".into(), spawn: false };
+        let opts = Opts { stamp: "s".into(), spawn: false, pause_file: None };
         let e = request_at(&ep, "type", json!({"text": "x"}), &opts).await.unwrap_err();
         (e, server.await.unwrap())
     }
@@ -692,11 +705,18 @@ mod tests {
             }
             seen
         });
-        let opts = Opts { stamp: "s".into(), spawn: false };
+        let opts = Opts { stamp: "s".into(), spawn: false, pause_file: None };
         let e = request_at(&ep, "read", json!({}), &opts).await.unwrap_err();
         assert_eq!(e.code, "daemon_unreachable");
         assert_eq!(e.message, "the daemon keeps reporting an older build");
         let seen = server.await.unwrap();
         assert_eq!(seen.iter().filter(|c| *c == "read").count(), 3);
+    }
+
+    #[test]
+    fn resolve_pause_file_makes_relative_paths_absolute() {
+        let resolved = crate::paths::absolute_path(Path::new("./nonexistent-fleet-dir/state.json"));
+        assert!(resolved.is_absolute(), "expected absolute path, got {}", resolved.display());
+        assert!(resolved.ends_with(Path::new("nonexistent-fleet-dir").join("state.json")));
     }
 }

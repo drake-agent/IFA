@@ -114,6 +114,7 @@ pub struct FakeState {
     pub clipboard: Clip,
     pub clip_sets: Vec<Clip>,
     pub clip_peeks: usize,
+    pub clip_set_delay: Duration,
     pub fail_clip_set: Option<Fail>,
     pub apps: Vec<AppEntry>,
     pub app_lists: usize,
@@ -195,6 +196,7 @@ impl Default for FakeState {
             clipboard: Clip::Empty,
             clip_sets: Vec::new(),
             clip_peeks: 0,
+            clip_set_delay: Duration::ZERO,
             fail_clip_set: None,
             apps: Vec::new(),
             app_lists: 0,
@@ -487,13 +489,19 @@ impl Link for Fake {
     }
 
     async fn clipboard_set(&mut self, clip: &Clip) -> Res<()> {
-        self.with(|s| {
-            if let Some(f) = s.fail_clip_set.clone() {
-                return Err(f);
+        let delay = self.with(|s| {
+            if s.fail_clip_set.is_none() {
+                s.clip_sets.push(clip.clone());
+                s.clipboard = clip.clone();
             }
-            s.clip_sets.push(clip.clone());
-            s.clipboard = clip.clone();
-            Ok(())
+            s.clip_set_delay
+        });
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        self.with(|s| match s.fail_clip_set.clone() {
+            Some(f) => Err(f),
+            None => Ok(()),
         })
     }
 

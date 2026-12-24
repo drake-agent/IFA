@@ -244,8 +244,8 @@ async fn replaying_the_recording_ends_on_about() {
     let request = json!({"code": script.code, "args": {}, "script": script.name, "source": script.source});
     let out = crate::script::run_with(request, Duration::from_secs(60), 64, &mut OnCtx(&mut c)).await;
     let out = out.unwrap_or_else(|f| panic!("replay failed: {}", f.to_json(0)));
-    // launch, the scroll to 일반 (found at once, still counted: §1.4) and two taps.
-    assert_eq!(out["inputs_sent"], 4, "{out:?}");
+    // launch and two taps (the scroll to 일반 found it in 0 scrolls, so it sent no input).
+    assert_eq!(out["inputs_sent"], 3, "{out:?}");
     assert_eq!(
         replay.with(|s| s.launches.iter().map(|l| (l.bundle_id.clone(), l.restart)).collect::<Vec<_>>()),
         [(SETTINGS.to_string(), true)]

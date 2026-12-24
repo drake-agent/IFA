@@ -6,5 +6,6 @@ mod apps_cache;
 #[cfg(test)]
 pub mod fake;
 pub mod gate;
+pub mod pause;
 pub mod phone;
 pub mod session;

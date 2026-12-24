@@ -37,6 +37,7 @@ pub async fn run(request: Value, calls: &mut dyn Calls) -> Res<Fields> {
 
 /// The same, with the date the steps' `{{today.*}}` and `{{ago.*}}` use.
 async fn run_on(request: Value, calls: &mut dyn Calls, today: crate::clock::Date) -> Res<Fields> {
+    calls.begin_run();
     let Some(list) = request.get("steps").and_then(Value::as_array) else {
         return Err(Fail::invalid("batch needs a JSON array of steps"));
     };
@@ -50,7 +51,7 @@ async fn run_on(request: Value, calls: &mut dyn Calls, today: crate::clock::Date
             Ok(s) => s,
             Err(bad) => {
                 at.kind = bad.kind.unwrap_or("?");
-                return Err(b.failed(at, bad.fail));
+                return Err(b.failed(at, bad.fail, calls));
             }
         };
         at.kind = step.kind;
@@ -60,16 +61,33 @@ async fn run_on(request: Value, calls: &mut dyn Calls, today: crate::clock::Date
             b.records.push(json!({"index": index, "kind": step.kind, "ok": true, "skipped": true, "when": w}));
             continue;
         }
-        if step.rules.front
-            && let Err(f) = b.front_check(calls).await
+        let sends = step.rules.sends_input() && crate::registry::command_sends_input(step.kind, &step.body);
+        if (sends || b.inputs_sent > 0)
+            && let Err(f) = calls.check_pause()
         {
-            return Err(b.failed(at, f));
+            return Err(b.failed(at, f, calls));
+        }
+        if step.rules.front {
+            let checked = b.front_check(calls).await;
+            if (sends || b.inputs_sent > 0)
+                && let Err(f) = calls.check_pause()
+            {
+                return Err(b.failed(at, f, calls));
+            }
+            if let Err(f) = checked {
+                return Err(b.fail_checking_pause(at, f, calls));
+            }
         }
         at.ran = true;
+        let inputs_before = calls.session_inputs();
         match steps::run(&step, calls).await {
             Ok(done) => {
-                if step.rules.sends_input() {
+                let sent = inputs_before.zip(calls.session_inputs()).map(|(a, b)| b > a).unwrap_or_else(|| {
+                    step.rules.sends_input() && done.fields.get("scrolls").and_then(Value::as_u64) != Some(0)
+                });
+                if sent {
                     b.inputs_sent += 1;
+                    calls.note_run_inputs(b.inputs_sent);
                 }
                 if let Some(pid) = done.launched_pid {
                     b.launched_pid = Some(pid);
@@ -78,23 +96,44 @@ async fn run_on(request: Value, calls: &mut dyn Calls, today: crate::clock::Date
                     b.outputs.insert(name, value);
                 }
                 b.records.push(record(index, step.kind, started, done.fields));
+                if b.inputs_sent > 0
+                    && let Err(f) = calls.check_pause()
+                {
+                    return Err(b.failed(at, f, calls));
+                }
             }
             Err(f) => {
-                if f.outcome != Outcome::NotSent {
+                let sent = inputs_before
+                    .zip(calls.session_inputs())
+                    .map(|(a, b)| b > a)
+                    .unwrap_or(f.outcome != Outcome::NotSent);
+                if sent {
                     b.inputs_sent += 1;
+                    calls.note_run_inputs(b.inputs_sent);
                 }
-                return Err(b.failed(at, f));
+                return Err(b.fail_checking_pause(at, f, calls));
             }
         }
     }
-    if let Err(f) = b.front_check(calls).await {
+    let end_check = b.front_check(calls).await;
+    if let Err(f) = end_check {
         let at =
             At { index: list.len(), kind: "end", step: Value::Null, started: Instant::now(), hint: None, ran: false };
-        return Err(b.failed(at, f));
+        return Err(b.fail_checking_pause(at, f, calls));
+    }
+    if b.inputs_sent > 0
+        && let Err(f) = calls.check_pause()
+    {
+        let at =
+            At { index: list.len(), kind: "end", step: Value::Null, started: Instant::now(), hint: None, ran: false };
+        return Err(b.failed(at, f, calls));
     }
     let mut out = Fields::new();
     out.insert("steps".into(), Value::Array(b.records));
     out.insert("outputs".into(), Value::Object(b.outputs));
+    if calls.clipboard_unrestored() {
+        out.insert("clipboard_restored".into(), json!(false));
+    }
     Ok(out)
 }
 
@@ -125,12 +164,27 @@ impl Batch {
         }
     }
 
-    fn failed(self, at: At<'_>, inner: Fail) -> Fail {
-        let mut f = Fail::new(
-            inner.outcome,
-            crate::codes::STEP_FAILED,
-            format!("step {} ({}) failed: {}", at.index, at.kind, inner.message),
-        );
+    fn fail_checking_pause(self, at: At<'_>, mut inner: Fail, calls: &dyn Calls) -> Fail {
+        if self.inputs_sent > 0
+            && inner.code != crate::codes::PAUSED_FOR_HUMAN
+            && let Err(mut pf) = calls.check_pause()
+        {
+            if let Some(cr) = inner.extra.get("clipboard_restored") {
+                pf = pf.with("clipboard_restored", cr.clone());
+            }
+            inner = pf;
+        }
+        self.failed(at, inner, calls)
+    }
+
+    fn failed(self, at: At<'_>, inner: Fail, calls: &dyn Calls) -> Fail {
+        let code = if inner.code == crate::codes::PAUSED_FOR_HUMAN {
+            crate::codes::PAUSED_FOR_HUMAN
+        } else {
+            crate::codes::STEP_FAILED
+        };
+        let mut f =
+            Fail::new(inner.outcome, code, format!("step {} ({}) failed: {}", at.index, at.kind, inner.message));
         f.hint = at.hint.or(inner.hint);
         if self.inputs_sent > 0 {
             // A step's `done` says how that step ended, not the batch.
@@ -146,11 +200,14 @@ impl Batch {
         f.extra.insert("screen_summary".into(), inner.extra.get("screen_summary").cloned().unwrap_or(Value::Null));
         f.extra.insert("steps".into(), Value::Array(self.records));
         f.extra.insert("outputs".into(), Value::Object(self.outputs));
-        if at.ran || self.inputs_sent > 0 {
+        if at.ran || self.inputs_sent > 0 || inner.code == crate::codes::PAUSED_FOR_HUMAN {
             f.extra.insert("inputs_sent".into(), json!(self.inputs_sent));
         }
         for (k, v) in inner.extra {
             f.extra.entry(k).or_insert(v);
+        }
+        if calls.clipboard_unrestored() {
+            f.extra.insert("clipboard_restored".into(), json!(false));
         }
         f
     }

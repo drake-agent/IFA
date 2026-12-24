@@ -25,6 +25,7 @@ pub const VARIABLES: &[&str] = &[
     "IFA_TODAY",
     "IFA_STATE_DIR",
     "IFA_CONFIG_DIR",
+    "IFA_FLEET_STATE_DIR",
     "HOME",
     "USERPROFILE",
     "LOCALAPPDATA",
@@ -161,6 +162,11 @@ pub fn state_dir() -> Option<PathBuf> {
 /// `IFA_CONFIG_DIR`.
 pub fn config_dir() -> Option<PathBuf> {
     nonempty("IFA_CONFIG_DIR").map(PathBuf::from)
+}
+
+/// `IFA_FLEET_STATE_DIR`.
+pub fn fleet_state_dir() -> Option<PathBuf> {
+    nonempty("IFA_FLEET_STATE_DIR").map(PathBuf::from)
 }
 
 /// `HOME`, then `USERPROFILE`.

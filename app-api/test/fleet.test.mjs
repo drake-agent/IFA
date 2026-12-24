@@ -405,7 +405,7 @@ test('read-only status keeps only jobs updated during the live lock session runn
       updatedAt: new Date(Date.parse(startedAt) - i).toISOString(),
     };
   });
-  writeFileSync(owner.statePath, JSON.stringify({ jobs, activeJobs: { current: 'current', stale: 'stale' } }));
+  writeFileSync(owner.statePath, JSON.stringify({ jobs, activeJobs: { current: 'current', stale: 'stale' }, paused: {} }));
   const before = fleetSnapshot(stateDir);
   const reader = new FleetManager({ stateDir, autoStartWorkers: false });
   assert.equal(reader.getJob('current').state, 'running');

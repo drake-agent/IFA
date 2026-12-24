@@ -77,9 +77,19 @@ export class CallQueue {
     const done = this.runExclusive(udid, async () => {
       record.state = 'running';
       record.startedAt = new Date().toISOString();
+      this.pauseController.clearPersistError(udid);
       try {
-        const refused = runWhilePaused ? null : pausedCall(this.pauseController, udid, onPaused);
-        const outcome = refused ?? await worker(record);
+        let outcome = runWhilePaused ? null : pausedCall(this.pauseController, udid, onPaused);
+        if (!outcome && !runWhilePaused) {
+          const writeErr = this.pauseController.writableFailure();
+          if (writeErr) {
+            const fail = { state: 'failed', path: 'pause', error: writeErr };
+            outcome = onPaused?.(fail) ?? fail;
+          } else {
+            outcome = pausedCall(this.pauseController, udid, onPaused);
+          }
+        }
+        if (!outcome) outcome = await worker(record);
         record.path = outcome.path ?? record.path ?? 'recipe';
         record.state = outcome.state || (outcome.ok === false ? 'failed' : 'succeeded');
         if (outcome.answer !== undefined) record.answer = outcome.answer;
@@ -89,13 +99,45 @@ export class CallQueue {
           if (record.state !== 'needs_user_control') record.state = 'failed';
           record.error = { code: 'outcome_unknown', ...record.error, outcome: 'unknown' };
         }
+        const persistErr = this.pauseController.persistError(udid);
+        if (persistErr) {
+          if (record.state === 'succeeded') record.state = 'failed';
+          record.error = {
+            code: 'fleet_state_unwritable',
+            message: persistErr.message || String(persistErr),
+            ...record.error,
+            pause_persisted: false,
+            pause_persist_error: {
+              code: persistErr.code || 'fleet_state_unwritable',
+              message: persistErr.message || String(persistErr),
+            },
+          };
+        }
       } catch (err) {
+        const errOutcome = outcomeOf(err);
+        if (!runWhilePaused && errOutcome === 'unknown') {
+          this.pauseController.pinUnknownOutcome(
+            udid,
+            'Input could not be verified after an unexpected runner error. Check the phone before resuming.',
+            { preserveReason: err?.code === 'paused_for_human' },
+          );
+        }
+        const persistErr = this.pauseController.persistError(udid);
         record.state = 'failed';
         record.error = {
           code: err.code || 'internal_error',
           message: err.message || String(err),
           ...(err.hint ? { hint: err.hint } : {}),
-          outcome: outcomeOf(err),
+          outcome: errOutcome,
+          ...(persistErr
+            ? {
+                pause_persisted: false,
+                pause_persist_error: {
+                  code: persistErr.code || 'fleet_state_unwritable',
+                  message: persistErr.message || String(persistErr),
+                },
+              }
+            : {}),
         };
       } finally {
         record.finishedAt = new Date().toISOString();
@@ -113,5 +155,15 @@ export class CallQueue {
       clearTimeout(timer);
     }
     return { ...record };
+  }
+
+  isIdle() {
+    return this.deviceTails.size === 0;
+  }
+
+  async drain() {
+    while (this.deviceTails.size > 0) {
+      await Promise.allSettled(Array.from(this.deviceTails.values()));
+    }
   }
 }

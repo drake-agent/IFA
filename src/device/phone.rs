@@ -140,6 +140,7 @@ pub struct Phone {
     /// Client session ids of running recordings' video streams.
     recordings: Arc<Mutex<HashSet<String>>>,
     leftover_rest: Option<Instant>,
+    pub(super) pause_check: Option<crate::model::link::PauseCheck>,
 }
 
 impl Phone {
@@ -166,6 +167,14 @@ impl Phone {
             connects: 0,
             recordings: Arc::default(),
             leftover_rest: None,
+            pause_check: None,
+        }
+    }
+
+    pub(super) fn check_pause(&self) -> Res<()> {
+        match &self.pause_check {
+            Some(check) => check(),
+            None => Ok(()),
         }
     }
 
@@ -322,6 +331,10 @@ impl Phone {
 
 #[async_trait]
 impl Link for Phone {
+    fn set_pause_check(&mut self, check: Option<crate::model::link::PauseCheck>) {
+        self.pause_check = check;
+    }
+
     async fn read(&mut self, fresh: Fresh, full: bool, opts: BuildOptions) -> Res<Reading> {
         let mut closed_retries = 0;
         let mut restarted = false;
@@ -442,18 +455,30 @@ impl Link for Phone {
 
     async fn keyboard_attach(&mut self) -> Res<()> {
         self.prepare_input().await?;
+        self.check_pause()?;
+        let pause_check = self.pause_check.clone();
         let (Some(t), Some(s)) = (self.tunnel.as_ref(), self.input_session.as_mut()) else {
             return Err(Fail::not_sent(codes::KEYBOARD_FAILED, "no input session"));
         };
-        s.attach_keyboard(t).await.map_err(|e| Fail::not_sent(codes::KEYBOARD_FAILED, e))
+        let check = || match &pause_check {
+            Some(f) => f(),
+            None => Ok(()),
+        };
+        s.attach_keyboard(t, &check).await
     }
 
     async fn keyboard_press(&mut self, combos: &[KeyCombo]) -> Res<()> {
         let steps = input::key_steps(combos).map_err(|e| Fail::not_sent(codes::INPUT_FAILED, e))?;
+        self.check_pause()?;
+        let pause_check = self.pause_check.clone();
         let Some(s) = self.input_session.as_mut() else {
             return Err(Fail::not_sent(codes::INPUT_FAILED, "no keyboard attached"));
         };
-        let r = s.press(&steps).await;
+        let check = || match &pause_check {
+            Some(f) => f(),
+            None => Ok(()),
+        };
+        let r = s.press(&steps, &check).await;
         self.mark_changed();
         r
     }
@@ -484,7 +509,24 @@ impl Link for Phone {
 
     async fn clipboard_set(&mut self, clip: &Clip) -> Res<()> {
         self.ensure_tunnel().await?;
-        clip::set(self.tunnel(), clip).await.map_err(|e| Fail::not_sent(codes::CLIPBOARD_FAILED, e))
+        self.check_pause()?;
+        let pause_check = self.pause_check.clone();
+        let check = || match &pause_check {
+            Some(f) => f(),
+            None => Ok(()),
+        };
+        clip::set(self.tunnel(), clip, &check).await
+    }
+
+    async fn clipboard_restore_if(&mut self, expected_typed: &str, saved: &Clip) -> Res<bool> {
+        self.check_pause()?;
+        self.ensure_tunnel().await?;
+        let pause_check = self.pause_check.clone();
+        let check = || match &pause_check {
+            Some(f) => f(),
+            None => Ok(()),
+        };
+        clip::restore_if_unchanged(self.tunnel(), expected_typed, saved, &check).await
     }
 
     async fn list_apps(&mut self, refresh: bool) -> Res<Vec<AppEntry>> {
@@ -502,7 +544,13 @@ impl Link for Phone {
 
     async fn launch(&mut self, req: &LaunchRequest) -> Res<i64> {
         self.ensure_tunnel().await?;
-        let r = apps::launch(self.tunnel(), req).await;
+        self.check_pause()?;
+        let pause_check = self.pause_check.clone();
+        let check = || match &pause_check {
+            Some(f) => f(),
+            None => Ok(()),
+        };
+        let r = apps::launch(self.tunnel(), req, &check).await;
         self.mark_changed();
         r
     }

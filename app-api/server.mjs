@@ -23,7 +23,7 @@ if (missing.length || apiToken === confirmToken) {
   process.exit(1);
 }
 
-const { server } = createAppApiServer({
+const { server, drainAndClose } = createAppApiServer({
   apiToken,
   confirmToken,
   host,
@@ -42,8 +42,19 @@ server.listen(port, host, () => {
   );
 });
 
+let shuttingDown = false;
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
-    server.close(() => process.exit(0));
+    if (shuttingDown) return;
+    shuttingDown = true;
+    server.close(async () => {
+      try {
+        await drainAndClose();
+      } catch {
+        // best-effort drain before exit
+      }
+      process.exit(0);
+    });
+    server.closeIdleConnections?.();
   });
 }
