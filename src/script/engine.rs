@@ -10,7 +10,7 @@ use rquickjs::{Context, Ctx, Exception, Function, Object, Runtime, Value as JsVa
 use serde_json::{Map, Value};
 use tokio::sync::mpsc::UnboundedSender;
 
-const PRELUDE: &str = concat!(include_str!("kakao-rooms.js"), "\n", include_str!("prelude.js"));
+const PRELUDE: &str = concat!(include_str!("coupang.js"), include_str!("kakao-rooms.js"), include_str!("prelude.js"));
 /// The file name the user's code is compiled under; stack frames carrying it
 /// are the script's own.
 const USER_FILE: &str = "script.js";

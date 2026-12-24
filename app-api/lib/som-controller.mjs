@@ -2,9 +2,12 @@ import { mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { buildSomMarks, SomStore } from './som.mjs';
 import { renderSomImage } from './som-render.mjs';
 import { detectVisionElements } from './som-vision.mjs';
+import { outcomeOf, runnerError, runnerSucceeded } from './ifa-runner.mjs';
+import { pausedCall } from './pause.mjs';
 import { LIMITS } from './settings.mjs';
 
 const AUTH_SCREEN_RE = /(face\s*id|touch\s*id|얼굴이\s*인식되지|암호\s*입력|비밀번호\s*입력|잠금\s*해제|인증\s*필요|passcode|unlock\s+iphone|localauthentication)/i;
@@ -15,14 +18,9 @@ function defaultOutputDir() {
   return dir;
 }
 
-function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
-}
-
-/** The runner reports `outcome` beside `error`; SoM results carry it inside `error`, where Fleet reads it. */
-function runnerError(res, fallback) {
-  const error = res?.error || fallback;
-  return res?.outcome ? { ...error, outcome: res.outcome } : error;
+function inputFailure(result, code, message) {
+  const error = runnerError(result, code, message);
+  return { state: error.code === 'guarded_action' ? 'needs_user_control' : 'failed', path: 'som', error };
 }
 
 function looksLikeAuthGate(reading) {
@@ -72,16 +70,17 @@ export class SomController {
     allowWireframeFallback = false,
   } = {}) {
     const reading = await this.runner.readScreen({ udid, full: true });
-    if (!reading || !reading.ok) {
+    if (!runnerSucceeded(reading)) {
       return {
         state: 'failed',
-        error: reading?.error || { code: 'read_failed', message: 'Failed to read screen' },
+        error: runnerError(reading, 'read_failed', 'Failed to read screen'),
       };
     }
 
     let rawShotPath = null;
     let shouldDeleteRaw = false;
     let visionBackend = 'none';
+    let visionError;
     let visionDetections = [];
     let renderedImagePath = null;
     let renderMeta = null;
@@ -93,7 +92,7 @@ export class SomController {
         ? await this.runner.screenshot({ udid, outputPath: rawShotPath })
         : { ok: false };
 
-      if (!shot || !shot.ok) {
+      if (!runnerSucceeded(shot)) {
         rawShotPath = null;
         shouldDeleteRaw = false;
         if (!allowWireframeFallback && !som) {
@@ -116,7 +115,7 @@ export class SomController {
           visionBackend = vis.backend || 'none';
           visionDetections = vis.detections || [];
         } catch (err) {
-          visionBackend = `error:${err.message}`;
+          visionError = { code: err.code || 'vision_failed', message: err.message };
         }
       }
     }
@@ -162,6 +161,7 @@ export class SomController {
       imagePath: renderedImagePath,
       render: renderMeta,
       visionBackend,
+      visionError,
       count: saved.count,
       guardedCount: saved.guardedCount,
       visionCount: saved.visionCount,
@@ -175,42 +175,27 @@ export class SomController {
     return { state: 'succeeded', path: 'som', answer };
   }
 
-  async tap({
-    udid = null,
-    target,
-    snapshotId = null,
-    longMs = null,
-    observeAfter = false,
-    som = true,
-    ocr = false,
-    icons = false,
-    includeImage = false,
-    settleMs = 350,
-  } = {}) {
-    const pauseCheck = this.pauseController.assertNotPaused(udid);
-    if (!pauseCheck.ok) {
-      return {
-        state: 'needs_user_control',
-        path: 'som',
-        error: { code: pauseCheck.code, message: pauseCheck.message, pause: pauseCheck.pause },
-      };
-    }
+  async #observeAfter({ udid, som = true, ocr, icons, includeImage, settleMs }) {
+    if (settleMs > 0) await sleep(settleMs);
+    const obs = await this.observe({ udid, som, ocr, icons, includeImage, allowWireframeFallback: true });
+    return obs.state === 'succeeded' ? obs.answer : null;
+  }
 
+  // A focus tap consumes the same mark and obeys the same guards as an ordinary tap.
+  async #tapTarget({ udid, target, snapshotId, longMs }) {
+    const refused = pausedCall(this.pauseController, udid);
+    if (refused) return refused;
     const resolved = this.somStore.resolveTarget({ udid, target, snapshotId });
     if (!resolved.ok) {
       return {
-        state: 'failed',
-        statusOverride: resolved.status,
-        path: 'som',
+        state: 'failed', path: 'som', statusOverride: resolved.status,
         error: { code: resolved.code, message: resolved.message },
       };
     }
-
     const { mark } = resolved;
     if (mark.guarded) {
       return {
-        state: 'needs_user_control',
-        path: 'som',
+        state: 'needs_user_control', path: 'som',
         error: {
           code: 'guarded_action',
           message: `Refusing to tap guarded SoM target ${mark.ref} ("${mark.label || mark.badge}"). Hand over to the user.`,
@@ -218,181 +203,75 @@ export class SomController {
         },
       };
     }
-
     this.somStore.invalidate(udid);
-    const tapResult = await this.runner.tapPoint({
-      udid,
-      x: mark.center.x,
-      y: mark.center.y,
-      longMs,
-    });
-
-    if (!tapResult || !tapResult.ok) {
-      const code = tapResult?.error?.code || 'tap_failed';
-      return {
-        state: code === 'guarded_action' ? 'needs_user_control' : 'failed',
-        path: 'som',
-        error: {
-          code,
-          message: tapResult?.error?.message || 'Tap failed',
-          ...(tapResult?.outcome ? { outcome: tapResult.outcome } : {}),
-          target: mark,
-        },
-      };
+    const tap = await this.runner.tapPoint({ udid, x: mark.center.x, y: mark.center.y, longMs });
+    if (!runnerSucceeded(tap)) {
+      const failure = inputFailure(tap, 'tap_failed', 'Tap failed');
+      failure.error.target = mark;
+      return failure;
     }
+    return { mark, tap };
+  }
 
-    let observation = null;
-    if (observeAfter) {
-      if (settleMs > 0) await sleep(settleMs);
-      const obs = await this.observe({ udid, som, ocr, icons, includeImage, allowWireframeFallback: true });
-      if (obs.state === 'succeeded') observation = obs.answer;
-    }
-
+  async tap({ udid = null, target, snapshotId = null, longMs = null, observeAfter = false, settleMs = 350, ...view } = {}) {
+    const result = await this.#tapTarget({ udid, target, snapshotId, longMs });
+    if (!result.tap) return result;
+    const observation = observeAfter ? await this.#observeAfter({ udid, settleMs, ...view }) : null;
     return {
-      state: 'succeeded',
-      path: 'som',
-      answer: {
-        tapped: mark,
-        screenChanged: tapResult.screen_changed === true,
-        observation,
-      },
+      state: 'succeeded', path: 'som',
+      answer: { tapped: result.mark, screenChanged: result.tap.screen_changed === true, observation },
     };
   }
 
   async type({
-    udid = null,
-    target = null,
-    snapshotId = null,
-    text,
-    clear = false,
-    submit = false,
-    observeAfter = false,
-    som = true,
-    ocr = false,
-    icons = false,
-    includeImage = false,
-    settleMs = 300,
+    udid = null, target = null, snapshotId = null, text, clear = false, submit = false,
+    observeAfter = false, settleMs = 300, ...view
   } = {}) {
-    const pauseCheck = this.pauseController.assertNotPaused(udid);
-    if (!pauseCheck.ok) {
-      return {
-        state: 'needs_user_control',
-        path: 'som',
-        error: { code: pauseCheck.code, message: pauseCheck.message, pause: pauseCheck.pause },
-      };
-    }
-
-    let focusedMark = null;
-    if (target !== null && target !== undefined && target !== '') {
-      const resolved = this.somStore.resolveTarget({ udid, target, snapshotId });
-      if (!resolved.ok) {
-        return {
-          state: 'failed',
-          statusOverride: resolved.status,
-          path: 'som',
-          error: { code: resolved.code, message: resolved.message },
-        };
-      }
-      if (resolved.mark.guarded) {
-        return {
-          state: 'needs_user_control',
-          path: 'som',
-          error: {
-            code: 'guarded_action',
-            message: `Refusing to focus guarded target ${resolved.mark.ref}.`,
-            target: resolved.mark,
-          },
-        };
-      }
-      focusedMark = resolved.mark;
-      this.somStore.invalidate(udid);
-      const tapRes = await this.runner.tapPoint({ udid, x: focusedMark.center.x, y: focusedMark.center.y });
-      if (!tapRes || !tapRes.ok) {
-        return {
-          state: tapRes?.error?.code === 'guarded_action' ? 'needs_user_control' : 'failed',
-          path: 'som',
-          error: runnerError(tapRes, { code: 'tap_failed', message: 'Failed to focus input target' }),
-        };
-      }
+    let focused = null;
+    let focusOutcome;
+    if (target != null && target !== '') {
+      const result = await this.#tapTarget({ udid, target, snapshotId });
+      if (!result.tap) return result;
+      focused = result.mark;
+      focusOutcome = outcomeOf(result.tap) || 'done';
       if (settleMs > 0) await sleep(Math.min(settleMs, 250));
-    } else {
-      this.somStore.invalidate(udid);
     }
 
-    const typeRes = await this.runner.typeText({ udid, text, clear, submit });
-    if (!typeRes || !typeRes.ok) {
-      const code = typeRes?.error?.code || 'type_failed';
+    const refused = pausedCall(this.pauseController, udid);
+    if (refused) {
+      if (!focused) return refused;
+      return { ...refused, path: 'som', answer: { focused, focusOutcome, typed: null } };
+    }
+    if (!focused) this.somStore.invalidate(udid);
+    const res = await this.runner.typeText({ udid, text, clear, submit });
+    if (!res?.ok) return inputFailure(res, 'type_failed', 'Typing failed');
+    if (res.verified === false || res.value === null || res.warning || outcomeOf(res) === 'unknown') {
+      const message = res.warning?.message || 'Typing was not verified. Check the field before sending more input.';
+      this.pauseController.pause(udid, { reason: message, persistent: true });
       return {
-        state: code === 'guarded_action' ? 'needs_user_control' : 'failed',
-        path: 'som',
-        error: runnerError(typeRes, { code, message: 'Typing failed' }),
+        state: 'needs_user_control', path: 'som',
+        answer: { focused, typed: null, verified: false, warning: res.warning ?? null },
+        error: { code: 'type_not_verified', message, outcome: 'unknown' },
       };
     }
-
-    let observation = null;
-    if (observeAfter) {
-      if (settleMs > 0) await sleep(settleMs);
-      const obs = await this.observe({ udid, som, ocr, icons, includeImage, allowWireframeFallback: true });
-      if (obs.state === 'succeeded') observation = obs.answer;
-    }
-
+    const observation = observeAfter ? await this.#observeAfter({ udid, settleMs, ...view }) : null;
     return {
-      state: 'succeeded',
-      path: 'som',
-      answer: {
-        focused: focusedMark,
-        typed: text,
-        valueChanged: typeRes.value_changed === true,
-        observation,
-      },
+      state: 'succeeded', path: 'som',
+      answer: { focused, typed: text, valueChanged: res.value_changed === true, observation },
     };
   }
 
-  async scroll({
-    udid = null,
-    direction = 'down',
-    observeAfter = true,
-    som = true,
-    ocr = false,
-    icons = false,
-    includeImage = false,
-    settleMs = 300,
-  } = {}) {
-    const pauseCheck = this.pauseController.assertNotPaused(udid);
-    if (!pauseCheck.ok) {
-      return {
-        state: 'needs_user_control',
-        path: 'som',
-        error: { code: pauseCheck.code, message: pauseCheck.message, pause: pauseCheck.pause },
-      };
-    }
-
+  async scroll({ udid = null, direction = 'down', observeAfter = true, settleMs = 300, ...view } = {}) {
+    const refused = pausedCall(this.pauseController, udid);
+    if (refused) return refused;
     this.somStore.invalidate(udid);
     const res = await this.runner.scroll({ udid, direction });
-    if (!res || !res.ok) {
-      const code = res?.error?.code || 'scroll_failed';
-      return {
-        state: code === 'guarded_action' ? 'needs_user_control' : 'failed',
-        path: 'som',
-        error: runnerError(res, { code, message: 'Scroll failed' }),
-      };
-    }
+    if (!runnerSucceeded(res)) return inputFailure(res, 'scroll_failed', 'Scroll failed');
 
-    let observation = null;
-    if (observeAfter) {
-      if (settleMs > 0) await sleep(settleMs);
-      const obs = await this.observe({ udid, som, ocr, icons, includeImage, allowWireframeFallback: true });
-      if (obs.state === 'succeeded') observation = obs.answer;
-    }
-
+    const observation = observeAfter ? await this.#observeAfter({ udid, settleMs, ...view }) : null;
     return {
-      state: 'succeeded',
-      path: 'som',
-      answer: {
-        direction: direction === 'up' ? 'up' : 'down',
-        screenChanged: res.screen_changed === true,
-        observation,
-      },
+      state: 'succeeded', path: 'som',
+      answer: { direction: direction === 'up' ? 'up' : 'down', screenChanged: res.screen_changed === true, observation },
     };
   }
 
@@ -410,7 +289,7 @@ export class SomController {
 
     while (Date.now() <= deadline) {
       const reading = await this.runner.readScreen({ udid, full: true });
-      if (reading && reading.ok && !looksLikeAuthGate(reading)) {
+      if (runnerSucceeded(reading) && !looksLikeAuthGate(reading)) {
         const obs = await this.observe({ udid, som, ocr, icons, includeImage, allowWireframeFallback: true });
         return {
           state: 'succeeded',

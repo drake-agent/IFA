@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { phoneKey, runnerSucceeded } from './ifa-runner.mjs';
 import { computeWorkflowHash, normalizeWorkflow } from './fleet-workflow.mjs';
+import { pausedCall } from './pause.mjs';
 import { LIMITS } from './settings.mjs';
 
 // Canary, rollout and experiment for FleetManager. Each function runs with
@@ -20,13 +22,12 @@ export async function runCanary({ device, workflow, runDoctor = true, requireVer
   let doctorResult = null;
   if (runDoctor && this.runner && typeof this.runner.doctor === 'function') {
     // This doctor sends a test touch, so it takes the phone's turn and respects a pause like a step.
-    doctorResult = await this._runWithDeviceLock(dev.udid, () => {
-      const pause = this.pauseController.assertNotPaused(dev.udid);
-      return pause.ok
-        ? this.runner.doctor({ udid: dev.udid, noTouchTest: false })
-        : { ok: false, error: { code: pause.code, message: pause.message } };
+    doctorResult = await this.callQueue.runExclusive(dev.udid, () => {
+      const refused = pausedCall(this.pauseController, dev.udid);
+      if (refused) return { ok: false, error: refused.error };
+      return this.runner.doctor({ udid: dev.udid, noTouchTest: false });
     });
-    if (!doctorResult?.ok || doctorResult?.ready === false) {
+    if (!runnerSucceeded(doctorResult) || doctorResult.ready === false) {
       this._log(dev.udid, 'canary_failed', { stage: 'doctor', workflow: normalized.name });
       return {
         ok: false,
@@ -126,14 +127,14 @@ export function rollout({ canaryId, workflow, devices = null, tag = null, skipCa
   const seen = new Set();
   let targets = [];
   for (const d of rawTargets) {
-    const k = this._key(d.udid);
+    const k = phoneKey(d.udid);
     if (seen.has(k)) continue;
     seen.add(k);
     targets.push(d);
   }
 
   if (skipCanaryDevice) {
-    targets = targets.filter((d) => this._key(d.udid) !== this._key(canary.udid));
+    targets = targets.filter((d) => phoneKey(d.udid) !== phoneKey(canary.udid));
   }
   if (targets.length === 0) {
     throw Object.assign(new Error('No eligible target iPhones for rollout'), {
@@ -170,7 +171,7 @@ export async function runExperiment({ device, workflow, changes = [], stopOnFail
   if (!dev) {
     throw Object.assign(new Error(`Unknown experiment device: ${device}`), { status: 404, code: 'device_not_found' });
   }
-  const key = this._key(dev.udid);
+  const key = phoneKey(dev.udid);
   if (
     this.pauseController.activePause(dev.udid) ||
     this.activeJobs.has(key) ||

@@ -73,6 +73,8 @@ test('KakaoTalk 2-step send enforces separate confirm token, explicit approval, 
             prepared: true,
             sent: false,
             stage: args.stage,
+            wroteDraft: args.stage === 'draft',
+            typedValue: args.stage === 'draft' ? args.message : null,
             sendUiOpened: args.stage === 'draft',
             room: args.room,
             verifiedHeader: args.room,
@@ -248,8 +250,48 @@ test('KakaoTalk /confirm leaves the confirmation in state unknown when kakao-sen
       { approve: true, expectedRoom: '엄마', expectedMessage: '도착했어요' },
       humanAuth,
     );
+    assert.equal(confirm.status, 502);
+    assert.equal(confirm.body.error.outcome, 'unknown');
     assert.equal(confirm.body.confirmation.state, 'unknown');
     assert.equal(srv.confirmations.get(confirmationId).state, 'unknown');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('HTTP rejection defers cleanup while paused and /cancel shares its terminal result', async () => {
+  let runs = 0;
+  const srv = await startTestServer({
+    runner: {
+      async runRecipe(recipe, args) {
+        runs++;
+        assert.equal(recipe, 'kakao-send-cancel');
+        assert.equal(args.message, 'hello\n');
+        return { ok: true, outputs: { cleared: false, outcome: 'unknown' } };
+      },
+    },
+  });
+  try {
+    const draft = srv.confirmations.createPending({
+      room: 'Room A', message: 'hello\n', stage: 'draft', preview: { wroteDraft: true },
+    });
+    const base = srv.baseUrl + '/v1/apps/kakao/confirmations/' + draft.confirmationId;
+    srv.pauseController.pause();
+    const reject = await postJson(base + '/confirm', { approve: false }, { 'x-confirm-token': TEST_CONFIRM_TOKEN });
+    assert.equal(reject.status, 409);
+    assert.equal(reject.body.confirmation.state, 'cancelled');
+    assert.equal(reject.body.confirmation.cleanupStatus, 'pending');
+    assert.equal(reject.body.clearResult.error.code, 'paused_for_human');
+    srv.pauseController.resume();
+    assert.equal(runs, 0);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const cleanup = await postJson(base + '/cancel', {});
+      assert.equal(cleanup.status, 502);
+      assert.equal(cleanup.body.confirmation.cleanupStatus, 'unknown');
+      assert.equal(cleanup.body.clearResult.error.outcome, 'unknown');
+      assert.equal(cleanup.body.clearResult.answer.cleared, false);
+    }
+    assert.equal(runs, 1);
   } finally {
     await srv.close();
   }

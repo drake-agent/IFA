@@ -5,15 +5,18 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { heldRunner } from './held-runner.mjs';
+import { CallQueue } from '../lib/queue.mjs';
+import { PauseController } from '../lib/pause.mjs';
 import { createAppApiMcpHandler, MCP_TOOLS } from '../lib/mcp.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MCP_SERVER_BIN = resolve(__dirname, '..', 'mcp-server.mjs');
 const FLEET_MODULE_URL = pathToFileURL(resolve(__dirname, '..', 'lib', 'fleet.mjs')).href;
 
-function spawnMcpServer(stateDir) {
+function spawnMcpServer(stateDir, bin) {
   return spawn(process.execPath, [MCP_SERVER_BIN], {
-    env: { ...process.env, IFA_FLEET_STATE_DIR: stateDir },
+    env: { ...process.env, IFA_FLEET_STATE_DIR: stateDir, IFA_BIN: bin || join(stateDir, 'unused-ifa') },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 }
@@ -38,7 +41,7 @@ async function waitFor(check, what, timeoutMs = 10000) {
   }
 }
 
-test('MCP handler exposes all 25 tools, returns inline PNG on som_observe/som_tap, and enforces KakaoTalk confirm gate', async () => {
+test('MCP handler exposes all 26 tools, returns inline PNG on som_observe/som_tap, and enforces KakaoTalk confirm gate', async () => {
   const taps = [];
   let screen = 'home';
 
@@ -96,7 +99,7 @@ test('MCP handler exposes all 25 tools, returns inline PNG on som_observe/som_ta
 
   const list = await mcp.handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
   assert.equal(list.result.tools.length, MCP_TOOLS.length);
-  assert.equal(list.result.tools.length, 25);
+  assert.equal(list.result.tools.length, 26);
 
   // som_observe returns compact JSON + inline PNG image content block!
   const obsReply = await mcp.handleMessage({
@@ -230,7 +233,7 @@ test('stdio mcp-server.mjs process answers initialize and tools/list, holds flee
     assert.equal(lines[0].result.serverInfo.name, 'ifa-app-api');
     assert.equal(lines[1].jsonrpc, '2.0');
     assert.equal(lines[1].id, 2);
-    assert.equal(lines[1].result.tools.length, 25);
+    assert.equal(lines[1].result.tools.length, 26);
     assert.equal(JSON.parse(readFileSync(lockPath, 'utf8')).pid, child.pid);
 
     child.stdin.end();
@@ -314,6 +317,290 @@ test('MCP kakao_send_confirm leaves the confirmation in state unknown when kakao
     confirm_token: 'human-secret-42',
   });
   assert.equal(confirm.result.isError, true);
-  assert.equal(JSON.parse(confirm.result.content[0].text).confirmation.state, 'unknown');
+  const result = JSON.parse(confirm.result.content[0].text);
+  assert.equal(result.confirmation.state, 'unknown');
   assert.equal(mcp.confirmations.get(cfmId).state, 'unknown');
+  const status = await call(3, 'call_status', { callId: result.callId });
+  assert.equal(status.result.isError, true);
+  assert.equal(JSON.parse(status.result.content[0].text).outcomeUnknown, true);
+});
+
+function heldMcpServer(t) {
+  const stateDir = mkdtempSync(join(tmpdir(), 'ifa-mcp-pause-'));
+  const runner = heldRunner(stateDir);
+  const child = spawnMcpServer(stateDir, runner.bin);
+  const exited = waitForExit(child);
+  const out = collect(child.stdout);
+  const err = collect(child.stderr);
+  t.after(async () => {
+    runner.release();
+    if (!child.stdin.writableEnded) child.stdin.end();
+    await exited;
+    rmSync(stateDir, { recursive: true, force: true });
+  });
+  const send = (id, name, args) => child.stdin.write(JSON.stringify({
+    jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args },
+  }) + '\n');
+  const readReplies = () => out.text.split('\n').slice(0, -1).map((line) => JSON.parse(line));
+  return { runner, child, exited, readReplies, err, send };
+}
+
+test('stdio controls keep a later pause in force across a held request and EOF', async (t) => {
+  const { runner, child, exited, readReplies, err, send } = heldMcpServer(t);
+  const udid = 'phone-a';
+  send(1, 'toss_accounts', { udid });
+  await runner.waitForStart();
+  send(2, 'device_resume', { udid });
+  send(3, 'device_pause', { udid });
+  send(4, 'som_scroll', { udid, observe_after: false });
+  send(5, 'device_control_status', { udid });
+  child.stdin.end();
+  await waitFor(() => readReplies().some((r) => r.id === 3), 'pause while request is held');
+  runner.release();
+  assert.equal(await exited, 0, err.text);
+  const replies = readReplies();
+  const result = (id) => JSON.parse(replies.find((r) => r.id === id).result.content[0].text);
+  assert.equal(result(3).control.paused, true);
+  assert.equal(result(4).error?.code, 'paused_for_human');
+  assert.equal(result(5).control.paused, true);
+  assert.equal(runner.calls().length, 1);
+  assert.deepEqual(replies.map((r) => r.id), [2, 3, 1, 4, 5]);
+});
+
+test('stdio fleet_resume cannot clear a later device_pause across a held request', async (t) => {
+  const { runner, child, exited, readReplies, err, send } = heldMcpServer(t);
+  const device = 'phone-a';
+  send(1, 'toss_accounts', { udid: device });
+  await runner.waitForStart();
+  send(2, 'fleet_resume', { device });
+  send(3, 'device_pause', { udid: device, reason: 'manual control' });
+  send(4, 'device_control_status', { udid: device });
+  send(5, 'som_scroll', { udid: device, observe_after: false });
+  child.stdin.end();
+  await waitFor(() => readReplies().some((r) => r.id === 3), 'pause while request is held');
+  runner.release();
+  assert.equal(await exited, 0, err.text);
+  const replies = readReplies();
+  const result = (id) => JSON.parse(replies.find((r) => r.id === id).result.content[0].text);
+  assert.equal(result(2).ok, true);
+  assert.equal(result(3).control.paused, true);
+  assert.equal(result(4).control.paused, true);
+  assert.equal(result(5).error?.code, 'paused_for_human');
+  assert.equal(runner.calls().length, 1);
+  assert.deepEqual(replies.map((r) => r.id), [2, 3, 1, 4, 5]);
+});
+
+test('stdio drains a pause followed by a resume on EOF in arrival order', async (t) => {
+  const { child, exited, readReplies, err, send } = heldMcpServer(t);
+  send(1, 'device_pause', { udid: 'phone-a' });
+  send(2, 'device_resume', { udid: 'phone-a' });
+  child.stdin.end();
+  assert.equal(await exited, 0, err.text);
+  const replies = readReplies();
+  assert.deepEqual(replies.map((r) => r.id), [1, 2]);
+  assert.equal(JSON.parse(replies[0].result.content[0].text).control.paused, true);
+  assert.equal(JSON.parse(replies[1].result.content[0].text).control.wasPaused, true);
+});
+
+test('stdio device_pause interrupts fleet_enqueue wait and EOF drains the remaining replies in order', async (t) => {
+  const { runner, child, exited, readReplies, err, send } = heldMcpServer(t);
+  const udid = 'phone-a';
+  const workflow = { steps: [{ recipe: 'first' }, { recipe: 'second' }] };
+  send(1, 'fleet_enqueue', { device: udid, workflow, wait_ms: 8000 });
+  await runner.waitForStart();
+  send(2, 'fleet_status', {});
+  send(3, 'device_pause', { udid });
+  child.stdin.end('{broken\n');
+  await waitFor(() => readReplies().length, 'pause while step 1 is held', 2000);
+  const [first] = readReplies();
+  assert.equal(first.id, 3);
+  assert.equal(JSON.parse(first.result.content[0].text).control.paused, true);
+  runner.release();
+  assert.equal(await exited, 0, err.text);
+  const replies = readReplies();
+  assert.deepEqual(replies.map((r) => r.id), [3, 1, 2, null]);
+  assert.equal(replies.at(-1).error.code, -32700);
+  assert.equal(JSON.parse(replies[1].result.content[0].text).job.heldByPause, true);
+  assert.equal(runner.calls().length, 1);
+  assert.match(runner.calls()[0], /first/);
+});
+
+test('MCP pending queue snapshots can be polled to completion without repeating the input', async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'ifa-mcp-status-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const pauseController = new PauseController();
+  const queue = new CallQueue({ pauseController, maxStoredCalls: 1 });
+  const enqueue = queue.enqueue.bind(queue);
+  queue.enqueue = (meta, work) => enqueue({ ...meta, waitMs: 10 }, work);
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  let runs = 0;
+  const runner = {
+    async typeText() {
+      runs++;
+      await held;
+      return { ok: true, verified: true, value: 'hello' };
+    },
+  };
+  const { handleMessage } = createAppApiMcpHandler({ runner, pauseController, queue, fleetOptions: { stateDir } });
+  const call = async (name, args) => {
+    const { result } = await handleMessage({ id: 1, method: 'tools/call', params: { name, arguments: args } });
+    return { isError: result.isError, ...JSON.parse(result.content[0].text) };
+  };
+  const poll = (callId) => call('call_status', { callId });
+  const running = await call('som_type', { udid: 'phone-a', text: 'hello' });
+  const queued = await call('som_type', { udid: 'phone-a', text: 'hello' });
+  for (const [snapshot, state] of [[running, 'running'], [queued, 'queued']]) {
+    assert.equal(snapshot.isError, false);
+    assert.equal(snapshot.pending, true);
+    assert.match(snapshot.hint, /call_status.*callId/);
+    const status = await poll(snapshot.callId);
+    assert.equal(status.isError, false);
+    assert.equal(status.state, state);
+    assert.equal(status.pending, true);
+  }
+  release();
+  await queue.runExclusive('phone-a', () => {});
+  const done = await poll(queued.callId);
+  assert.equal(done.state, 'succeeded');
+  assert.equal(done.isError, false);
+  assert.equal(done.answer.typed, 'hello');
+  assert.equal(runs, 2);
+
+  for (const outcome of ['not_sent', 'unknown']) {
+    const failed = await enqueue({ app: 'som', action: 'tap' }, () => ({ state: 'failed', error: { code: 'tap_failed', outcome } }));
+    const status = await poll(failed.callId);
+    assert.equal(status.isError, true);
+    assert.equal(status.state, 'failed');
+    assert.equal(status.error.outcome, outcome);
+    if (outcome === 'unknown') {
+      assert.equal(status.outcomeUnknown, true);
+      assert.match(status.hint, /before retry/i);
+    }
+  }
+  const expired = await poll(running.callId);
+  assert.equal(expired.isError, true);
+  assert.equal(expired.error.code, 'call_not_found');
+  assert.match(expired.error.message, /may have (already )?(run|executed)/i);
+});
+
+function kakaoTools(t, runner, options = {}) {
+  const stateDir = mkdtempSync(join(tmpdir(), 'ifa-kakao-'));
+  const mcp = createAppApiMcpHandler({
+    runner, confirmToken: null, allowMcpConfirm: true, fleetOptions: { stateDir }, ...options,
+  });
+  t.after(() => {
+    mcp.fleet.close();
+    rmSync(stateDir, { recursive: true, force: true });
+  });
+  const call = async (name, args = {}) => {
+    const { result } = await mcp.handleMessage({ id: 1, method: 'tools/call', params: { name, arguments: args } });
+    return { isError: result.isError, ...JSON.parse(result.content[0].text) };
+  };
+  const { confirmationId } = mcp.confirmations.createPending({
+    room: 'Room A', message: 'hello', stage: 'draft', preview: { wroteDraft: true },
+  });
+  const cancel = () => call('kakao_send_cancel', { confirmation_id: confirmationId });
+  return { call, cancel, confirmationId, store: mcp.confirmations, queue: mcp.queue };
+}
+
+test('MCP exposes real cleanup failures, skipped results and unknown outcomes without repeating cleanup', async (t) => {
+  for (const out of [
+    { ok: false, error: { code: 'script_failed', message: 'test message' } },
+    { ok: false, outcome: 'unknown', error: { code: 'script_failed', message: 'test message' } },
+    { ok: true, outputs: { cleared: false, outcome: 'unknown' } },
+    { ok: true, outputs: { cleared: false, skippedReason: 'room_mismatch' } },
+    { ok: true, outputs: { cleared: false, skippedReason: 'draft_mismatch' } },
+  ]) {
+    let attempts = 0;
+    const { cancel } = kakaoTools(t, { async runRecipe() { attempts++; return out; } });
+    for (let i = 0; i < 2; i++) {
+      const result = await cancel();
+      assert.equal(result.confirmation.state, 'cancelled');
+      assert.notEqual(result.clearResult.state, 'succeeded');
+      if (out.error) assert.equal(result.error.code, out.error.code);
+      if (out.outputs) {
+        assert.equal(result.clearResult.answer.cleared, false);
+        assert.equal(result.clearResult.answer.skippedReason, out.outputs.skippedReason);
+      }
+      if (out.outcome || out.outputs?.outcome) {
+        assert.equal(result.isError, true);
+        assert.equal(result.outcomeUnknown, true);
+        assert.equal(result.clearResult.error.outcome, 'unknown');
+      }
+    }
+    assert.equal(attempts, 1);
+  }
+});
+
+test('MCP cancelled while paused defers owned cleanup until one explicit retry, including concurrent calls', async (t) => {
+  let value = 'hello';
+  let attempts = 0;
+  const { call, cancel, store, confirmationId } = kakaoTools(t, {
+    async runRecipe(name, args) {
+      attempts++;
+      assert.equal(name, 'kakao-send-cancel');
+      assert.equal(args.message, value);
+      value = '';
+      return { ok: true, outputs: { cleared: true } };
+    },
+  });
+  await call('device_pause');
+  const paused = await cancel();
+  assert.equal(paused.error.code, 'paused_for_human');
+  assert.equal(store.get(confirmationId).state, 'cancelled');
+  assert.equal(value, 'hello');
+  assert.equal(attempts, 0);
+  await call('device_resume');
+  assert.equal(attempts, 0);
+  const [retry] = await Promise.all([cancel(), cancel()]);
+  assert.equal(retry.clearResult.answer.cleared, true);
+  assert.equal(value, '');
+  await cancel();
+  assert.equal(attempts, 1);
+});
+
+test('MCP queued cleanup remains pollable and cannot be queued twice', async (t) => {
+  const pauseController = new PauseController();
+  const queue = new CallQueue({ pauseController });
+  const enqueue = queue.enqueue.bind(queue);
+  queue.enqueue = (meta, worker) => enqueue({ ...meta, waitMs: 0 }, worker);
+  let attempts = 0;
+  const { cancel, call } = kakaoTools(t, {
+    async runRecipe() { attempts++; return { ok: true, outputs: { cleared: true } }; },
+  }, { queue, pauseController });
+  const { promise, resolve } = Promise.withResolvers();
+  const held = queue.runExclusive(null, () => promise);
+  const first = await cancel();
+  const duplicate = await cancel();
+  resolve();
+  await held;
+  await queue.runExclusive(null, () => {});
+  assert.equal(first.pending, true);
+  assert.equal(duplicate.callId, first.callId);
+  assert.equal(duplicate.pending, true);
+  const polled = await call('call_status', { callId: first.callId });
+  assert.equal(polled.answer.cleared, true);
+  assert.equal(attempts, 1);
+});
+
+test('MCP never treats unknown recipe outputs as a verified prepare or send', async (t) => {
+  let calls = 0;
+  const { call, confirmationId, store } = kakaoTools(t, {
+    async runRecipe() {
+      calls++;
+      return { ok: true, outcome: 'done', outputs: { prepared: false, sent: false, outcome: 'unknown' } };
+    },
+  });
+  const prep = await call('kakao_send_prepare', { room: 'Room A', message: 'hello', stage: 'draft' });
+  assert.equal(prep.isError, true);
+  assert.equal(prep.error.outcome, 'unknown');
+  assert.equal(store.list().length, 1);
+  const confirm = await call('kakao_send_confirm', {
+    confirmation_id: confirmationId, approve: true, expected_room: 'Room A', expected_message: 'hello',
+  });
+  assert.equal(confirm.isError, true);
+  assert.equal(confirm.confirmation.state, 'unknown');
+  assert.equal(confirm.error.outcome, 'unknown');
+  assert.equal(calls, 2);
 });

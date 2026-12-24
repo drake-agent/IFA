@@ -1,47 +1,20 @@
-// [전송 취소] 대기 중이던 카카오톡 초안이 승인 대상 방·내용과 일치할 때만 비우고 전송하지 않습니다
-const { screenSize, centerOf, headerMatchesRoom } = kakaoRooms;
+// [전송 취소] 승인 대상 방과 초안이 모두 일치할 때만 입력창을 비웁니다.
+const { readDraft, changeDraft } = kakaoRooms;
 const app = typeof args.app === 'string' && args.app.trim() ? args.app.trim() : 'com.iwilab.KakaoTalk';
 const room = typeof args.room === 'string' ? args.room.trim() : '';
-const expectedMessage = typeof args.message === 'string' ? args.message.trim() : '';
+const expectedMessage = args.expectedMessage ?? args.message;
 const clearInput = args.clearInput !== false && args.clearInput !== 'false';
+if (clearInput && !room) throw new Error('args.room is required');
+if (clearInput && (typeof expectedMessage !== 'string' || !expectedMessage.trim())) {
+  throw new Error('args.expectedMessage or args.message is required');
+}
 
 launch(app, { restart: false });
 sleep(300);
 
-let cleared = false;
-let skippedReason = null;
-if (clearInput) {
-  const screen = read();
-  const { height } = screenSize(screen);
-  if (room && !headerMatchesRoom(screen, room)) {
-    skippedReason = 'room_mismatch';
-  } else {
-    const inputEl = (screen.elements || []).find(
-      (e) =>
-        e.on_screen !== false &&
-        e.frame &&
-        e.frame.y > height * 0.4 &&
-        (e.role === 'text_field' || e.role === 'search_field' || (e.traits || []).includes('text_field')),
-    );
-    const current = inputEl && typeof inputEl.value === 'string' ? inputEl.value.trim() : '';
-    if (inputEl && current !== '') {
-      if (expectedMessage && current !== expectedMessage) {
-        skippedReason = 'draft_mismatch';
-      } else {
-        tap(centerOf(inputEl), { timeout_ms: 0 });
-        sleep(200);
-        type('', { clear: true, submit: false });
-        cleared = true;
-      }
-    }
-  }
-}
-
-log(`카카오톡 전송 취소 완료 (초안 비움: ${cleared}${skippedReason ? `, 사유: ${skippedReason}` : ''})`);
-return {
-  app: 'kakao',
-  cancelled: true,
-  sent: false,
-  cleared,
-  skippedReason,
-};
+const result = { app: 'kakao', cancelled: true, sent: false, cleared: false, skippedReason: null };
+if (!clearInput) return result;
+const before = readDraft(room, expectedMessage);
+const changed = changeDraft(room, before, '');
+if (!changed.draft) return { ...result, ...changed };
+return { ...result, cleared: true };

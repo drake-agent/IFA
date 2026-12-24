@@ -59,7 +59,6 @@ src/cli/request.rs default_screenshot_name
 src/cli/request.rs env_pairs
 src/cli/request.rs read_source
 src/cli/request.rs swipe_args
-src/client.rs daemon_args_match
 src/client.rs stop_at
 src/clock.rs days_from_date
 src/clock.rs today_from

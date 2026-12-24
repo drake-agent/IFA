@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+import { createAppApiMcpHandler } from '../lib/mcp.mjs';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -18,7 +19,7 @@ function makeReading(elements, width = 390, height = 844) {
 
 function runRecipeMock(recipeName, args, phone) {
   const code = fs.readFileSync(path.join(RECIPES_DIR, `${recipeName}.js`), 'utf8');
-  const calls = [];
+  const calls = phone.calls ?? [];
   const logs = [];
   const outputs = {};
 
@@ -84,9 +85,11 @@ function runRecipeMock(recipeName, args, phone) {
     },
   };
 
-  const rooms = fs.readFileSync(path.resolve(RECIPES_DIR, '../../src/script/kakao-rooms.js'), 'utf8');
   const context = vm.createContext(sandbox);
-  vm.runInContext(rooms, context);
+  for (const name of ['coupang.js', 'kakao-rooms.js', 'prelude.js']) {
+    const source = fs.readFileSync(path.resolve(RECIPES_DIR, '../../src/script', name), 'utf8');
+    vm.runInContext(source, context, { filename: name });
+  }
   const wrapped = `(function(args) { "use strict";\n${code}\n})(args)`;
   const result = vm.runInContext(wrapped, context, { filename: `${recipeName}.js` });
   const merged = result && typeof result === 'object' ? { ...outputs, ...result } : outputs;
@@ -149,6 +152,34 @@ test('coupang-search dismisses popup, searches, and parses product cards', () =>
   assert.equal(outputs.results[0].sponsored, false);
   assert.equal(outputs.results[1].sponsored, true);
   assert.equal(calls.filter((c) => c.cmd === 'launch').length, 1);
+});
+
+test('coupang-search submits an existing query once when only the change is unverified', () => {
+  const query = '생수 2L';
+  const field = { role: 'search_field', value: query, frame: { x: 20, y: 100, w: 300, h: 40 } };
+  for (const code of ['value_unchanged', 'value_change_unknown']) {
+    const { outputs, calls } = runRecipeMock('coupang-search', { query, maxScrolls: 0 }, {
+      currentScreen: () => makeReading([field]),
+      onType: () => ({ ok: true, verified: false, value: query, warning: { code } }),
+    });
+    assert.equal(outputs.query, query);
+    assert.deepEqual(calls.filter((c) => c.cmd === 'key').map((c) => c.payload.name), ['Return'], code);
+  }
+});
+
+test('coupang-search refuses Return for unreadable, empty or wrong text or an unknown outcome', () => {
+  const query = '생수 2L';
+  const field = { role: 'search_field', frame: { x: 20, y: 100, w: 300, h: 40 } };
+  for (const typed of [
+    { ok: true, verified: false, value: null, warning: { code: 'value_unreadable' } },
+    { value: '' },
+    { value: '생수 1L' },
+    { value: query, outcome: 'unknown' },
+  ]) {
+    const phone = { calls: [], currentScreen: () => makeReading([field]), onType: () => typed };
+    assert.throws(() => runRecipeMock('coupang-search', { query }, phone), /검색어 입력/);
+    assert.equal(phone.calls.some((c) => c.cmd === 'key' || c.payload.opts?.submit), false);
+  }
 });
 
 test('coupang-product opens first result and respects openResult="false" string arg', () => {
@@ -524,23 +555,16 @@ test('kakao-send-prepare verify vs draft, overwrite protection, KakaoPay block, 
     /안전 차단/,
   );
 
-  // Confirm checks post-send effect (throws if neither screen_changed nor inputCleared).
+  // A tap without evidence of delivery is terminal and uncertain.
   drafted = '도착했어요!';
   clearedOnSend = false;
-  assert.throws(
-    () =>
-      runRecipeMock(
-        'kakao-send-confirm',
-        { confirmed: true, room: '엄마', message: '도착했어요!' },
-        {
-          currentScreen: makeRoom,
-          onTap() {
-            return { screen_changed: false };
-          },
-        },
-      ),
-    /확인되지 않았습니다/,
+  const uncertain = runRecipeMock(
+    'kakao-send-confirm',
+    { confirmed: true, room: '엄마', message: drafted },
+    { currentScreen: makeRoom, onTap: () => ({ screen_changed: false }) },
   );
+  assert.equal(uncertain.outputs.outcome, 'unknown');
+  assert.equal(uncertain.outputs.sent, false);
 
   // Happy path confirm clears input and reports sent: true.
   clearedOnSend = true;
@@ -613,4 +637,255 @@ test('kakao-send-confirm never overwrites an unapproved draft, types only into a
   assert.equal(asIs.calls.filter((c) => c.cmd === 'type').length, 0);
   assert.equal(asIs.calls.some((c) => c.cmd === 'tap' && c.payload.target.x >= 310), true);
   assert.equal(asIs.outputs.sent, true);
+});
+
+const draftArgs = { room: 'Room A', message: 'hello', stage: 'draft' };
+const approved = { room: 'Room A', message: 'hello', confirmed: true };
+
+function chat(value = '') {
+  return {
+    calls: [], room: 'Room A', value, history: [],
+    currentScreen() {
+      const elements = [
+        { role: 'header', label: this.room, frame: { x: 120, y: 54, w: 150, h: 28 } },
+        { role: 'button', label: 'Send', frame: { x: 312, y: 760, w: 66, h: 40 } },
+        ...this.history.map((label, i) => ({ role: 'text', label, frame: { x: 30, y: 220 + i * 50, w: 240, h: 40 } })),
+      ];
+      if (!this.missing) elements.push({
+        role: 'text_field', label: '메시지 입력', value: this.value, focused: this.focused,
+        frame: { x: 20, y: 760, w: 280, h: 40 },
+      });
+      return makeReading(elements);
+    },
+    onType(text) { this.value = text; },
+    onTap(target) { if (target.x > 310) this.value = ''; },
+    writes() { return this.calls.filter((c) => c.cmd === 'type'); },
+    sends() { return this.calls.filter((c) => c.cmd === 'tap' && c.payload.target.x > 310); },
+  };
+}
+
+test('room digits belong to the name unless separated as a member count', () => {
+  const phone = chat('hello');
+  phone.room = 'RoomA2';
+  const args = { ...approved, room: 'RoomA' };
+  assert.throws(() => runRecipeMock('kakao-send-confirm', args, phone));
+  assert.throws(() => runRecipeMock('kakao-send-prepare', { ...args, stage: 'draft' }, phone));
+  assert.equal(runRecipeMock('kakao-send-cancel', args, phone).outputs.skippedReason, 'room_mismatch');
+  assert.equal(phone.calls.some((c) => c.cmd === 'tap'), false);
+  for (const header of ['RoomA 3', 'RoomA (4)']) {
+    phone.room = header;
+    assert.equal(runRecipeMock('kakao-send-prepare', args, phone).outputs.verifiedHeader, header);
+  }
+  phone.history = ['12,000원'];
+  assert.equal(runRecipeMock('kakao-read', args, phone).outputs.hasMoneyUi, true);
+});
+
+test('cancel requires a room and exact expected message before any phone command', () => {
+  const phone = chat('hello');
+  for (const args of [{}, { room: 'Room A' }, { message: 'hello' }, { ...approved, room: ' ' },
+    { ...approved, message: '\n' }, { ...approved, expectedMessage: ' ' }, { ...approved, expectedMessage: 1 }]) {
+    assert.throws(() => runRecipeMock('kakao-send-cancel', args, phone), /required/);
+    assert.equal(phone.calls.length, 0);
+    assert.equal(phone.value, 'hello');
+  }
+  assert.equal(runRecipeMock('kakao-send-cancel', { clearInput: false }, phone).outputs.cleared, false);
+  assert.equal(runRecipeMock('kakao-send-cancel', { ...approved, expectedMessage: 'hello ' }, phone).outputs.skippedReason, 'draft_mismatch');
+  assert.equal(phone.writes().length, 0);
+  assert.equal(runRecipeMock('kakao-send-cancel', { room: 'Room A', expectedMessage: 'hello' }, phone).outputs.cleared, true);
+  assert.equal(phone.value, '');
+});
+
+for (const action of ['prepare', 'cancel', 'confirm']) {
+  test('kakao-send-' + action + ' rechecks room, focus and exact value after tapping', () => {
+    for (const change of [{ value: 'test message' }, { value: '\n' }, { value: null }, { missing: true },
+      { room: 'Room A2' }, { focused: false }]) {
+      const phone = chat(action === 'cancel' ? 'hello' : '');
+      phone.onTap = () => { Object.assign(phone, change); };
+      const run = () => runRecipeMock('kakao-send-' + action, action === 'confirm' ? approved : draftArgs, phone);
+      if (action === 'cancel') {
+        const { outputs } = run();
+        assert.equal(outputs.cleared, false);
+        assert.equal(outputs.skippedReason, change.room ? 'room_mismatch' : 'draft_mismatch');
+      } else {
+        assert.throws(run);
+      }
+      assert.equal(phone.writes().length, 0);
+      assert.equal(phone.sends().length, 0);
+    }
+  });
+}
+
+test('prepare and confirm never clear an empty field or silently normalize a draft', () => {
+  for (const [recipe, args] of [['kakao-send-prepare', draftArgs], ['kakao-send-confirm', approved]]) {
+    const phone = chat();
+    const message = ' hello\n';
+    runRecipeMock(recipe, { ...args, message }, phone);
+    assert.equal(phone.writes()[0].payload.text, message);
+    assert.notEqual(phone.writes()[0].payload.opts.clear, true);
+    const edited = chat('hello\n');
+    assert.throws(() => runRecipeMock(recipe, args, edited));
+    assert.equal(edited.writes().length + edited.sends().length, 0);
+  }
+});
+
+test('cancel requires an observed empty field in the same room without a clear warning', () => {
+  for (const change of [{ value: 'hello' }, { value: ' ' }, { missing: true }, { value: null },
+    { room: 'Room A2', value: '' }, { warning: { code: 'clear_not_observed' }, value: '' }]) {
+    const phone = chat('hello');
+    phone.onType = () => { Object.assign(phone, change); return change; };
+    const { outputs } = runRecipeMock('kakao-send-cancel', draftArgs, phone);
+    assert.equal(outputs.cleared, false);
+    assert.equal(outputs.outcome, 'unknown');
+    assert.equal(phone.writes().length, 1);
+  }
+});
+
+test('confirm requires exact fresh pre-send evidence for typed and previously present drafts', () => {
+  for (const change of [{ value: '' }, { missing: true }, { value: null }, { value: 'hello\n' }, { room: 'Room A2' }]) {
+    for (const existing of [true, false]) {
+      const phone = chat(existing ? 'hello' : '');
+      const read = phone.currentScreen.bind(phone);
+      let reads = 0;
+      phone.currentScreen = () => {
+        if (existing ? ++reads > 1 : phone.writes().length) Object.assign(phone, change);
+        return read();
+      };
+      assert.throws(() => runRecipeMock('kakao-send-confirm', approved, phone));
+      assert.equal(phone.sends().length, 0);
+    }
+  }
+});
+
+test('confirm requires composer clearance or a new exact transcript entry in the approved room', () => {
+  for (const change of [{ missing: true }, { value: null }, { value: 'hello' }, { value: ' ' },
+    { value: '', room: 'Room A2' }, { missing: true, history: ['hello', 'hello'] }]) {
+    const phone = chat('hello');
+    phone.history = ['hello'];
+    phone.onTap = () => { Object.assign(phone, change); return { screen_changed: !change.missing }; };
+    const { outputs } = runRecipeMock('kakao-send-confirm', approved, phone);
+    assert.equal(outputs.sent, Boolean(change.history));
+    if (!outputs.sent) assert.equal(outputs.outcome, 'unknown');
+    assert.equal(phone.sends().length, 1);
+  }
+});
+
+function chatMcp(phone) {
+  const runner = {
+    async runRecipe(name, args) {
+      try {
+        return { ok: true, outcome: 'done', outputs: runRecipeMock(name, args, phone).outputs };
+      } catch (err) {
+        return { ok: false, outcome: err.outcome, error: { message: err.message } };
+      }
+    },
+  };
+  const mcp = createAppApiMcpHandler({ runner, fleet: {}, allowMcpConfirm: true, confirmToken: null });
+  const call = async (name, args) => {
+    const { result } = await mcp.handleMessage({ id: 1, method: 'tools/call', params: { name, arguments: args } });
+    return JSON.parse(result.content[0].text);
+  };
+  return { call, store: mcp.confirmations };
+}
+
+test('failed or unreadable paste cannot create a confirmation even with a successful type response', async () => {
+  for (const change of [{ value: '', warning: { code: 'value_unchanged' } }, { missing: true },
+    { value: null }, { value: 'hello\n' }, { value: 'hello', room: 'Room A2' }]) {
+    const phone = chat();
+    phone.onType = () => { Object.assign(phone, change); return { value: 'hello', warning: change.warning }; };
+    const { call, store } = chatMcp(phone);
+    const result = await call('kakao_send_prepare', draftArgs);
+    assert.equal(result.state, 'failed');
+    assert.equal(store.list().length, 0);
+  }
+});
+
+test('money text is blocked before launch, leaves no confirmation, and does not poison the next draft', async () => {
+  const phone = chat();
+  const { call, store } = chatMcp(phone);
+  const args = { ...draftArgs, message: '12,000원' };
+  assert.equal((await call('kakao_send_prepare', args)).state, 'failed');
+  assert.throws(() => runRecipeMock('kakao-send-confirm', { ...args, confirmed: true }, phone), /안전 차단/);
+  assert.equal(phone.calls.length, 0);
+  assert.equal(phone.value, '');
+  assert.equal(store.list().length, 0);
+  assert.equal(runRecipeMock('kakao-send-prepare', { ...args, stage: 'verify' }, phone).outputs.prepared, true);
+  const next = await call('kakao_send_prepare', draftArgs);
+  assert.equal(next.confirmation.wroteDraft, true);
+  assert.equal(phone.value, 'hello');
+});
+
+test('pre-existing identical text is never retyped or owned by the confirmation', async () => {
+  const phone = chat('hello');
+  const { call } = chatMcp(phone);
+  const { confirmation } = await call('kakao_send_prepare', draftArgs);
+  assert.equal(confirmation.preview.wroteDraft, false);
+  assert.equal(confirmation.wroteDraft, false);
+  assert.equal(phone.writes().length, 0);
+  const before = phone.calls.length;
+  const result = await call('kakao_send_cancel', { confirmation_id: confirmation.confirmationId });
+  assert.equal(result.confirmation.state, 'cancelled');
+  assert.equal(phone.calls.length, before);
+  assert.equal(phone.value, 'hello');
+});
+
+for (const recipe of ['coupang-search', 'coupang-product']) {
+  test(recipe + ' requires a search field before writing and submitting', () => {
+    const field = { role: 'text_field', value: 'test message', frame: { x: 20, y: 150, w: 300, h: 40 } };
+    const search = { ...field, placeholder: '검색' };
+    const run = (phone) => runRecipeMock(recipe, { query: 'hello', maxScrolls: 0 }, phone);
+    for (const start of [field, search]) {
+      const phone = {
+        calls: [], field: start, currentScreen() { return makeReading([this.field]); },
+        onTap() { this.field = field; },
+      };
+      assert.throws(() => run(phone), /검색/);
+      assert.equal(phone.calls.filter((c) => ['type', 'key'].includes(c.cmd)).length, 0);
+    }
+    const valid = run({ currentScreen: () => makeReading([search]) });
+    assert.ok(valid.calls.some((c) => c.cmd === 'type' && c.payload.text === 'hello'));
+    if (recipe === 'coupang-product') {
+      assert.equal(valid.calls.find((c) => c.cmd === 'type').payload.opts.submit, true);
+      assert.equal(valid.calls.some((c) => c.cmd === 'key'), false);
+    }
+  });
+}
+
+test('a read failure after clear or send leaves the outcome unknown without repeating input', () => {
+  for (const action of ['cancel', 'confirm']) {
+    const phone = chat('hello');
+    const read = phone.currentScreen.bind(phone);
+    phone.currentScreen = () => {
+      if (phone.writes().length || phone.sends().length) throw new Error('read failed');
+      return read();
+    };
+    const result = runRecipeMock('kakao-send-' + action, approved, phone);
+    assert.equal(result.outputs.outcome, 'unknown');
+    assert.equal(result.outputs.sent, false);
+    if (action === 'cancel') assert.equal(result.outputs.cleared, false);
+    assert.equal(phone.writes().length + phone.sends().length, 1);
+  }
+});
+
+test('confirm never recreates an approved draft that was removed after preparation', async () => {
+  const phone = chat();
+  const { call } = chatMcp(phone);
+  const { confirmation } = await call('kakao_send_prepare', draftArgs);
+  phone.value = '';
+  const result = await call('kakao_send_confirm', {
+    confirmation_id: confirmation.confirmationId, approve: true, expected_room: 'Room A', expected_message: 'hello',
+  });
+  assert.equal(result.state, 'failed');
+  assert.equal(phone.writes().length, 1);
+  assert.equal(phone.sends().length, 0);
+});
+
+test('Coupang refuses Return if focus moves away from search after typing', () => {
+  const search = { role: 'search_field', frame: { x: 20, y: 100, w: 300, h: 40 } };
+  const unrelated = { role: 'text_field', value: 'test message', focused: true, frame: { x: 20, y: 150, w: 300, h: 40 } };
+  const phone = {
+    calls: [], currentScreen() { return makeReading(this.typed ? [search, unrelated] : [search]); },
+    onType() { this.typed = true; },
+  };
+  assert.throws(() => runRecipeMock('coupang-search', { query: 'hello' }, phone), /검색/);
+  assert.equal(phone.calls.some((c) => c.cmd === 'key' || c.payload.opts?.submit), false);
 });

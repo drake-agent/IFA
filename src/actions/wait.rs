@@ -67,7 +67,7 @@ pub(super) async fn settle(ctx: &mut Ctx, sel: &Selector) {
     let Ok(r) = recent(ctx, full).await else { return };
     let targets = sel.targets(&r.screen);
     if let [only] = targets.as_slice()
-        && only.frame.is_some()
+        && let Some(initial) = only.frame.as_ref()
         && let Some(key) = only.key
     {
         let mut last: Option<[i64; 4]> = None;
@@ -83,6 +83,10 @@ pub(super) async fn settle(ctx: &mut Ctx, sel: &Selector) {
             let Some(frame) = frame else { break };
             let now = rounded(&frame);
             if last == Some(now) {
+                // Attribute answers leave the cached hierarchy at its original position.
+                if now != rounded(initial) {
+                    ctx.session.invalidate_readings();
+                }
                 return;
             }
             last = Some(now);

@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { pausedOutcome } from './pause.mjs';
+import { outcomeOf, recipeCall, runCheckedRecipe } from './ifa-runner.mjs';
+import { pausedCall } from './pause.mjs';
 import { LIMITS } from './settings.mjs';
+
+export const DEFAULT_KAKAO_BUNDLE = 'com.iwilab.KakaoTalk';
 
 /** Which confirmation state may follow which. States with no entry after them are terminal. */
 export const TRANSITIONS = Object.freeze({
@@ -54,6 +57,7 @@ export class ConfirmationStore {
     for (const [id, item] of this.items) {
       if (this.items.size <= this.maxStored) break;
       this._refreshExpiry(item);
+      if (item.cleanupStatus === 'pending' || item.cleanupStatus === 'in_progress') continue;
       if (item.state !== 'pending' && item.state !== 'confirming') {
         this.items.delete(id);
       }
@@ -69,6 +73,8 @@ export class ConfirmationStore {
       action: item.action,
       state: item.state,
       stage: item.stage,
+      wroteDraft: item.wroteDraft,
+      cleanupStatus: item.cleanupStatus,
       udid: item.udid,
       room: item.room,
       message: item.message,
@@ -81,7 +87,10 @@ export class ConfirmationStore {
     };
   }
 
-  createPending({ udid = null, appBundle = 'com.iwilab.KakaoTalk', room, message, stage = 'verify', preview = null, ttlMs } = {}) {
+  createPending({
+    udid = null, appBundle = DEFAULT_KAKAO_BUNDLE, room, message, stage = 'verify',
+    preview = null, ttlMs,
+  } = {}) {
     const confirmationId = `cfm_${randomUUID()}`;
     const nowMs = this.now();
     const effectiveTtl = Math.max(
@@ -99,6 +108,9 @@ export class ConfirmationStore {
       room,
       message,
       preview,
+      wroteDraft: stage === 'draft' && preview?.wroteDraft === true,
+      cleanupStatus: 'not_needed',
+      cleanupCall: null,
       result: null,
       error: null,
       createdAt: new Date(nowMs).toISOString(),
@@ -222,7 +234,7 @@ export class ConfirmationStore {
     return this._publicView(item);
   }
 
-  cancel(confirmationId) {
+  cancel(confirmationId, { clearInput = true } = {}) {
     const item = this.items.get(confirmationId);
     if (!item) {
       return { ok: false, status: 404, code: 'confirmation_not_found', message: `Unknown confirmationId: ${confirmationId}` };
@@ -240,35 +252,70 @@ export class ConfirmationStore {
       };
     }
     this._to(item, 'cancelled');
+    if (clearInput && item.wroteDraft) item.cleanupStatus = 'pending';
     return { ok: true, alreadyCancelled: false, item: this._publicView(item) };
+  }
+
+  // Cancellation is terminal. Only a pause before the recipe starts leaves cleanup pending.
+  async cancelAndClear(confirmationId, { queue, runner, clearInput = true, waitMs = 15_000 }) {
+    const cancelled = this.cancel(confirmationId, { clearInput });
+    if (!cancelled.ok) return { claim: cancelled };
+    const item = this.items.get(confirmationId);
+    const response = (clearResult) => {
+      const call = clearResult ?? { state: 'succeeded' };
+      return { call: { ...call, ok: call.state === 'succeeded', confirmation: this._publicView(item), clearResult } };
+    };
+    if (item.cleanupStatus === 'not_needed') return response(null);
+    if (item.cleanupStatus === 'pending') {
+      if (!clearInput) return response(null);
+      const refused = pausedCall(queue.pauseController, item.udid);
+      if (refused) return response(refused);
+
+      item.cleanupStatus = 'in_progress';
+      const onPaused = (refusal) => {
+        item.cleanupStatus = 'pending';
+        return { ...refusal, confirmation: this._publicView(item) };
+      };
+      const meta = { app: 'kakao', action: 'send_cancel', udid: item.udid, waitMs, onPaused };
+      item.cleanupCall = queue.enqueue(meta, async (record) => {
+        const result = await runKakaoAction(runner, 'cancel', item);
+        if (result.error?.outcome === 'unknown') item.cleanupStatus = 'unknown';
+        else if (result.state === 'succeeded') item.cleanupStatus = 'cleared';
+        else item.cleanupStatus = result.state === 'skipped' ? 'skipped' : 'failed';
+        // Keep the terminal result even if the caller only waited for a queued snapshot.
+        item.cleanupCall = { ...result, callId: record?.callId };
+        return { ...result, confirmation: this._publicView(item) };
+      });
+    }
+    return response(await item.cleanupCall);
   }
 }
 
-/**
- * Run one approved KakaoTalk send: claim -> phone queue -> pause check -> re-validate -> send
- * -> mark sent / unknown / failed. `send(pending)` performs `kakao-send-confirm` and resolves to
- * `{ state, path, answer?, error?, outcome? }`; the send counts as `unknown` (input may have
- * reached the phone, check KakaoTalk before retrying) when `outcome` or `error.outcome` is
- * `'unknown'`.
- *
- * Resolves to `{ ok: false, claim }` when the claim is refused, or `{ ok: true, call }` with the
- * queue call record. On a phone paused for a human the call ends `needs_user_control` and the
- * confirmation is marked failed.
- */
-export async function confirmAndSend({ store, queue, pause, confirmationId, approval, waitMs, send }) {
+export async function runKakaoAction(runner, action, { room, message, udid, appBundle, stage }, options = {}) {
+  const args = { room, message, app: appBundle, stage, ...options };
+  if (action === 'confirm') args.confirmed = true;
+  if (action === 'cancel') args.clearInput = true;
+  try {
+    return recipeCall(await runCheckedRecipe(runner, 'kakao-send-' + action, args, { udid }));
+  } catch (err) {
+    return recipeCall({ ok: false, outcome: outcomeOf(err) || 'unknown', error: err });
+  }
+}
+
+// Consume an approval immediately, even if refused. Recheck pause and expiry at the phone's turn.
+export async function confirmAndSend({ store, queue, confirmationId, approval, waitMs, send }) {
   const claimed = store.claimForConfirm(confirmationId, approval);
   if (!claimed.ok) return { ok: false, claim: claimed };
 
   const pending = claimed.item;
-  // The worker checks the pause itself, so a refused send also settles its confirmation.
-  const meta = { app: 'kakao', action: 'send_confirm', udid: pending.udid, waitMs, runWhilePaused: true };
-  const call = await queue.enqueue(meta, async () => {
-    const pauseCheck = pause.assertNotPaused(pending.udid);
-    if (!pauseCheck.ok) {
-      const refused = pausedOutcome(pauseCheck);
-      return { ...refused, confirmation: store.markFailed(confirmationId, refused.error) };
-    }
+  const onPaused = (refusal) => ({
+    ...refusal, confirmation: store.markFailed(confirmationId, refusal.error),
+  });
+  const refused = pausedCall(queue.pauseController, pending.udid, onPaused);
+  if (refused) return { ok: true, call: refused };
 
+  const meta = { app: 'kakao', action: 'send_confirm', udid: pending.udid, waitMs, onPaused };
+  const call = await queue.enqueue(meta, async () => {
     const validNow = store.checkValidBeforeSend(confirmationId);
     if (!validNow.ok) {
       return {
@@ -279,13 +326,14 @@ export async function confirmAndSend({ store, queue, pause, confirmationId, appr
       };
     }
 
-    const { outcome, ...executed } = await send(pending);
-    if (executed.state === 'succeeded') {
-      return { ...executed, confirmation: store.markSent(confirmationId, executed.answer) };
+    const result = await send(pending);
+    const { outcome, ...executed } = result;
+    if (outcomeOf(result) === 'unknown' || (executed.state === 'succeeded' && executed.answer?.sent !== true)) {
+      const error = { code: 'send_unverified', ...executed.error, outcome: 'unknown' };
+      return { ...executed, state: 'failed', error, confirmation: store.markUnknown(confirmationId, error) };
     }
-    const isUnknown = outcome === 'unknown' || executed.error?.outcome === 'unknown';
-    const confirmation = isUnknown
-      ? store.markUnknown(confirmationId, executed.error)
+    const confirmation = executed.state === 'succeeded'
+      ? store.markSent(confirmationId, executed.answer)
       : store.markFailed(confirmationId, executed.error);
     return { ...executed, confirmation };
   });

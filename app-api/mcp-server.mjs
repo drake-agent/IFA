@@ -24,28 +24,35 @@ try {
 const { handleMessage, fleet } = handler;
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const controlTools = new Set(['device_pause', 'device_resume', 'fleet_resume']);
 let pending = Promise.resolve();
+let controls = Promise.resolve();
 
-rl.on('line', (line) => {
-  const trimmed = line.trim();
-  if (!trimmed) return;
-  pending = pending.then(async () => {
-    let reply;
-    try {
-      const msg = JSON.parse(trimmed);
-      reply = await handleMessage(msg);
-    } catch {
-      reply = { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } };
-    }
-    if (reply !== null) {
-      process.stdout.write(`${JSON.stringify(reply)}\n`);
-    }
-  });
-});
+async function dispatch(msg) {
+  let reply;
+  try {
+    reply = await handleMessage(msg);
+  } catch {
+    reply = { jsonrpc: '2.0', id: msg?.id ?? null, error: { code: -32603, message: 'internal error' } };
+  }
+  if (reply !== null) process.stdout.write(`${JSON.stringify(reply)}\n`);
+}
 
-rl.on('close', () => {
-  pending.finally(() => {
-    fleet.close();
-    process.exit(0);
-  });
-});
+// Allow active workers and buffered stdout to finish before releasing the lock.
+process.once('exit', () => fleet.close());
+for await (const line of rl) {
+  if (!line.trim()) continue;
+  let msg;
+  try {
+    msg = JSON.parse(line);
+  } catch {
+    msg = null; // handleMessage returns a JSON-RPC parse error in sequence.
+  }
+  // Controls can interrupt slow calls, but never overtake one another.
+  if (msg?.method === 'tools/call' && controlTools.has(msg.params?.name)) {
+    controls = controls.then(() => dispatch(msg));
+  } else {
+    pending = Promise.all([pending, controls]).then(() => dispatch(msg));
+  }
+}
+await Promise.all([pending, controls]);

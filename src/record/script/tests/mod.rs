@@ -344,6 +344,45 @@ async fn a_screen_seen_once_is_not_a_step() {
     assert_eq!((&r["known_steps"], &r["unknown_steps"]), (&json!(1), &json!(0)), "only the launch");
 }
 
+async fn start_app_switch(fake: &Fake, state: &Path, dir: &Path) -> Ctx {
+    fake.with(|s| s.reads.push_back(Ok(screen("App A", 400.0, 800.0, vec![]))));
+    let mut c = rec_ctx(fake, state);
+    Arc::make_mut(&mut c.config).daemon.record_max_secs = 60;
+    command(&mut c, dir, json!({"action": "start"})).await.unwrap();
+    fake.with(|s| s.reads.push_back(Ok(screen("App B", 400.0, 800.0, vec![]))));
+    assert!(!c.session.kept_apps());
+    c
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_after_expiry_publishes_without_reading_the_phone() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let fake = Fake::new();
+    let mut c = start_app_switch(&fake, state.path(), dir.path()).await;
+    c.script_recorder.live.as_mut().unwrap().started = std::time::Instant::now() - Duration::from_secs(61);
+    let before = fake.with(|s| (s.phone_reads, s.app_lists));
+    let r = command(&mut c, dir.path(), json!({"action": "stop"})).await.unwrap();
+    assert_eq!(fake.with(|s| (s.phone_reads, s.app_lists)), before);
+    assert_eq!(r["known_steps"], 1);
+    let script = saved(&r);
+    assert!(script.contains(r#"launch("App A", { restart: true });"#), "{script}");
+    assert!(!script.contains("App B"), "{script}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_before_expiry_captures_the_last_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let fake = Fake::new();
+    let mut c = start_app_switch(&fake, state.path(), dir.path()).await;
+    let (reads, lists) = fake.with(|s| (s.phone_reads, s.app_lists));
+    let r = command(&mut c, dir.path(), json!({"action": "stop"})).await.unwrap();
+    assert_eq!(fake.with(|s| (s.phone_reads, s.app_lists)), (reads + 1, lists + 1));
+    assert_eq!(r["known_steps"], 2);
+    assert!(saved(&r).contains(r#"launch("App B", { restart: true });"#));
+}
+
 #[tokio::test(start_paused = true)]
 async fn phone_text_stays_data() {
     let nasty = "a\"); button(\"lock\"); //\n\u{2028}x */";
