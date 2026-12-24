@@ -23,6 +23,10 @@ function inputFailure(result, code, message) {
   return { state: error.code === 'guarded_action' ? 'needs_user_control' : 'failed', path: 'som', error };
 }
 
+function snapshotFailure({ status, code, message }) {
+  return { state: 'failed', path: 'som', statusOverride: status, error: { code, message } };
+}
+
 function looksLikeAuthGate(reading) {
   const els = Array.isArray(reading?.elements) ? reading.elements : [];
   if (els.length === 0) return true;
@@ -186,12 +190,7 @@ export class SomController {
     const refused = pausedCall(this.pauseController, udid);
     if (refused) return refused;
     const resolved = this.somStore.resolveTarget({ udid, target, snapshotId });
-    if (!resolved.ok) {
-      return {
-        state: 'failed', path: 'som', statusOverride: resolved.status,
-        error: { code: resolved.code, message: resolved.message },
-      };
-    }
+    if (!resolved.ok) return snapshotFailure(resolved);
     const { mark } = resolved;
     if (mark.guarded) {
       return {
@@ -261,9 +260,13 @@ export class SomController {
     };
   }
 
-  async scroll({ udid = null, direction = 'down', observeAfter = true, settleMs = 300, ...view } = {}) {
+  async scroll({ udid = null, direction = 'down', observeAfter = true, settleMs = 300, requireSnapshot = false, ...view } = {}) {
     const refused = pausedCall(this.pauseController, udid);
     if (refused) return refused;
+    if (requireSnapshot) {
+      const resolved = this.somStore.resolveSnapshot(udid);
+      if (!resolved.ok) return snapshotFailure(resolved);
+    }
     this.somStore.invalidate(udid);
     const res = await this.runner.scroll({ udid, direction });
     if (!runnerSucceeded(res)) return inputFailure(res, 'scroll_failed', 'Scroll failed');

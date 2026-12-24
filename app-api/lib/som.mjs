@@ -432,19 +432,16 @@ export class SomStore {
   }
 
   invalidate(udid = null) {
+    // An unnamed observation or input can refer to any connected phone.
+    if (!udid) {
+      this.byDevice.clear();
+      return;
+    }
     this.byDevice.delete(phoneKey(udid));
+    this.byDevice.delete(phoneKey(null));
   }
 
-  resolveTarget({ udid = null, target, snapshotId = null } = {}) {
-    const index = parseMarkRef(target);
-    if (!index) {
-      return {
-        ok: false,
-        status: 400,
-        code: 'invalid_target',
-        message: `Target "${target}" must be a SoM reference like "@e4" or "0004".`,
-      };
-    }
+  resolveSnapshot(udid = null) {
     const entry = this.byDevice.get(phoneKey(udid));
     if (!entry) {
       return {
@@ -460,9 +457,25 @@ export class SomStore {
         ok: false,
         status: 409,
         code: 'stale_snapshot',
-        message: 'The SoM snapshot expired. Re-observe before tapping.',
+        message: 'The SoM snapshot expired. Call observe again.',
       };
     }
+    return { ok: true, snapshot: entry };
+  }
+
+  resolveTarget({ udid = null, target, snapshotId = null } = {}) {
+    const index = parseMarkRef(target);
+    if (!index) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'invalid_target',
+        message: `Target "${target}" must be a SoM reference like "@e4" or "0004".`,
+      };
+    }
+    const resolved = this.resolveSnapshot(udid);
+    if (!resolved.ok) return resolved;
+    const entry = resolved.snapshot;
     if (snapshotId && entry.snapshotId !== snapshotId) {
       return {
         ok: false,
