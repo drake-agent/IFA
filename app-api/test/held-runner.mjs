@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -8,6 +8,7 @@ export function heldRunner(stateDir) {
   const log = join(stateDir, 'calls');
   const gate = join(stateDir, 'release');
   writeFileSync(bin, `#!/bin/sh
+echo $$ > "$IFA_FLEET_STATE_DIR/pid"
 echo "$*" >> "$IFA_FLEET_STATE_DIR/calls"
 ticks=0
 while [ ! -f "$IFA_FLEET_STATE_DIR/release" ]; do
@@ -17,13 +18,16 @@ while [ ! -f "$IFA_FLEET_STATE_DIR/release" ]; do
 done
 echo '{"ok":true,"outcome":"done"}'
 `, { mode: 0o755 });
+  const calls = () => existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [];
   return {
     bin,
-    async waitForStart() {
-      for (let i = 0; i < 250 && !existsSync(log); i++) await delay(20);
-      if (!existsSync(log)) throw new Error('fake runner did not start');
+    calls,
+    async waitForStart(count = 1) {
+      for (let i = 0; i < 250 && calls().length < count; i++) await delay(20);
+      if (calls().length < count) throw new Error('fake runner did not start');
     },
     release: () => writeFileSync(gate, ''),
-    calls: () => readFileSync(log, 'utf8').trim().split('\n'),
+    hold: () => rmSync(gate),
+    kill: () => process.kill(Number(readFileSync(join(stateDir, 'pid'), 'utf8')), 'SIGKILL'),
   };
 }

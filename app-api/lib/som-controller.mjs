@@ -243,10 +243,16 @@ export class SomController {
     }
     if (!focused) this.somStore.invalidate(udid);
     const res = await this.runner.typeText({ udid, text, clear, submit });
+    const unverified = outcomeOf(res) === 'unknown' ||
+      (res?.ok && (res.verified === false || res.value === null || res.warning));
+    if (unverified) {
+      this.pauseController.pause(udid, {
+        reason: 'Typing could not be verified. Check the phone before resuming.', persistent: true,
+      });
+    }
     if (!res?.ok) return inputFailure(res, 'type_failed', 'Typing failed');
-    if (res.verified === false || res.value === null || res.warning || outcomeOf(res) === 'unknown') {
+    if (unverified) {
       const message = res.warning?.message || 'Typing was not verified. Check the field before sending more input.';
-      this.pauseController.pause(udid, { reason: message, persistent: true });
       return {
         state: 'needs_user_control', path: 'som',
         answer: { focused, typed: null, verified: false, warning: res.warning ?? null },

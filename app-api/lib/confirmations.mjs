@@ -25,8 +25,8 @@ export const TRANSITIONS = Object.freeze({
  * - Step 2 (`claimForConfirm`) requires explicit `approve === true`, matching `expectedRoom`
  *   and `expectedMessage`, and performs an atomic single-use transition (`pending -> confirming`).
  * - Before executing on the phone queue, `checkValidBeforeSend` re-checks expiry.
- * - If the send call returns `outcome === 'unknown'`, state becomes `unknown` so callers
- *   know to check KakaoTalk rather than blindly retrying.
+ * - If the send call returns `outcome === 'unknown'`, state becomes `unknown` and the phone
+ *   pauses until an explicit resume, so nobody blindly retries before checking KakaoTalk.
  * - Every state change goes through `_to`, which only allows the changes in `TRANSITIONS`.
  */
 export class ConfirmationStore {
@@ -330,7 +330,12 @@ export async function confirmAndSend({ store, queue, confirmationId, approval, w
     const { outcome, ...executed } = result;
     if (outcomeOf(result) === 'unknown' || (executed.state === 'succeeded' && executed.answer?.sent !== true)) {
       const error = { code: 'send_unverified', ...executed.error, outcome: 'unknown' };
-      return { ...executed, state: 'failed', error, confirmation: store.markUnknown(confirmationId, error) };
+      const confirmation = store.markUnknown(confirmationId, error);
+      // Pause inside this turn, so a call already waiting for the phone cannot send again.
+      queue.pauseController.pause(pending.udid, {
+        reason: 'A KakaoTalk send could not be verified. Check the phone before resuming.', persistent: true,
+      });
+      return { ...executed, state: 'failed', error, confirmation };
     }
     const confirmation = executed.state === 'succeeded'
       ? store.markSent(confirmationId, executed.answer)
