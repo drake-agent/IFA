@@ -46,6 +46,23 @@ export function readLiveLock(lockPath) {
   return isPidAlive(lock?.pid) ? lock : null;
 }
 
+// Deleting a dead owner's lock is a check and then an unlink, so one process at a time may do it: a slower one would
+// delete the lock a faster one just took. SQLite's file lock ends with its process, so a killed reclaimer blocks nobody.
+function reclaimDeadLock(candidate, lockPath) {
+  const guardPath = `${lockPath}.reclaim`;
+  writeFileSync(guardPath, '', { flag: 'a', mode: 0o600 });
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+  const guard = new DatabaseSync(guardPath);
+  try {
+    guard.exec('PRAGMA busy_timeout = 5000; BEGIN EXCLUSIVE');
+    const existing = readJsonSafe(lockPath, null);
+    if (existing && !isPidAlive(existing.pid)) unlinkSync(lockPath);
+    linkSync(candidate, lockPath);
+  } finally {
+    guard.close();
+  }
+}
+
 export function acquireProcessLock(lockPath, stateDir) {
   // Publish a complete lock without replacing a concurrent writer's claim.
   const candidate = `${lockPath}.${randomUUID()}.tmp`;
@@ -53,8 +70,8 @@ export function acquireProcessLock(lockPath, stateDir) {
   writeFileSync(candidate, JSON.stringify(lock), { mode: 0o600 });
   try {
     const existing = readJsonSafe(lockPath, null);
-    if (existing && !isPidAlive(existing.pid)) unlinkSync(lockPath);
-    linkSync(candidate, lockPath);
+    if (existing && !isPidAlive(existing.pid)) reclaimDeadLock(candidate, lockPath);
+    else linkSync(candidate, lockPath);
   } catch (err) {
     if (err.code !== 'EEXIST') throw err;
     const ownerPid = readLiveLock(lockPath)?.pid;

@@ -4,9 +4,11 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { heldRunner } from './held-runner.mjs';
 import { FleetManager } from '../lib/fleet.mjs';
+import { acquireProcessLock } from '../lib/fleet-store.mjs';
 import { PauseController } from '../lib/pause.mjs';
 import { SomController } from '../lib/som-controller.mjs';
 import { JOB_TRANSITIONS, TERMINAL, setJobState } from '../lib/fleet-job-state.mjs';
@@ -1189,6 +1191,52 @@ test('local fleet-cli runs a SoM scroll step on the runner and a paused phone bl
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// Real case: a Fleet process is killed and two processes restart at once; both read the dead owner's fleet.lock.
+for (const racedCheck of [1, 2]) {
+  test(`two processes reclaiming a killed owner's fleet.lock leave one writer (rival arrives at liveness check ${racedCheck})`, async (t) => {
+    const stateDir = makeTempDir();
+    const lockPath = join(stateDir, 'fleet.lock');
+    const deadPid = spawnSync(process.execPath, ['-e', '']).pid;
+    writeFileSync(lockPath, JSON.stringify({ pid: deadPid }));
+    const store = new URL('../lib/fleet-store.mjs', import.meta.url).href;
+    const code = `const { acquireProcessLock } = await import(${JSON.stringify(store)});
+      try { acquireProcessLock(${JSON.stringify(lockPath)}, ${JSON.stringify(stateDir)}); console.log('won'); }
+      catch (err) { console.log(err.code); }
+      setInterval(() => {}, 1000);`;
+    const lockPid = () => JSON.parse(readFileSync(lockPath, 'utf8')).pid;
+    let rival;
+    t.after(() => {
+      rival?.kill('SIGKILL');
+      rmSync(stateDir, { recursive: true, force: true });
+    });
+
+    const realKill = process.kill.bind(process);
+    let checks = 0;
+    const kill = t.mock.method(process, 'kill', (pid, signal) => {
+      if (pid === deadPid && ++checks === racedCheck) {
+        rival = spawn(process.execPath, ['--input-type=module', '-e', code], { stdio: ['ignore', 'pipe', 'ignore'] });
+        // The first check is before the reclaim, so the rival takes the lock; at the second it has to wait.
+        const until = Date.now() + (racedCheck === 1 ? 10_000 : 1000);
+        const nap = new Int32Array(new SharedArrayBuffer(4));
+        while (lockPid() === deadPid && Date.now() < until) Atomics.wait(nap, 0, 0, 20);
+      }
+      return realKill(pid, signal);
+    });
+    let mine = 'won';
+    try {
+      acquireProcessLock(lockPath, stateDir);
+    } catch (err) {
+      mine = err.code;
+    }
+    kill.mock.restore();
+
+    assert.ok(rival, 'the rival ran');
+    const [line] = await once(rival.stdout, 'data');
+    assert.deepEqual([mine, String(line).trim()].sort(), ['fleet_state_locked', 'won']);
+    assert.equal(lockPid(), mine === 'won' ? process.pid : rival.pid);
+  });
+}
 
 test('local resume holds fleet.lock until the resumed worker has saved its result and exited', async (t) => {
   const stateDir = makeTempDir();
