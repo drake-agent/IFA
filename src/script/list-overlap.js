@@ -69,12 +69,19 @@ globalThis.createListReader = function (topY, stableKey) {
     const slack = steps * 0.01 * height;
     // Across a blank reading, an unchanged page gives no evidence of how far either scroll went.
     const expectedShift = steps > 1 && repeated && rows.length === previous.length ? 0 : step;
+    // With no known top edge, the first row marks where the list becomes visible.
+    const visibleTop = topY || rows[0].y;
     let best;
     let bestScore;
     for (const shift of candidateShifts(rows, step + slack)) {
       const aligned = shift === 0 ? stationary : align(rows, shift);
       if (!aligned) continue;
       const { matches, used } = aligned;
+      // Equal rows can fit both a short scroll and new repeats. When a scroll explains the
+      // whole page as already read, take the shortest one: a missed repeat beats an invented charge.
+      const alreadyRead = shift >= 0 &&
+        rows.every((row) => matches.has(row) && sameItem(matches.get(row), row)) &&
+        previous.every((prev) => used.has(prev) || prev.y - shift < visibleTop);
 
       // A rebound must leave fewer visible holes than a forward scroll.
       // Rows pushed past the bottom of the list are outside the overlap.
@@ -94,7 +101,7 @@ globalThis.createListReader = function (topY, stableKey) {
       // explain the same pattern with the outgoing rows hidden above the list.
       const distance = Math.abs(expectedShift - shift);
       if (repeated && !gaps && !premature && distance <= slack) intrusion = 0;
-      const score = [gaps, Number(shift < 0), intrusion, Number(premature), distance];
+      const score = [Number(!alreadyRead), alreadyRead ? shift : 0, gaps, Number(shift < 0), intrusion, Number(premature), distance];
       if (!bestScore || lexLess(score, bestScore)) {
         bestScore = score;
         best = { matches, shift };
