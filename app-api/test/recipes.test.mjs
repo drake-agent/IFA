@@ -362,8 +362,8 @@ test('toss-transactions adds nothing when a scroll reports a change but shows th
     plain(outputs.transactions.map((t) => t.rawLabel)),
     ['스타벅스, -5,600원', '이마트, -32,000원', '김밥천국, -8,000원', '교보문고, -15,000원'],
   );
-  assert.ok(outputs.scrolls <= 3);
-  assert.ok(scrollCalls() <= 3);
+  assert.equal(outputs.scrolls, 1);
+  assert.equal(scrollCalls(), 1);
 });
 
 test('toss-transactions keeps a new identical purchase that lands next to the overlap (scroll distance breaks the tie)', () => {
@@ -680,6 +680,21 @@ test('toss-accounts adds nothing when only a balance changes on a stationary pag
   assert.deepEqual(accounts.map((a) => a.rawLabel), rows.map((row) => row.label));
 });
 
+for (const shift of [100, 0]) {
+  for (const [description, names] of [
+    ['with one exact match', ['통장 A', '통장 B']],
+    ['beside a same-name account', ['통장 A', '통장 A', '통장 B', '통장 C']],
+  ]) {
+    test(`toss-accounts pairs a balance change ${description} after a ${shift}pt scroll`, () => {
+      const pages = [0, shift].map((offset, page) => names.map((name, i) =>
+        listElement(`${name}, ${page && i === 0 ? 1100 : 1000}원`, 350 + 72 * i - offset)));
+      const { count, accounts } = readList('toss-accounts', pages);
+      assert.equal(count, names.length);
+      assert.deepEqual(accounts.map((a) => a.name), names);
+    });
+  }
+}
+
 test('toss-accounts keeps the last nonempty page across a blank reading', () => {
   const rows = accountRows(8);
   const { accounts } = readList('toss-accounts', [rows, [], rows]);
@@ -704,6 +719,32 @@ function* scrollCases(count = 500) {
 }
 
 for (const [recipe, key] of listRecipes) {
+  test(`${recipe} keeps a new repeat at the same y across a blank page and 600pt of scrolling`, () => {
+    const rows = Array.from({ length: 18 }, (_, i) =>
+      listElement(`${i === 3 || i === 11 ? '카페' : '항목 ' + i}, 1,000원`, 140 + 75 * i, 75));
+    const pages = [visibleList(rows, 0), [], visibleList(rows, 600)];
+    const result = readList(recipe, pages);
+    assert.equal(result.count, 18);
+    assert.deepEqual(result[key].map((item) => item.rawLabel), rows.map((row) => row.label));
+  });
+
+  test(`${recipe} reads all identical rows across two 304pt scrolls at 76pt spacing`, () => {
+    const rows = Array.from({ length: 16 }, (_, i) => listElement('카페, 1,000원', 240 + 76 * i, 76));
+    const pages = [0, 304, 608].map((offset) => visibleList(rows, offset));
+    assert.equal(readList(recipe, pages).count, 16);
+  });
+
+  test(`${recipe} counts an unchanged page of identical rows once across a blank reading`, () => {
+    const page = Array.from({ length: 9 }, (_, i) => listElement('카페, 1,000원', 164 + 76 * i, 76));
+    assert.equal(readList(recipe, [page, [], page]).count, page.length);
+  });
+
+  test(`${recipe} prefers a short final scroll that accounts for both identical rows`, () => {
+    const rows = [450, 650].map((y) => listElement('카페, 1,000원', y));
+    const pages = [0, 104].map((offset) => visibleList(rows, offset));
+    assert.equal(readList(recipe, pages).count, 2);
+  });
+
   test(`${recipe} reads 18 rows once across a blank page and 600pt of scrolling`, () => {
     const rows = Array.from({ length: 18 }, (_, i) => listElement(`항목 ${i}, 1,000원`, 140 + 72 * i, 72));
     const pages = [visibleList(rows, 0), [], visibleList(rows, 600)];

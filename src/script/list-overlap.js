@@ -7,7 +7,7 @@ globalThis.createListReader = function (topY, stableKey) {
   let steps = 1;
   let lastDate = null;
 
-  function sameItem(a, b) {
+  function sameItem({ item: a }, { item: b }) {
     return a.rawLabel === b.rawLabel && (b.date === null || a.date === b.date);
   }
 
@@ -16,7 +16,7 @@ globalThis.createListReader = function (topY, stableKey) {
     for (const prev of previous) {
       for (const row of rows) {
         const dy = prev.y - row.y;
-        if (Math.abs(dy) > maxShift || !sameItem(prev.item, row.item)) continue;
+        if (Math.abs(dy) > maxShift || !sameItem(prev, row)) continue;
         if (!shifts.some((shift) => Math.abs(dy - shift) < 4)) shifts.push(dy);
       }
     }
@@ -30,7 +30,7 @@ globalThis.createListReader = function (topY, stableKey) {
       for (const row of rows) {
         if (matches.has(row)) continue;
         const prev = previous.find((p) =>
-          !used.has(p) && Math.abs(p.y - row.y - distance) < tolerance && same(p.item, row.item));
+          !used.has(p) && Math.abs(p.y - row.y - distance) < tolerance && same(p, row));
         if (prev) {
           matches.set(row, prev);
           used.add(prev);
@@ -38,18 +38,20 @@ globalThis.createListReader = function (topY, stableKey) {
       }
     }
 
-    // First claim exact moving pairs. A name or label already moving in the
-    // block can repeat at the same y without being a live update or a fixed bar.
+    // One exact pair anchors the displacement for unmatched balance updates.
     pair(shift, 4, sameItem);
     // A single row moving down, even beside a fixed bar, cannot establish a rebound.
     if (shift < 0 && used.size < 2) return null;
-    const moving = Array.from(used, (row) => row.item);
-    if (stableKey && moving.length >= 2) {
-      pair(shift, 4, (a, b) => a[stableKey] != null && a[stableKey] === b[stableKey] &&
-        !moving.some((item) => item[stableKey] === a[stableKey]));
+    if (stableKey && used.size >= 1) {
+      pair(shift, 4, (p, row) => p.item[stableKey] != null && p.item[stableKey] === row.item[stableKey]);
     }
     if (shift !== 0) {
-      pair(0, 2, (a, b) => sameItem(a, b) && !moving.some((item) => sameItem(item, b)));
+      // A fixed bar may overlap an edge, but cannot cross the entire moving block.
+      const moving = Array.from(matches);
+      pair(0, 2, (p, row) => sameItem(p, row) &&
+        !moving.some(([, prev]) => sameItem(prev, row)) &&
+        !moving.every(([curr, prev]) => p.y < prev.y && row.y > curr.y) &&
+        !moving.every(([curr, prev]) => p.y > prev.y && row.y < curr.y));
     }
     return { matches, used };
   }
@@ -61,16 +63,18 @@ globalThis.createListReader = function (topY, stableKey) {
 
   function matchPage(rows, height) {
     if (!previous.length || !rows.length) return { matches: new Map(), shift: 0 };
+    const stationary = align(rows, 0);
+    const repeated = stationary.matches.size === previous.length;
     const step = steps * 0.36 * height; // geometry::scroll_step, with 1% of the screen for rounding per step
+    const slack = steps * 0.01 * height;
+    // Across a blank reading, an unchanged page gives no evidence of how far either scroll went.
+    const expectedShift = steps > 1 && repeated && rows.length === previous.length ? 0 : step;
     let best;
     let bestScore;
-    const maxShift = step + steps * 0.01 * height;
-    for (const shift of candidateShifts(rows, maxShift)) {
-      const aligned = align(rows, shift);
+    for (const shift of candidateShifts(rows, step + slack)) {
+      const aligned = shift === 0 ? stationary : align(rows, shift);
       if (!aligned) continue;
       const { matches, used } = aligned;
-      if (shift === 0 && matches.size === previous.length && matches.size === rows.length &&
-          rows.every((row) => Math.abs(matches.get(row).y - row.y) < 2)) return { matches, shift };
 
       // A rebound must leave fewer visible holes than a forward scroll.
       // Rows pushed past the bottom of the list are outside the overlap.
@@ -86,7 +90,11 @@ globalThis.createListReader = function (topY, stableKey) {
       // Only rows below the first match could have entered from the bottom.
       const first = rows.findIndex((row) => matches.has(row));
       const premature = rows.some((row, i) => i > first && !matches.has(row) && row.y + shift < height);
-      const score = [gaps, Number(shift < 0), intrusion, Number(premature), Math.abs(step - shift)];
+      // When every old row appears to repeat in place, a clean full step can
+      // explain the same pattern with the outgoing rows hidden above the list.
+      const distance = Math.abs(expectedShift - shift);
+      if (repeated && !gaps && !premature && distance <= slack) intrusion = 0;
+      const score = [gaps, Number(shift < 0), intrusion, Number(premature), distance];
       if (!bestScore || lexLess(score, bestScore)) {
         bestScore = score;
         best = { matches, shift };
