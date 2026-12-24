@@ -86,7 +86,7 @@ function runRecipeMock(recipeName, args, phone) {
   };
 
   const context = vm.createContext(sandbox);
-  for (const name of ['coupang.js', 'kakao-rooms.js', 'prelude.js']) {
+  for (const name of ['coupang.js', 'kakao-rooms.js', 'list-overlap.js', 'prelude.js']) {
     const source = fs.readFileSync(path.resolve(RECIPES_DIR, '../../src/script', name), 'utf8');
     vm.runInContext(source, context, { filename: name });
   }
@@ -362,8 +362,8 @@ test('toss-transactions adds nothing when a scroll reports a change but shows th
     plain(outputs.transactions.map((t) => t.rawLabel)),
     ['스타벅스, -5,600원', '이마트, -32,000원', '김밥천국, -8,000원', '교보문고, -15,000원'],
   );
-  assert.ok(outputs.scrolls <= 3);
-  assert.ok(scrollCalls() <= 3);
+  assert.equal(outputs.scrolls, 1);
+  assert.equal(scrollCalls(), 1);
 });
 
 test('toss-transactions keeps a new identical purchase that lands next to the overlap (scroll distance breaks the tie)', () => {
@@ -469,6 +469,365 @@ test('toss-transactions short last scroll that keeps an older row on screen stil
   const phone = tossShortFinalScrollFixture({ page2KeepsKimbap: true });
   const { outputs } = runRecipeMock('toss-transactions', { maxScrolls: 3 }, phone);
   assert.deepEqual(plain(outputs.transactions.map((t) => `${t.date} ${t.rawLabel}`)), SHORT_SCROLL_EXPECTED);
+});
+
+function listElement(label, y, h = 56, role = 'cell') {
+  return { role, label, frame: { x: 16, y, w: 358, h } };
+}
+
+function readList(recipe, pages) {
+  let page = recipe === 'toss-transactions' ? -1 : 0;
+  const home = makeReading([listElement('소비', 200)]);
+  const { outputs } = runRecipeMock(recipe, { limit: 40, maxScrolls: 6 }, {
+    currentScreen: () => page < 0 ? home : makeReading(pages[page]),
+    onTap() { page = 0; },
+    onScroll() { return ++page < pages.length; },
+  });
+  return plain(outputs);
+}
+
+test('toss-transactions counts two identical charges once each on a 100pt final scroll', () => {
+  const charge = 'GS25, -3,200원';
+  const book = '교보문고, -15,000원';
+  for (const before of [[], [listElement('가게 A, -1,000원', 190)]]) {
+    const result = readList('toss-transactions', [
+      [listElement('오늘', 150, 40, 'text'), ...before, listElement(charge, 390), listElement(charge, 590)],
+      [listElement(charge, 290), listElement(charge, 490), listElement(book, 770)],
+    ]);
+    const labels = [...before.map((e) => e.label), charge, charge, book];
+    assert.deepEqual(pick(result), labels.map((rawLabel) => ({ date: '오늘', rawLabel })));
+  }
+});
+
+const bus = '버스, -1,500원';
+const cafe = '카페, -4,500원';
+const days = ['오늘', '어제', '12월 1일', '11월 30일'];
+
+test('a new line above the overlap does not change the estimated 100pt final scroll', () => {
+  const top = '가게 A, -1,000원';
+  const { transactions } = readList('toss-transactions', [
+    [listElement(bus, 390), listElement(bus, 590)],
+    [listElement(top, 150), listElement(bus, 290), listElement(bus, 490), listElement(cafe, 770)],
+  ]);
+  assert.deepEqual(transactions.map((t) => t.rawLabel), [bus, bus, top, cafe]);
+});
+
+test('only a consistent upward shift within one step can join identical charges', () => {
+  const run = (ys, next) => readList('toss-transactions', [
+    ys.map((y) => listElement(bus, y)), next.map((y) => listElement(bus, y)),
+  ]).count;
+  assert.equal(run([390, 590], [290, 510]), 3); // 100 and 80 cannot describe the same scroll
+  assert.equal(run([290], [390]), 2);
+  assert.equal(run([300, 420, 640], [320, 540]), 3); // 100 fits, 320 exceeds a step
+});
+
+test('an identical order with a new date is a new row even at the same y', () => {
+  const product = listElement('배송완료, 상품 A, 8,900원', 220);
+  const dates = ['2026.12.12', '2026.12.11'];
+  const pages = dates.map((date) => [listElement(date, 180, 40, 'text'), product]);
+  assert.deepEqual(readList('coupang-orders', pages).orders.map((order) => order.date), dates);
+});
+
+test('coupang-orders ignores a priced bottom tab as dated rows scroll past it', () => {
+  const tab = listElement('장바구니, 9,900원', 740, 48, 'tab');
+  const product = '배송완료, 상품 A, 8,900원';
+  const rows = [
+    listElement('2026.12.12', 180, 40, 'text'), listElement(product, 680), listElement(product, 766),
+    listElement('2026.12.11', 900, 40, 'text'), listElement(product, 1066), listElement(product, 1366),
+  ];
+  const pages = [0, 300, 600].map((offset) => [tab, ...visibleList(rows, offset, 0)]);
+  const { orders } = readList('coupang-orders', pages);
+  assert.deepEqual(orders.map((order) => order.date), ['2026.12.12', '2026.12.12', '2026.12.11', '2026.12.11']);
+});
+
+function datedList(groups, nextHeight, endY = Infinity) {
+  const elements = [];
+  const expected = [];
+  let y = 200;
+  for (const [date, labels] of groups) {
+    elements.push(listElement(date, y, 40, 'text'));
+    y += 40;
+    for (const rawLabel of labels) {
+      if (y >= endY) return { elements, expected };
+      const h = nextHeight();
+      elements.push(listElement(rawLabel, y, h));
+      expected.push({ date, rawLabel });
+      y += h;
+    }
+  }
+  return { elements, expected };
+}
+
+function visibleList(elements, offset, top = 120, bottom = 844, sticky = false) {
+  const page = elements
+    .map(({ label, frame, role }) => listElement(label, frame.y - offset, frame.h, role))
+    .filter(({ frame }) => frame.y >= top && frame.y < bottom);
+  if (sticky) {
+    const header = elements.findLast((e) => e.role === 'text' && e.frame.y - offset <= top);
+    if (header && header.frame.y - offset < top) page.unshift(listElement(header.label, top, 40, 'text'));
+  }
+  return page;
+}
+
+const listRecipes = [
+  ['toss-transactions', 'transactions'],
+  ['toss-accounts', 'accounts'],
+  ['coupang-orders', 'orders'],
+];
+
+test('Toss and Coupang preserve display order across a forward scroll even with reversed input', () => {
+  const rows = Array.from({ length: 10 }, (_, i) => listElement(`항목 ${i}, 1,000원`, 200 + 100 * i));
+  // Only the accessibility tree order changes. All visible rows move up together.
+  const pages = [visibleList(rows, 0), visibleList(rows, 300).reverse()];
+  for (const [recipe, key] of listRecipes) {
+    const items = readList(recipe, pages)[key];
+    assert.deepEqual(items.map((item) => item.rawLabel), rows.map((row) => row.label), recipe);
+  }
+});
+
+test('toss-transactions returns all ten dated fares and purchases after a final 60pt scroll', () => {
+  const groups = days.map((date, i) => [date, i === 3 ? [bus] : [bus, cafe, bus]]);
+  const { elements, expected } = datedList(groups, () => 56);
+  const result = readList('toss-transactions', [0, 60].map((offset) => visibleList(elements, offset)));
+  assert.equal(result.count, 10);
+  assert.deepEqual(pick(result), expected);
+});
+
+test('a charge every fourth row at the same y after a 304pt scroll belongs to the moving list', () => {
+  const labels = Array.from({ length: 16 }, (_, i) => i % 4 === 0 ? bus : `가게 ${i}, -1,000원`);
+  const { elements, expected } = datedList([['오늘', labels]], () => 76);
+  const pages = [0, 304, 608].map((offset) => visibleList(elements, offset));
+  assert.deepEqual(pick(readList('toss-transactions', pages)), expected);
+});
+
+test('two 300pt scrolls keep every charge in a long identical same-day run', () => {
+  for (const count of [12, 16]) {
+    const { elements, expected } = datedList([['오늘', Array(count).fill(bus)]], () => 76);
+    const pages = [0, 300, 600].map((offset) => visibleList(elements, offset));
+    assert.deepEqual(pick(readList('toss-transactions', pages)), expected, `${count} charges`);
+  }
+});
+
+test('one different charge inside a short scroll leaves its exact neighbors paired', () => {
+  const labels = ['가게 A, -1,000원', '가게 B, -2,000원', '가게 C, -3,000원', bus, cafe, bus];
+  const changed = '카페, -5,000원';
+  // The last bus fare also fits a 300pt shift, but five rows moved together by 100pt.
+  const pages = [0, 100].map((offset) => labels.map((label, i) =>
+    listElement(offset && label === cafe ? changed : label, 250 + 100 * i - offset)));
+  const { transactions } = readList('toss-transactions', pages);
+  assert.deepEqual(transactions.map((t) => t.rawLabel), [...labels, changed]);
+});
+
+test('toss-accounts counts a pinned bar once with accounts visible past either edge', () => {
+  const names = Array.from({ length: 14 }, (_, i) => `통장 ${i}`);
+  const rows = names.map((name, i) => listElement(`${name}, 1,000원`, 130 + 72 * i));
+  for (const y of [60, 740]) {
+    const expected = names.slice();
+    expected.splice(rows.filter((row) => row.frame.y < y).length, 0, '총 자산');
+    for (let step = 285; step <= 304; step++) {
+      const pages = [0, step].map((offset) => [
+        listElement('총 자산 9,999,999원', y), ...visibleList(rows, offset, 1 - 56),
+      ]);
+      const { accounts } = readList('toss-accounts', pages);
+      assert.deepEqual(accounts.map((account) => account.name), expected, `bar ${y}, step ${step}`);
+    }
+  }
+});
+
+test('toss-accounts keeps each account once across a live balance update', () => {
+  const rows = Array.from({ length: 13 }, (_, i) => listElement(`통장 ${i}, ${i + 1},000원`, 140 + 72 * i));
+  const next = rows.with(6, listElement('통장 6, 1,001원', rows[6].frame.y));
+  // Also include 통장 3 when the bottom of its 56pt frame peeks below the top bar.
+  for (const top of [100, 100 - 56 + 1]) {
+    const pages = [visibleList(rows, 0, top, 740), visibleList(next, 300, top, 740)];
+    const { accounts } = readList('toss-accounts', pages);
+    assert.deepEqual(accounts.map((account) => account.name), Array.from({ length: 13 }, (_, i) => `통장 ${i}`));
+  }
+});
+
+function accountRows(count) {
+  return Array.from({ length: count }, (_, i) => listElement(`통장 ${i}, 1,000원`, 140 + 72 * i));
+}
+
+test('toss-accounts skips accounts returning from above on rebound', () => {
+  const rows = accountRows(12);
+  const pages = [0, 294, 264].map((offset) => visibleList(rows, offset, 0));
+  const { accounts } = readList('toss-accounts', pages);
+  assert.deepEqual(accounts.map((a) => a.rawLabel), rows.map((row) => row.label));
+});
+
+test('toss-accounts ignores a changed balance below the last exact match on rebound', () => {
+  const rows = accountRows(4);
+  rows.push(listElement(rows[3].label, 428));
+  const rebound = rows.with(4, listElement('통장 3, 2,000원', 428));
+  const forward = visibleList(rows, 30, 0);
+  const { accounts } = readList('toss-accounts', [rows, forward, rebound, forward]);
+  assert.deepEqual(accounts.map((a) => a.rawLabel), rows.map((row) => row.label));
+});
+
+test('coupang-orders keeps nine dated orders once after a 30pt rebound', () => {
+  const labels = Array.from({ length: 9 }, (_, i) => `배송완료, 상품 ${i}, 8,900원`);
+  const { elements, expected } = datedList([['2026.12.12', labels]], () => 96);
+  const pages = [0, 200, 170].map((offset) => visibleList(elements, offset));
+  const { orders } = readList('coupang-orders', pages);
+  assert.deepEqual(orders.map(({ date, rawLabel }) => ({ date, rawLabel })), expected);
+});
+
+test('toss-accounts adds nothing when only a balance changes on a stationary page', () => {
+  const rows = accountRows(8);
+  const next = rows.with(3, listElement('통장 3, 2,000원', rows[3].frame.y));
+  const { accounts } = readList('toss-accounts', [rows, next]);
+  assert.deepEqual(accounts.map((a) => a.rawLabel), rows.map((row) => row.label));
+});
+
+for (const shift of [100, 0]) {
+  for (const [description, names] of [
+    ['with one exact match', ['통장 A', '통장 B']],
+    ['beside a same-name account', ['통장 A', '통장 A', '통장 B', '통장 C']],
+  ]) {
+    test(`toss-accounts pairs a balance change ${description} after a ${shift}pt scroll`, () => {
+      const pages = [0, shift].map((offset, page) => names.map((name, i) =>
+        listElement(`${name}, ${page && i === 0 ? 1100 : 1000}원`, 350 + 72 * i - offset)));
+      const { count, accounts } = readList('toss-accounts', pages);
+      assert.equal(count, names.length);
+      assert.deepEqual(accounts.map((a) => a.name), names);
+    });
+  }
+}
+
+test('toss-accounts keeps the last nonempty page across a blank reading', () => {
+  const rows = accountRows(8);
+  const { accounts } = readList('toss-accounts', [rows, [], rows]);
+  assert.deepEqual(accounts.map((a) => a.rawLabel), rows.map((row) => row.label));
+});
+
+// Generate the source list before clipping it into phone readings. The oracle is the list itself.
+function* scrollCases(count = 500) {
+  let seed = 0x20261224;
+  function between(low, high) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return low + Math.floor((seed / 2 ** 32) * (high - low + 1));
+  }
+  for (let i = 0; i < count; i++) {
+    const h = [76, 56, 96][i] ?? between(56, 96);
+    const step = [304, 295, 312][i] ?? between(295, 312);
+    const last = [60, 100, 220, 40][i] ?? between(40, 220);
+    const nextHeight = i % 5 === 4 ? () => between(56, 96) : () => h;
+    const offsets = [0, step, 2 * step, 2 * step + last];
+    yield { i, nextHeight, offsets, description: `case ${i}, scrolls ${step} + ${step} + ${last}` };
+  }
+}
+
+for (const [recipe, key] of listRecipes) {
+  test(`${recipe} keeps a new repeat at the same y across a blank page and 600pt of scrolling`, () => {
+    const rows = Array.from({ length: 18 }, (_, i) =>
+      listElement(`${i === 3 || i === 11 ? '카페' : '항목 ' + i}, 1,000원`, 140 + 75 * i, 75));
+    const pages = [visibleList(rows, 0), [], visibleList(rows, 600)];
+    const result = readList(recipe, pages);
+    assert.equal(result.count, 18);
+    assert.deepEqual(result[key].map((item) => item.rawLabel), rows.map((row) => row.label));
+  });
+
+  test(`${recipe} reads all identical rows across two 304pt scrolls at 76pt spacing`, () => {
+    const rows = Array.from({ length: 16 }, (_, i) => listElement('카페, 1,000원', 240 + 76 * i, 76));
+    const pages = [0, 304, 608].map((offset) => visibleList(rows, offset));
+    assert.equal(readList(recipe, pages).count, 16);
+  });
+
+  test(`${recipe} counts an unchanged page of identical rows once across a blank reading`, () => {
+    const page = Array.from({ length: 9 }, (_, i) => listElement('카페, 1,000원', 164 + 76 * i, 76));
+    assert.equal(readList(recipe, [page, [], page]).count, page.length);
+  });
+
+  test(`${recipe} prefers a short final scroll that accounts for both identical rows`, () => {
+    const rows = [450, 650].map((y) => listElement('카페, 1,000원', y));
+    const pages = [0, 104].map((offset) => visibleList(rows, offset));
+    assert.equal(readList(recipe, pages).count, 2);
+  });
+
+  test(`${recipe} reads 18 rows once across a blank page and 600pt of scrolling`, () => {
+    const rows = Array.from({ length: 18 }, (_, i) => listElement(`항목 ${i}, 1,000원`, 140 + 72 * i, 72));
+    const pages = [visibleList(rows, 0), [], visibleList(rows, 600)];
+    assert.deepEqual(readList(recipe, pages)[key].map((item) => item.rawLabel), rows.map((row) => row.label));
+  });
+
+  test(`${recipe} preserves 300 lists with a blank page mid-scroll`, () => {
+    const labels = Array.from({ length: 20 }, (_, i) => `항목 ${i}, 1,000원`);
+    for (const { nextHeight, offsets, description } of scrollCases(300)) {
+      const { elements, expected } = datedList([['오늘', labels]], nextHeight, 844 + offsets.at(-1));
+      const pages = offsets.map((offset, i) => i === 1 ? [] : visibleList(elements, offset));
+      const items = readList(recipe, pages)[key];
+      assert.deepEqual(items.map((item) => item.rawLabel), expected.map((row) => row.rawLabel), description);
+    }
+  });
+}
+
+test('500 account lists resume from the furthest page after a rebound', () => {
+  for (const { nextHeight, offsets, description } of scrollCases()) {
+    const rows = [];
+    for (let y = 140; y < 844 + offsets.at(-1);) {
+      const h = nextHeight();
+      rows.push(listElement(`통장 ${rows.length}, 1,000원`, y, h));
+      y += h;
+    }
+    offsets.splice(2, 0, offsets[1] - 30);
+    const pages = offsets.map((offset) => visibleList(rows, offset, 0));
+    const { accounts } = readList('toss-accounts', pages);
+    assert.deepEqual(accounts.map((a) => a.rawLabel), rows.map((row) => row.label), description);
+  }
+});
+
+test('500 dated transaction lists preserve repeated fares with sticky and scrolling headers', () => {
+  const dates = [...days, '11월 29일', '11월 28일', '11월 27일', '11월 26일', '11월 25일', '11월 24일'];
+  for (const { i, nextHeight, offsets, description } of scrollCases()) {
+    const labels = i % 2 ? [bus, bus] : [bus, cafe, bus];
+    const { elements, expected } = datedList(dates.map((date) => [date, labels]), nextHeight, 844 + offsets.at(-1));
+    const pages = offsets.map((offset) => visibleList(elements, offset, 120, 844, i % 4 < 2));
+    assert.deepEqual(readList('toss-transactions', pages).transactions, expected.map((row) => ({
+      ...row,
+      merchant: row.rawLabel === bus ? '버스' : '카페',
+      amount: row.rawLabel === bus ? -1500 : -4500,
+      amountText: row.rawLabel === bus ? '-1,500원' : '-4,500원',
+    })), description);
+  }
+});
+
+test('500 order lists keep repeat purchases on the same and different dates', () => {
+  const product = '배송완료, 상품 A, 8,900원';
+  const groups = Array.from({ length: 6 }, (_, i) => [`2026.12.${20 - i}`, [product, product, product]]);
+  for (const { i, nextHeight, offsets, description } of scrollCases()) {
+    const { elements, expected } = datedList(groups, nextHeight, 844 + offsets.at(-1));
+    const pages = offsets.map((offset) => visibleList(elements, offset, 120, 844, i % 2 === 0));
+    assert.deepEqual(readList('coupang-orders', pages).orders, expected.map((row) => ({
+      ...row, status: '배송완료', price: 8900, priceText: '8,900원',
+    })), description);
+  }
+});
+
+function accountItem(i) {
+  const name = i % 3 === 0 ? `통장 ${i}` : '통장 A';
+  return { name, balance: 1000, balanceText: '1,000원', rawLabel: `${name}, 1,000원` };
+}
+
+test('500 toss-accounts lists keep distinct rows and count pinned top and bottom bars once', () => {
+  for (const { i, nextHeight, offsets, description } of scrollCases()) {
+    const top = i % 4 < 2 ? [accountItem(90)] : [];
+    const bottom = i % 2 === 0 ? [accountItem(99)] : [];
+    const rows = [];
+    for (let y = 160; y < 704 + offsets.at(-1);) {
+      const h = nextHeight();
+      rows.push(listElement(accountItem(rows.length).rawLabel, y, h));
+      y += h;
+    }
+    const pages = offsets.map((offset) => [
+      ...top.map((bar) => listElement(bar.rawLabel, 96, 40)),
+      ...visibleList(rows, offset, 140, 704),
+      ...bottom.map((bar) => listElement(bar.rawLabel, 710, 36)),
+    ]);
+    const expected = rows.map((_, index) => accountItem(index));
+    expected.splice(rows.filter((row) => row.frame.y < 704).length, 0, ...bottom);
+    assert.deepEqual(readList('toss-accounts', pages).accounts, [...top, ...expected], description);
+  }
 });
 
 test('kakao-send-prepare and kakao-send-confirm enforce exact room matching (never partial match)', () => {
