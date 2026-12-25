@@ -47,13 +47,21 @@ export function validateUdid(udid) {
   return udid;
 }
 
+function unverifiedTyping(part) {
+  const warning = part?.warning?.code ?? part?.warning;
+  if (warning === 'value_unchanged' || warning === 'value_change_unknown') return part.value == null;
+  // A verify recipe can also return { verified: false } without attempting input.
+  return (part?.verified === false && part.value == null && (part.sent === true || 'value' in part)) ||
+    warning === 'value_unreadable' || warning === 'clear_not_observed' || warning === 'value_empty';
+}
+
 // Normalize runner, script and adapter results before trusting a success flag.
 // An explicit unknown always wins, including over a successful outer script.
 export function outcomeOf(result) {
   if (result?.exitCode === 2 || result?.state === 'unknown' || result?.confirmation?.state === 'unknown') return 'unknown';
-  for (const part of [result, result?.outputs, result?.answer, result?.output]) {
+  for (const part of [result, result?.outputs, result?.answer, result?.output, result?.failed_call]) {
     if (part?.outcome === 'unknown' || part?.error?.outcome === 'unknown' ||
-        part?.outcomeUnknown === true || part?.error?.outcomeUnknown === true) return 'unknown';
+        part?.outcomeUnknown === true || part?.error?.outcomeUnknown === true || unverifiedTyping(part)) return 'unknown';
   }
   return result?.outcome ?? result?.error?.outcome;
 }
@@ -71,6 +79,8 @@ export function runnerError(result, code, message) {
     outcome: outcomeOf(result),
     ...(result?.reason ? { reason: result.reason } : {}),
     ...(result?.screen_summary ? { screenSummary: result.screen_summary } : {}),
+    ...(result?.inputs_sent != null ? { inputs_sent: result.inputs_sent } : {}),
+    ...(result?.clipboard_restored !== undefined ? { clipboard_restored: result.clipboard_restored } : {}),
   };
 }
 
@@ -79,8 +89,26 @@ export function recipeCall(result) {
   if (runnerSucceeded(result)) return { state: 'succeeded', path: 'recipe', answer: answer ?? {} };
   const error = runnerError(result, 'recipe_failed', 'Recipe failed');
   const skipped = answer?.skippedReason && error.outcome === 'not_sent';
-  const state = skipped ? 'skipped' : error.code === 'guarded_action' ? 'needs_user_control' : 'failed';
+  const state = skipped
+    ? 'skipped'
+    : ['guarded_action', 'paused_for_human'].includes(error.code)
+      ? 'needs_user_control'
+      : 'failed';
   return { state, path: 'recipe', answer, error };
+}
+
+export function mayHaveSentInput(result) {
+  const call = result.failed_call;
+  // An unknown call stops the script, so every earlier call already settled.
+  if (call) {
+    if (call.outcome === 'unknown') return true;
+    return call.outcome !== 'not_sent' &&
+      ['type', 'key', 'tap', 'button', 'swipe', 'pinch', 'scroll', 'read_list'].includes(call.cmd);
+  }
+  // Every recipe launches first, and IFA counts launch itself as one input.
+  if (result.inputs_sent != null) return result.inputs_sent > 1;
+  // An adapter can report only script_failed when the target was never found before input.
+  return result.exitCode === 2 || result.error?.code !== 'script_failed';
 }
 
 // A completed QuickJS script can still lack evidence of the requested action.
@@ -118,15 +146,17 @@ export async function runCheckedRecipe(runner, recipe, args, options) {
 export function createIfaRunner(options = {}) {
   const bin = options.bin || env('IFA_BIN');
   const recipesDir = options.recipesDir || RECIPES_DIR;
+  const stateDir = options.stateDir || null;
   // Exceeds IFA's default 300s script timeout so the daemon terminates the script cleanly first.
   const defaultTimeoutMs = options.timeoutMs || 320_000;
   const maxBufferBytes = options.maxBufferBytes || 2 * 1024 * 1024;
 
   function execIfa(argv, { timeoutMs = defaultTimeoutMs, env = childEnv() } = {}) {
+    const spawnEnv = stateDir ? { ...env, IFA_FLEET_STATE_DIR: stateDir } : env;
     return new Promise((resolvePromise) => {
       const child = spawn(bin, argv, {
         stdio: ['ignore', 'pipe', 'pipe'],
-        env,
+        env: spawnEnv,
       });
 
       let stdout = '';

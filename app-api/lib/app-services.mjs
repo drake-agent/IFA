@@ -4,9 +4,11 @@ import { createIfaRunner } from './ifa-runner.mjs';
 import { SomController } from './som-controller.mjs';
 import { FleetManager } from './fleet.mjs';
 import { createCommandFallback } from './fallback.mjs';
+import { env } from './settings.mjs';
 
 export function createAppServices(options, { http = false } = {}) {
-  const runner = options.runner || options.fleet?.runner || createIfaRunner(options.ifa);
+  const stateDir = options.fleet?.stateDir || options.fleetOptions?.stateDir || env('IFA_FLEET_STATE_DIR');
+  const runner = options.runner || options.fleet?.runner || createIfaRunner({ ...options.ifa, stateDir });
   const queue = options.fleet?.callQueue || options.queue || options.fleetOptions?.callQueue ||
     new CallQueue({ pauseController: options.pauseController ?? options.fleetOptions?.pauseController });
   const { pauseController } = queue;

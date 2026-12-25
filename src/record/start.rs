@@ -79,6 +79,8 @@ pub struct Started {
     pub feed: VideoFeed,
     pub asm: Assembler,
     pub rec: Recorder,
+    /// When the first keyframe arrived: 0 s of the file.
+    pub file_start: Instant,
     pub display: i64,
     pub width: u32,
     pub height: u32,
@@ -121,7 +123,7 @@ pub async fn start(phone: &mut Session, target: &Path, named: Option<i64>, limit
     let (o, rec) = open_first(phone, Some(target), named, limits, "start").await?;
     let (rec, early_end) = rec.expect("a recorder for the target");
     let (display, width, height, scale) = (o.display, o.width, o.height, o.scale);
-    Ok(Started { feed: o.feed, asm: o.asm, rec, display, width, height, scale, early_end })
+    Ok(Started { feed: o.feed, asm: o.asm, rec, file_start: o.key.arrival, display, width, height, scale, early_end })
 }
 
 /// A started file and an end a frame right behind its keyframe caused.

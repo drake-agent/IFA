@@ -4,9 +4,11 @@
 use serde_json::{Value, json};
 
 use super::{Check, Status, limited, pick};
+use crate::codes;
 use crate::ctx::Ctx;
 use crate::model::link::Fresh;
 use crate::model::tree::{Mark, Screen};
+use crate::reply::{Fail, Outcome, Res};
 
 const SETTINGS: &str = "com.apple.Preferences";
 
@@ -117,52 +119,136 @@ pub(super) struct SettingsFacts {
 }
 
 /// Settings launched and a forced reading after it.
-pub(super) async fn settings_facts(ctx: &mut Ctx) -> SettingsFacts {
+pub(super) async fn settings_facts(ctx: &mut Ctx) -> Res<SettingsFacts> {
     let args = json!({"app": SETTINGS, "restart": false, "arguments": [], "environment": {}});
+    let before = ctx.session.inputs();
     let launch = match limited(crate::actions::launch(ctx, args)).await {
-        Some(Ok(f)) => Ok(Launched {
-            foreground: f.get("foreground") == Some(&Value::Bool(true)),
-            pid: f.get("pid").and_then(Value::as_i64),
-        }),
-        Some(Err(e)) => Err(e.message),
-        None => Err("no answer within 15 s".into()),
+        Some(Ok(f)) => {
+            if let Err(p) = ctx.session.check_pause() {
+                return ctx.session.settle(before, Err(p));
+            }
+            Ok(Launched {
+                foreground: f.get("foreground") == Some(&Value::Bool(true)),
+                pid: f.get("pid").and_then(Value::as_i64),
+            })
+        }
+        Some(Err(e)) => {
+            if e.code == codes::PAUSED_FOR_HUMAN || e.outcome == Outcome::Unknown {
+                return ctx.session.settle(before, Err(e));
+            }
+            if let Err(p) = ctx.session.check_pause() {
+                return ctx.session.settle(before, Err(p));
+            }
+            Err(e.message)
+        }
+        None => {
+            let f = ctx
+                .session
+                .check_pause()
+                .err()
+                .unwrap_or_else(|| Fail::unknown(codes::TIMEOUT, "no answer within 15 s"));
+            return Err(f.after_input());
+        }
     };
     let (reading, screen) = match limited(ctx.session.reading(Fresh::Force, false, Default::default())).await {
-        Some(Ok(r)) => (
-            Ok(Seen { pids: r.screen.apps.iter().map(|a| a.pid).collect(), elements: r.screen.elements.len() }),
-            Some(r.screen),
-        ),
-        Some(Err(e)) => (Err(e.message), None),
-        None => (Err("no answer within 15 s".into()), None),
+        Some(Ok(r)) => {
+            if let Err(p) = ctx.session.check_pause() {
+                return ctx.session.settle(before, Err(p));
+            }
+            (
+                Ok(Seen { pids: r.screen.apps.iter().map(|a| a.pid).collect(), elements: r.screen.elements.len() }),
+                Some(r.screen),
+            )
+        }
+        Some(Err(e)) => {
+            if let Err(p) = ctx.session.check_pause() {
+                return ctx.session.settle(before, Err(p));
+            }
+            (Err(e.message), None)
+        }
+        None => {
+            if let Err(p) = ctx.session.check_pause() {
+                return ctx.session.settle(before, Err(p));
+            }
+            (Err("no answer within 15 s".into()), None)
+        }
     };
-    SettingsFacts { launch: Some(launch), reading: Some(reading), screen }
+    Ok(SettingsFacts { launch: Some(launch), reading: Some(reading), screen })
 }
 
-async fn fresh_signature(ctx: &mut Ctx) -> Result<Vec<Mark>, String> {
+enum TouchErr {
+    CheckFail(String),
+    Fatal(Fail),
+}
+
+async fn fresh_signature(ctx: &mut Ctx) -> Result<Vec<Mark>, TouchErr> {
     match limited(ctx.session.reading(Fresh::Force, false, Default::default())).await {
-        Some(Ok(r)) => Ok(r.screen.signature()),
-        Some(Err(e)) => Err(e.message),
-        None => Err("no answer within 15 s".into()),
+        Some(Ok(r)) => {
+            if let Err(p) = ctx.session.check_pause() {
+                return Err(TouchErr::Fatal(p));
+            }
+            Ok(r.screen.signature())
+        }
+        Some(Err(e)) => {
+            if let Err(p) = ctx.session.check_pause() {
+                return Err(TouchErr::Fatal(p));
+            }
+            if e.code == codes::PAUSED_FOR_HUMAN || e.outcome == Outcome::Unknown {
+                return Err(TouchErr::Fatal(e));
+            }
+            Err(TouchErr::CheckFail(e.message))
+        }
+        None => {
+            if let Err(p) = ctx.session.check_pause() {
+                return Err(TouchErr::Fatal(p));
+            }
+            Err(TouchErr::CheckFail("no answer within 15 s".into()))
+        }
     }
 }
 
-async fn scroll(ctx: &mut Ctx, direction: &str) -> Result<(), String> {
+async fn scroll(ctx: &mut Ctx, direction: &str) -> Result<(), TouchErr> {
+    if let Err(p) = ctx.session.check_pause() {
+        return Err(TouchErr::Fatal(p));
+    }
     let args = json!({"direction": direction, "until": null, "max": null});
     match limited(crate::actions::scroll(ctx, args)).await {
-        Some(Ok(_)) => Ok(()),
-        Some(Err(e)) => Err(e.message),
-        None => Err("no answer within 15 s".into()),
+        Some(Ok(_)) => {
+            if let Err(p) = ctx.session.check_pause() {
+                return Err(TouchErr::Fatal(p));
+            }
+            Ok(())
+        }
+        Some(Err(e)) => {
+            if e.code == codes::PAUSED_FOR_HUMAN || e.outcome == Outcome::Unknown {
+                return Err(TouchErr::Fatal(e));
+            }
+            if let Err(p) = ctx.session.check_pause() {
+                return Err(TouchErr::Fatal(p));
+            }
+            Err(TouchErr::CheckFail(e.message))
+        }
+        None => {
+            ctx.session.close_input().await;
+            let f = ctx
+                .session
+                .check_pause()
+                .err()
+                .unwrap_or_else(|| Fail::unknown(codes::TIMEOUT, "no answer within 15 s"));
+            Err(TouchErr::Fatal(f.after_input()))
+        }
     }
 }
 
 /// Scroll Settings down and back; one more try the other way first.
-pub(super) async fn touch_test(ctx: &mut Ctx, before: &Screen, ko: bool) -> Check {
+pub(super) async fn touch_test(ctx: &mut Ctx, before: &Screen, ko: bool) -> Res<Check> {
     let fail_action = pick(
         ko,
         "설정 → 개발자 → 'UI 자동화 활성화'를 켠 뒤 다시 시도하세요. 계속 실패하면 폰을 재시동하세요.",
         "Switch on Settings → Developer → Enable UI Automation, then give it another try. If that still fails, restart the phone.",
     );
     let fail = |d: String| Check::new("touch_input", true, Status::Fail).detail(d).action(fail_action.clone());
+    let before_inputs = ctx.session.inputs();
     let start = before.signature();
     let run = async {
         scroll(ctx, "down").await?;
@@ -176,11 +262,12 @@ pub(super) async fn touch_test(ctx: &mut Ctx, before: &Screen, ko: bool) -> Chec
         if up != start || fresh_signature(ctx).await? != up {
             return Ok(Some("the first drag did not move the screen; the second did"));
         }
-        Err("the drags were sent but the screen did not move".to_string())
+        Err(TouchErr::CheckFail("the drags were sent but the screen did not move".to_string()))
     };
     match run.await {
-        Ok(None) => Check::new("touch_input", true, Status::Ok),
-        Ok(Some(d)) => Check::new("touch_input", true, Status::Ok).detail(d),
-        Err(e) => fail(e),
+        Ok(None) => Ok(Check::new("touch_input", true, Status::Ok)),
+        Ok(Some(d)) => Ok(Check::new("touch_input", true, Status::Ok).detail(d)),
+        Err(TouchErr::CheckFail(e)) => Ok(fail(e)),
+        Err(TouchErr::Fatal(e)) => ctx.session.settle(before_inputs, Err(e)),
     }
 }

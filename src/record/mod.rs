@@ -314,7 +314,7 @@ impl Slot {
         let s = start::start(phone, &target, display, self.limits).await.map_err(with_prev)?;
         let (tx, rx) = mpsc::channel(4);
         let started = Instant::now();
-        let deadline = started + task::max_duration(max_secs);
+        let deadline = s.file_start + task::max_duration(max_secs);
         let stats = s.rec.stats();
         let session_id = s.feed.session_id.clone();
         let handle = tokio::spawn(task::run(s.rec, s.asm, s.feed.rx, rx, deadline, max_secs, s.early_end));

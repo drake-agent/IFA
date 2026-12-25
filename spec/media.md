@@ -481,7 +481,8 @@ hint: wait a moment and retry. `ifa read` alone goes on with a warning (see `acc
     that forms no frame still counts; a recording ended this way has `duration_s` measured to the last datagram.
 23. A recording checked against a longest length it has already reached ends with
     `the recording reached its longest length, <N> s (record_max_secs)` (N = the limit in whole seconds; a configured
-    0 is raised to 1), and its file exists.
+    0 is raised to 1), and its file exists. The length counts from the first keyframe's arrival, so a slow start does
+    not make the file longer than the limit.
 24. Slot: `stop` when idle → `no_recording`, still idle; `start` while recording → `recording_running` with `path`;
     after `stop` → `state: stopped`, no `warning` without loss, file exists; `status` keeps the last report; a new
     start is allowed.

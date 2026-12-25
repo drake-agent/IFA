@@ -1,19 +1,41 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createAppApiServer } from '../lib/http.mjs';
+import { heldRunner } from './held-runner.mjs';
 
 const TEST_TOKEN = 'test-api-token';
 const TEST_CONFIRM_TOKEN = 'test-confirm-token';
 
+function tempState(t) {
+  const stateDir = mkdtempSync(join(tmpdir(), 'ifa-server-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  return stateDir;
+}
+
 async function startTestServer(options = {}) {
-  const ctx = createAppApiServer({ apiToken: TEST_TOKEN, confirmToken: TEST_CONFIRM_TOKEN, aiFallback: null, ...options });
+  const ownStateDir = options.fleetOptions?.stateDir ? null : mkdtempSync(join(tmpdir(), 'ifa-server-'));
+  const fleetOptions = ownStateDir ? { stateDir: ownStateDir, ...options.fleetOptions } : options.fleetOptions;
+  const ctx = createAppApiServer({
+    apiToken: TEST_TOKEN,
+    confirmToken: TEST_CONFIRM_TOKEN,
+    aiFallback: null,
+    ...options,
+    fleetOptions,
+  });
   await new Promise((resolve) => ctx.server.listen(0, '127.0.0.1', resolve));
   const { port } = ctx.server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
   return {
     ...ctx,
     baseUrl,
-    close: () => new Promise((resolve) => ctx.server.close(resolve)),
+    close: () => new Promise((resolve) => ctx.server.close(() => {
+      ctx.fleet.close();
+      if (ownStateDir) rmSync(ownStateDir, { recursive: true, force: true });
+      resolve();
+    })),
   };
 }
 
@@ -179,6 +201,77 @@ test('KakaoTalk 2-step send enforces separate confirm token, explicit approval, 
   }
 });
 
+test('HTTP preserves uncertain input and the pause across restart without AI fallback', async (t) => {
+  let calls = 0;
+  let observations = 0;
+  const options = {
+    fleetOptions: { stateDir: tempState(t) },
+    runner: { async runRecipe() {
+      if (++calls > 1) return { ok: true, outputs: {} };
+      return {
+        ok: false, exitCode: 2, outcome: 'unknown', failed_call: { cmd: 'type' },
+        error: { code: 'script_failed', message: 'Typing failed' },
+      };
+    } },
+    aiFallback: async () => { observations++; return { ok: true, answer: {} }; },
+  };
+  let srv = await startTestServer(options);
+  t.after(() => srv.close());
+  const search = () => postJson(srv.baseUrl + '/v1/apps/coupang/search', { query: 'soap', udid: 'phone-a' });
+  const result = await search();
+  assert.equal(result.status, 502);
+  assert.equal(result.body.error.outcome, 'unknown');
+  assert.equal(result.body.path, 'recipe');
+  assert.equal(observations, 0);
+  assert.equal((await search()).body.error.code, 'paused_for_human');
+  await srv.close();
+  srv = await startTestServer(options);
+  assert.equal((await search()).body.error.code, 'paused_for_human');
+  assert.equal(calls, 1);
+  await postJson(srv.baseUrl + '/v1/devices/phone-a/resume', {});
+  assert.equal((await search()).status, 200);
+  assert.equal(calls, 2);
+});
+
+test('HTTP distinguishes unknown input from launch and read-only scrolling', async (t) => {
+  let failure;
+  const srv = await startTestServer({
+    fleetOptions: { stateDir: tempState(t) },
+    runner: { async runRecipe() {
+      return { ok: false, outcome: 'unknown', exitCode: 2, error: { code: 'script_failed' }, ...failure };
+    } },
+    aiFallback: async () => ({ ok: true, answer: {} }),
+  });
+  t.after(() => srv.close());
+  for (const [path, fields, pause] of [
+    ['coupang/search', { inputs_sent: 1, failed_call: { cmd: 'launch' } }, false],
+    ['coupang/search', { inputs_sent: 1, failed_call: { cmd: 'launch', outcome: 'unknown' }, reason: { code: 'launch_not_verified' } }, true],
+    ['coupang/search', { inputs_sent: 1 }, false],
+    ['coupang/search', { inputs_sent: 1, failed_call: { cmd: 'tap', outcome: 'not_sent' } }, false],
+    ['coupang/search', { inputs_sent: 4, failed_call: { cmd: 'scroll', outcome: 'unknown' } }, true],
+    ['coupang/orders', { inputs_sent: 1, failed_call: { cmd: 'tap', outcome: 'not_sent' } }, false],
+    ['toss/accounts', { inputs_sent: 1, failed_call: { cmd: 'scroll', outcome: 'not_sent' } }, false],
+    ['toss/accounts', { inputs_sent: 3, failed_call: { cmd: 'scroll' } }, true],
+    ['coupang/search', {}, true],
+    ['coupang/product-details', { inputs_sent: 3 }, true],
+    ['coupang/search', { failed_call: { cmd: 'key' } }, true],
+    ['kakao/read', { failed_call: { cmd: 'tap' } }, true],
+  ]) {
+    failure = fields;
+    const result = await postJson(srv.baseUrl + '/v1/apps/' + path, { query: 'soap', room: 'Room A' });
+    assert.equal(result.body.path, pause ? 'recipe' : 'ai');
+    assert.equal(srv.pauseController.status().paused, pause);
+    if (pause) {
+      assert.equal(srv.pauseController.snapshot().default.persistent, true);
+      srv.pauseController.resume();
+    }
+  }
+  failure = { inputs_sent: 1, failed_call: { cmd: 'tap', outcome: 'not_sent' }, error: { code: 'guarded_action' } };
+  const guarded = await postJson(srv.baseUrl + '/v1/apps/toss/accounts', {});
+  assert.equal(guarded.status, 409);
+  assert.equal(srv.pauseController.status().paused, false);
+});
+
 test('read-only AI fallback recovers from real IFA outcome=unknown script_failed, and /ask blocks send/reply & bad schema', async () => {
   const runner = {
     async runRecipe() {
@@ -226,7 +319,7 @@ test('read-only AI fallback recovers from real IFA outcome=unknown script_failed
   }
 });
 
-test('KakaoTalk /confirm leaves the confirmation in state unknown when kakao-send-confirm outcome is unknown', async () => {
+test('KakaoTalk /confirm leaves the confirmation in state unknown when kakao-send-confirm outcome is unknown', async (t) => {
   const runner = {
     async runRecipe(recipe, args) {
       if (recipe === 'kakao-send-prepare') {
@@ -238,7 +331,7 @@ test('KakaoTalk /confirm leaves the confirmation in state unknown when kakao-sen
       throw new Error(`Unexpected recipe ${recipe}`);
     },
   };
-  const srv = await startTestServer({ runner });
+  const srv = await startTestServer({ runner, fleetOptions: { stateDir: tempState(t) } });
   const humanAuth = { 'x-confirm-token': TEST_CONFIRM_TOKEN };
   try {
     const prep = await postJson(`${srv.baseUrl}/v1/apps/kakao/send`, { room: '엄마', message: '도착했어요' });
@@ -295,4 +388,92 @@ test('HTTP rejection defers cleanup while paused and /cancel shares its terminal
   } finally {
     await srv.close();
   }
+});
+
+for (const udid of ['phone-a', undefined]) {
+  test(`HTTP unverified send pauses ${udid || 'every phone'} for waiting, later and post-restart input`, async (t) => {
+    // Real case: the owner approves a send whose recipe ends without delivery evidence while an agent keeps sending input.
+    const stateDir = mkdtempSync(join(tmpdir(), 'ifa-server-'));
+    const previous = process.env.IFA_FLEET_STATE_DIR;
+    process.env.IFA_FLEET_STATE_DIR = stateDir; // The fake ifa keeps its log and gate there.
+    const ifa = heldRunner(stateDir);
+    const options = { ifa: { bin: ifa.bin }, fleetOptions: { stateDir, enforceProcessLock: true } };
+    let srv = await startTestServer(options);
+    t.after(async () => {
+      ifa.release();
+      await srv.close();
+      if (previous === undefined) delete process.env.IFA_FLEET_STATE_DIR;
+      else process.env.IFA_FLEET_STATE_DIR = previous;
+      rmSync(stateDir, { recursive: true, force: true });
+    });
+    const post = (path, body) => postJson(srv.baseUrl + path, body, { 'x-confirm-token': TEST_CONFIRM_TOKEN });
+    const scroll = (phone, extra) => post('/v1/som/scroll', { udid: phone, observeAfter: false, ...extra });
+    const letter = { udid, room: 'Room A', message: 'hello' };
+
+    const { body: { confirmation } } = await post('/v1/apps/kakao/send', { ...letter, stage: 'preview_only' });
+    const sending = post(`/v1/apps/kakao/confirmations/${confirmation.confirmationId}/confirm`, {
+      approve: true, expectedRoom: letter.room, expectedMessage: letter.message,
+    });
+    await ifa.waitForStart();
+    const waiting = await scroll(udid, { waitMs: 0 });
+    assert.equal(waiting.body.state, 'queued');
+    ifa.release();
+
+    const sent = await sending;
+    assert.equal(sent.body.confirmation.state, 'unknown');
+    assert.equal(sent.body.error.outcome, 'unknown');
+    assert.equal((await post('/v1/apps/kakao/send', letter)).body.error?.code, 'paused_for_human');
+    assert.equal(srv.queue.getCall(waiting.body.callId).error?.code, 'paused_for_human');
+    assert.equal(ifa.calls().length, 1);
+
+    const other = await scroll('phone-b');
+    assert.equal(other.body.error?.code, udid ? undefined : 'paused_for_human');
+    const before = ifa.calls().length;
+    assert.equal(before, udid ? 2 : 1);
+
+    await srv.close();
+    srv = await startTestServer(options);
+    assert.equal((await scroll(udid)).body.error?.code, 'paused_for_human');
+    assert.equal(ifa.calls().length, before);
+    assert.equal((await post(`/v1/devices/${udid || 'default'}/resume`, {})).body.wasPaused, true);
+    assert.equal((await scroll(udid)).body.state, 'succeeded');
+    assert.equal(ifa.calls().length, before + 1);
+  });
+}
+
+test('HTTP input continues after a not_sent send, a not_sent typing run and a verified send', async (t) => {
+  // Real case: ifa cannot reach the phone and says nothing was sent, then the owner simply tries again.
+  const failure = { ok: false, outcome: 'not_sent', error: { code: 'no_device', message: 'phone not connected' } };
+  let sendResult = failure;
+  let scrolls = 0;
+  const srv = await startTestServer({
+    fleetOptions: { stateDir: tempState(t) },
+    runner: {
+      runRecipe: async () => sendResult,
+      typeText: async () => failure,
+      scroll: async () => { scrolls++; return { ok: true, outcome: 'done' }; },
+    },
+  });
+  t.after(() => srv.close());
+  const udid = 'phone-a';
+  const post = (path, body) => postJson(srv.baseUrl + path, body, { 'x-confirm-token': TEST_CONFIRM_TOKEN });
+  const send = async () => {
+    const { body } = await post('/v1/apps/kakao/send', { udid, room: 'Room A', message: 'hello', stage: 'preview_only' });
+    const approval = { approve: true, expectedRoom: 'Room A', expectedMessage: 'hello' };
+    return (await post(`/v1/apps/kakao/confirmations/${body.confirmation.confirmationId}/confirm`, approval)).body;
+  };
+  const inputRuns = async () => {
+    const before = scrolls;
+    assert.equal(srv.pauseController.activePause(udid), null);
+    assert.equal((await post('/v1/som/scroll', { udid, observeAfter: false })).body.state, 'succeeded');
+    assert.equal(scrolls, before + 1);
+  };
+
+  assert.equal((await send()).confirmation.state, 'failed');
+  await inputRuns();
+  assert.equal((await post('/v1/som/type', { udid, text: 'hello' })).body.error.outcome, 'not_sent');
+  await inputRuns();
+  sendResult = { ok: true, outcome: 'done', outputs: { sent: true } };
+  assert.equal((await send()).confirmation.state, 'sent');
+  await inputRuns();
 });

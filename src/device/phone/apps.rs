@@ -116,16 +116,25 @@ fn link_request(
     ])
 }
 
-/// Launch with a link for the app to open; the pid.
-async fn launch_link(tunnel: &Tunnel, request: plist::Dictionary, left: Duration) -> Result<i64, Fail> {
+/// Launch with a link for the app to open; the pid. `check` runs once
+/// connected, right before the request is sent.
+async fn launch_link(
+    tunnel: &Tunnel,
+    request: plist::Dictionary,
+    check: &(dyn Fn() -> crate::reply::Res<()> + Sync),
+) -> Result<i64, Fail> {
+    let started = std::time::Instant::now();
+    let limit = Duration::from_secs(30);
     let connecting = async {
         let stream = tunnel.stream(APP_SERVICE).await.map_err(|e| match e {
             ServiceError::Missing(n) => format!("{n} is not on offer"),
             ServiceError::Connect(e) => format!("{APP_SERVICE}: {e}"),
         })?;
-        within(left, CoreDeviceServiceClient::new(stream)).await
+        within(limit, CoreDeviceServiceClient::new(stream)).await
     };
     let mut service = connecting.await.map_err(|e| Fail::not_sent(crate::codes::LAUNCH_FAILED, e))?;
+    check()?;
+    let left = limit.saturating_sub(started.elapsed());
     let reply = within(left, service.invoke_with_plist("com.apple.coredevice.feature.launchapplication", request))
         .await
         .map_err(launch_failed)?;
@@ -135,8 +144,12 @@ async fn launch_link(tunnel: &Tunnel, request: plist::Dictionary, left: Duration
         .ok_or_else(|| launch_failed("the launch reply names no process".into()))
 }
 
-/// Launch; the pid. Any failure may have reached the phone.
-pub async fn launch(tunnel: &Tunnel, req: &LaunchRequest) -> Result<i64, Fail> {
+/// Launch; the pid. Any failure after `launch_application` starts may have reached the phone.
+pub async fn launch(
+    tunnel: &Tunnel,
+    req: &LaunchRequest,
+    check: &(dyn Fn() -> crate::reply::Res<()> + Sync),
+) -> Result<i64, Fail> {
     let started = std::time::Instant::now();
     let args: Vec<&str> = req.arguments.iter().map(String::as_str).collect();
     let mut env = plist::Dictionary::new();
@@ -145,10 +158,10 @@ pub async fn launch(tunnel: &Tunnel, req: &LaunchRequest) -> Result<i64, Fail> {
     }
     let restart = req.restart;
     if let Some(url) = &req.url {
-        return launch_link(tunnel, link_request(&req.bundle_id, restart, &args, env, url), Duration::from_secs(30))
-            .await;
+        return launch_link(tunnel, link_request(&req.bundle_id, restart, &args, env, url), check).await;
     }
     let mut apps = connect(tunnel).await.map_err(|e| Fail::not_sent(crate::codes::LAUNCH_FAILED, e))?;
+    check()?;
     let left = Duration::from_secs(30).saturating_sub(started.elapsed());
     let fut = apps.launch_application(req.bundle_id.clone(), &args, restart, false, Some(env), None, None);
     match tokio::time::timeout(left, fut).await {

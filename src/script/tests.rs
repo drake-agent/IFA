@@ -80,6 +80,25 @@ async fn kakao_read_uses_the_embedded_room_helpers() {
 }
 
 #[tokio::test]
+async fn toss_accounts_uses_the_embedded_list_reader() {
+    let mut fake = Fake::default()
+        .answer("launch", json!({"ok": true, "outcome": "done", "foreground": true, "pid": 73}))
+        .answer("scroll", json!({"ok": true, "screen_changed": true}))
+        .answer(
+            "read",
+            json!({"ok": true, "elements": [
+                {"label": "통장 A, 1,000원", "frame": {"y": 200}},
+                {"label": "통장 A, 1,000원", "frame": {"y": 280}}
+            ]}),
+        );
+    fake.front = Some((vec![73], vec!["Toss".into()]));
+    let code = include_str!("../../app-api/recipes/toss-accounts.js");
+    let r = go(&mut fake, code, json!({"maxScrolls": 1})).await.unwrap();
+    assert_eq!(r["outputs"]["count"], 2);
+    assert_eq!(fake.names(), ["launch", "wait_for", "read", "scroll", "read"]);
+}
+
+#[tokio::test]
 async fn scripting_t01_outputs_logs_counts() {
     let mut fake = Fake::default();
     let code = "const page = read();\noutput('readable', page.ok);\nlog('seen', { city: args.city });\nreturn { city: args.city };";

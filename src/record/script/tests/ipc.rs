@@ -23,6 +23,7 @@ fn setup(udid: &str, state: &Path, scripts: &Path, fake: &Fake) -> Setup {
         state: state.to_path_buf(),
         drafts: drafts_dir(state),
         scripts: scripts.to_path_buf(),
+        pause_file: None,
         config: Arc::new(Config::default()),
         link: Box::new(move |_, _| fake.link()),
     }
@@ -40,7 +41,7 @@ async fn with_daemon(setup: Setup, body: impl Future<Output = ()>) {
 
 /// One `record_script` request, as the CLI and MCP send it.
 async fn call(ep: &Endpoint, args: Value) -> Value {
-    let opts = Opts { stamp: crate::build::stamp(), spawn: false };
+    let opts = Opts { stamp: crate::build::stamp(), spawn: false, pause_file: None, default_scope: false };
     request_at(ep, "record_script", args, &opts).await.unwrap()
 }
 

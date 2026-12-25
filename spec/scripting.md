@@ -112,7 +112,8 @@ made after the run was stopped fails with `{"ok":false,"outcome":"not_sent","err
   `type`, `key`, `button`, `read_list` — counted when the result is `ok: true` or its outcome is `done` or `unknown`;
   `scroll` and `read_list` are also counted when they fail with any code except `invalid_argument` (they may have
   scrolled before failing). A call cut off by the time limit counts if it is one of these. `read`, `find`, `apps`,
-  `wait_for`, `read_field`, `syslog`, `record` never count.
+  `wait_for`, `read_field`, `syslog`, `record` never count. A `scroll` or `read_list` that reports `scrolls: 0`
+  (without an `unknown` outcome) sent no scroll gesture and does not count either.
 - **Recording.** A `record("start")` that succeeds makes the recording the run's; a later `record("stop")` (whatever
   its result) releases it. If the run ends (returned, threw, stopped or timed out) while it still owns a recording,
   the recording is stopped with reason `the script ended` and its stop report is added to the result as `recording`.

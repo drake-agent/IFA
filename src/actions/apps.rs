@@ -118,6 +118,7 @@ pub async fn launch(ctx: &mut Ctx, args: Value) -> Res<Fields> {
     let began = Instant::now();
     let pid = match tokio::time::timeout(Duration::from_secs(30), ctx.session.launch_app(&req)).await {
         Err(_) => return Err(launch_failed("no answer within 30 s".into())),
+        Ok(Err(f)) if f.code == crate::codes::PAUSED_FOR_HUMAN => return Err(f),
         // Refused by the gate: nothing was sent.
         Ok(Err(f)) if f.outcome == Outcome::NotSent && ask.url.is_some() => return Err(f),
         Ok(Err(f)) => return Err(launch_failed(f.message)),
@@ -125,12 +126,22 @@ pub async fn launch(ctx: &mut Ctx, args: Value) -> Res<Fields> {
     };
     ctx.session.invalidate_readings();
     tokio::time::sleep_until(began + Duration::from_millis(600)).await;
+    if let Err(f) = ctx.session.check_pause() {
+        return Err(f.after_input());
+    }
     let mut foreground = false;
     for i in 0..4 {
         if i > 0 {
             tokio::time::sleep(Duration::from_millis(300)).await;
+            if let Err(f) = ctx.session.check_pause() {
+                return Err(f.after_input());
+            }
         }
-        if let Ok(r) = fresh(ctx, false).await
+        let reading = fresh(ctx, false).await;
+        if let Err(f) = ctx.session.check_pause() {
+            return Err(f.after_input());
+        }
+        if let Ok(r) = reading
             && r.screen.apps.iter().any(|a| a.pid == pid)
         {
             foreground = true;

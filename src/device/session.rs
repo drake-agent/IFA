@@ -10,12 +10,13 @@
 //! gate's `check` first; everything else here reads or manages the phone
 //! and sends no input (`tests/input_gate.rs`).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use super::apps_cache::AppCache;
+use super::pause::PauseWatch;
 use crate::codes;
 use crate::config::Config;
 use crate::model::display::{ActiveDisplay, Canvas, Space};
@@ -52,6 +53,17 @@ pub struct Session {
     apps: AppCache,
     /// `config.rules` compiled; why not, when a selector there fails.
     pub(super) rules: Result<Arc<crate::rules::Rules>, String>,
+    /// Pause state file(s) checked before any input reaches the phone.
+    pub(super) pause: Option<PauseWatch>,
+    /// Pause detected during the current request/run; stays latched until the next run.
+    pause_latched: Arc<Mutex<Option<Fail>>>,
+    /// True while a paste replaced the clipboard and restoration has not finished yet.
+    clipboard_pending: bool,
+    /// Latched true once any clipboard restore in the current request/run failed.
+    clipboard_restore_failed: bool,
+    /// Step/call input count reported by the active batch/script run, synced against `inputs`.
+    run_inputs: u64,
+    run_inputs_synced_at: u64,
 }
 
 /// What a paste left on the clipboard: what it held before and the text put
@@ -74,6 +86,19 @@ pub enum Intent<'a> {
     Launch(&'a LaunchRequest),
 }
 
+fn check_watch(watch: &PauseWatch, latched: &Mutex<Option<Fail>>) -> Res<()> {
+    if let Some(f) = latched.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return Err(f);
+    }
+    match watch.check() {
+        Ok(()) => Ok(()),
+        Err(f) => {
+            *latched.lock().unwrap_or_else(|e| e.into_inner()) = Some(f.clone());
+            Err(f)
+        }
+    }
+}
+
 impl Session {
     /// A session over a link. Nothing is sent to the phone here.
     pub fn new(link: Box<dyn Link>, config: Arc<Config>) -> Session {
@@ -87,6 +112,58 @@ impl Session {
             inputs: 0,
             apps: AppCache::default(),
             rules,
+            pause: None,
+            pause_latched: Arc::new(Mutex::new(None)),
+            clipboard_pending: false,
+            clipboard_restore_failed: false,
+            run_inputs: 0,
+            run_inputs_synced_at: 0,
+        }
+    }
+
+    /// Clear per-request pause latch, clipboard state, and step input count before a new request or run.
+    pub(crate) fn clear_request_state(&mut self) {
+        *self.pause_latched.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.clipboard_pending = false;
+        self.clipboard_restore_failed = false;
+        self.run_inputs = 0;
+        self.run_inputs_synced_at = self.inputs;
+    }
+
+    /// Record the active batch/script's completed input-step count at the current session input count.
+    pub(crate) fn note_run_inputs(&mut self, count: u64) {
+        self.run_inputs = count;
+        self.run_inputs_synced_at = self.inputs;
+    }
+
+    /// Input count for the active request on timeout: completed steps plus at most one in-flight step.
+    pub(crate) fn request_inputs_sent(&self) -> u64 {
+        self.run_inputs + u64::from(self.inputs > self.run_inputs_synced_at)
+    }
+
+    /// Whether a paste in the current request/run left the phone clipboard unrestored.
+    pub(crate) fn clipboard_unrestored(&self) -> bool {
+        self.clipboard_pending || self.clipboard_restore_failed
+    }
+
+    /// Set the human-takeover pause watcher checked before every input.
+    pub fn set_pause(&mut self, pause: Option<PauseWatch>) {
+        self.clear_request_state();
+        let latched = self.pause_latched.clone();
+        let check = pause.clone().map(|watch| {
+            let f: crate::model::link::PauseCheck = Arc::new(move || check_watch(&watch, &latched));
+            f
+        });
+        self.link.set_pause_check(check);
+        self.pause = pause;
+    }
+
+    /// Fail closed with `PAUSED_FOR_HUMAN` if the watched pause state blocks this phone
+    /// (or already latched a pause during this request).
+    pub(crate) fn check_pause(&self) -> Res<()> {
+        match &self.pause {
+            Some(pause) => check_watch(pause, &self.pause_latched),
+            None => Ok(()),
         }
     }
 
@@ -245,7 +322,10 @@ impl Session {
 
     /// Open the input session if needed; how long that took.
     pub async fn ensure_input(&mut self) -> Res<Duration> {
-        self.link.ensure_input().await
+        self.check_pause()?;
+        let took = self.link.ensure_input().await?;
+        self.check_pause()?;
+        Ok(took)
     }
 
     pub async fn close_input(&mut self) {
@@ -272,20 +352,17 @@ impl Session {
         if self.inputs == before { result } else { result.map_err(Fail::after_input) }
     }
 
-    /// Count an input by how sending it ended.
-    fn count<T>(&mut self, sent: Res<T>) -> Res<T> {
-        if !matches!(&sent, Err(f) if f.outcome == Outcome::NotSent) {
-            self.inputs += 1;
-        }
-        sent
-    }
-
     /// Send a gesture as it is. Only `press` in the gate calls this, after
     /// its check.
     pub(super) async fn send_gesture(&mut self, gesture: Gesture) -> Res<()> {
+        self.check_pause()?;
+        self.inputs += 1;
         let sent = self.link.send_gesture(&gesture).await;
+        if matches!(&sent, Err(f) if f.outcome == Outcome::NotSent) {
+            self.inputs -= 1;
+        }
         self.invalidate_readings();
-        self.count(sent)
+        sent
     }
 
     /// Keys on a temporary keyboard, judged on `reading` (`submit` when
@@ -300,15 +377,36 @@ impl Session {
     ) -> Res<()> {
         self.check(Intent::Typing { reading, submit }).await?;
         self.link.ensure_input().await?;
+        self.check_pause()?;
         if let Err(f) = self.link.keyboard_attach().await {
+            if f.code == codes::PAUSED_FOR_HUMAN {
+                return Err(f);
+            }
             return Err(Fail::not_sent(codes::KEYBOARD_FAILED, f.message));
         }
-        let pressed = self.link.keyboard_press(keys).await;
-        self.inputs += 1;
+        if let Err(f) = self.check_pause() {
+            let _ = self.link.keyboard_detach().await;
+            return Err(f);
+        }
+        let pressed = {
+            self.inputs += 1;
+            let r = self.link.keyboard_press(keys).await;
+            if matches!(&r, Err(f) if f.code == codes::PAUSED_FOR_HUMAN && f.outcome == Outcome::NotSent) {
+                self.inputs -= 1;
+            }
+            r
+        };
+        let paused_not_sent =
+            matches!(&pressed, Err(f) if f.code == codes::PAUSED_FOR_HUMAN && f.outcome == Outcome::NotSent);
         let detached = self.link.keyboard_detach().await;
         self.invalidate_readings();
         if let Err(f) = pressed {
-            self.link.close_input().await;
+            if !paused_not_sent {
+                self.link.close_input().await;
+            }
+            if f.code == codes::PAUSED_FOR_HUMAN {
+                return Err(f);
+            }
             return Err(Fail::unknown(codes::INPUT_FAILED, f.message).hint(sent_hint()));
         }
         if detached.is_err() {
@@ -337,20 +435,70 @@ impl Session {
         let clear_only = text.is_empty();
         self.link.ensure_input().await?;
         let saved = if clear_only { Clip::Empty } else { self.link.clipboard_peek().await };
+        self.check_pause()?;
         if let Err(f) = self.link.keyboard_attach().await {
+            if f.code == codes::PAUSED_FOR_HUMAN {
+                return Err(f);
+            }
             return Err(Fail::not_sent(codes::KEYBOARD_FAILED, f.message));
         }
-        if !clear_only && let Err(f) = self.link.clipboard_set(&Clip::Text(text.to_string())).await {
+        if let Err(f) = self.check_pause() {
             let _ = self.link.keyboard_detach().await;
-            return Err(Fail::not_sent(codes::CLIPBOARD_FAILED, f.message));
+            return Err(f);
+        }
+        if !clear_only {
+            self.inputs += 1;
+            self.clipboard_pending = true;
+            if let Err(f) = self.link.clipboard_set(&Clip::Text(text.to_string())).await {
+                if f.outcome == Outcome::NotSent {
+                    self.inputs -= 1;
+                    self.clipboard_pending = false;
+                }
+                let _ = self.link.keyboard_detach().await;
+                if f.code == codes::PAUSED_FOR_HUMAN {
+                    return Err(f);
+                }
+                if f.outcome != Outcome::NotSent {
+                    let pasted = Pasted { saved, typed: Some(text.to_string()) };
+                    let (restored, _) = self.restore_clipboard(pasted).await;
+                    if let Err(pf) = self.check_pause() {
+                        return Err(pf.after_input().with("clipboard_restored", restored));
+                    }
+                    return Err(Fail::unknown(codes::CLIPBOARD_FAILED, f.message).with("clipboard_restored", restored));
+                }
+                return Err(Fail::not_sent(codes::CLIPBOARD_FAILED, f.message));
+            }
         }
         let pasted = Pasted { saved, typed: (!clear_only).then(|| text.to_string()) };
+        if let Err(f) = self.check_pause() {
+            let _ = self.link.keyboard_detach().await;
+            // Never perform a non-atomic clipboard write while paused for human control.
+            if !clear_only {
+                return Err(f.after_input().with("clipboard_restored", false));
+            }
+            return Err(f.with("clipboard_restored", true));
+        }
+        if clear_only {
+            self.inputs += 1;
+        }
         let pressed = self.link.keyboard_press(keys).await;
-        self.inputs += 1;
+        let paused_not_sent =
+            matches!(&pressed, Err(f) if f.code == codes::PAUSED_FOR_HUMAN && f.outcome == Outcome::NotSent);
+        if clear_only && paused_not_sent {
+            self.inputs -= 1;
+        }
         if let Err(f) = pressed {
             let _ = self.link.keyboard_detach().await;
-            self.link.close_input().await;
+            if !paused_not_sent {
+                self.link.close_input().await;
+            }
             self.invalidate_readings();
+            if f.code == codes::PAUSED_FOR_HUMAN {
+                if paused_not_sent && !clear_only {
+                    return Err(f.after_input().with("clipboard_restored", false));
+                }
+                return Err(f.with("clipboard_restored", clear_only));
+            }
             let (restored, _) = self.restore_clipboard(pasted).await;
             return Err(Fail::unknown(codes::INPUT_FAILED, f.message)
                 .hint(sent_hint())
@@ -364,30 +512,45 @@ impl Session {
     /// `(restored, app_content_lost)`. Something copied in an app cannot be
     /// read, so it is not put back; the typed text is cleared instead.
     pub async fn restore_clipboard(&mut self, pasted: Pasted) -> (bool, bool) {
-        let Some(typed) = pasted.typed else { return (true, false) };
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        let link = &mut self.link;
-        if link.clipboard_peek().await != Clip::Text(typed) {
-            // The user copied something meanwhile: leave it.
+        let Some(typed) = pasted.typed else {
+            return (true, false);
+        };
+        if self.check_pause().is_err() {
+            self.clipboard_pending = false;
+            self.clipboard_restore_failed = true;
             return (false, false);
         }
-        match pasted.saved {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if self.check_pause().is_err() {
+            self.clipboard_pending = false;
+            self.clipboard_restore_failed = true;
+            return (false, false);
+        }
+        let link = &mut self.link;
+        let (restored, lost) = match pasted.saved {
             Clip::Text(s) => {
-                let ok = link.clipboard_set(&Clip::Text(s.clone())).await.is_ok()
-                    && link.clipboard_peek().await == Clip::Text(s);
+                let wrote = link.clipboard_restore_if(&typed, &Clip::Text(s.clone())).await.unwrap_or(false);
+                let ok = wrote && link.clipboard_peek().await == Clip::Text(s);
                 (ok, false)
             }
             saved @ Clip::Image { .. } => {
-                let ok = link.clipboard_set(&saved).await.is_ok()
-                    && matches!(link.clipboard_peek().await, Clip::Image { .. });
+                let wrote = link.clipboard_restore_if(&typed, &saved).await.unwrap_or(false);
+                let ok = wrote && matches!(link.clipboard_peek().await, Clip::Image { .. });
                 (ok, false)
             }
-            Clip::Empty => (link.clipboard_set(&Clip::Text(String::new())).await.is_ok(), false),
-            Clip::AppContent | Clip::Unknown => {
-                let _ = link.clipboard_set(&Clip::Text(String::new())).await;
-                (false, true)
+            Clip::Empty => {
+                (link.clipboard_restore_if(&typed, &Clip::Text(String::new())).await.unwrap_or(false), false)
             }
+            Clip::AppContent | Clip::Unknown => {
+                let wrote = link.clipboard_restore_if(&typed, &Clip::Text(String::new())).await.unwrap_or(false);
+                (false, wrote)
+            }
+        };
+        self.clipboard_pending = false;
+        if !restored {
+            self.clipboard_restore_failed = true;
         }
+        (restored, lost)
     }
 
     /// Return on the keyboard a paste left attached, judged on `reading`.
@@ -395,10 +558,24 @@ impl Session {
     /// (`unknown` `input_failed` with `sent_hint`).
     pub async fn press_return(&mut self, reading: &Reading, sent_hint: fn() -> String) -> Res<Res<()>> {
         self.check(Intent::Submit { reading }).await?;
-        let pressed = self.link.keyboard_press(&[KeyCombo::plain(0x28)]).await;
+        self.check_pause()?;
         self.inputs += 1;
+        let pressed = self.link.keyboard_press(&[KeyCombo::plain(0x28)]).await;
+        let paused_not_sent =
+            matches!(&pressed, Err(f) if f.code == codes::PAUSED_FOR_HUMAN && f.outcome == Outcome::NotSent);
+        if paused_not_sent {
+            self.inputs -= 1;
+        }
         match pressed {
             Ok(()) => Ok(Ok(())),
+            Err(e) if e.code == codes::PAUSED_FOR_HUMAN => {
+                if !paused_not_sent {
+                    self.link.close_input().await;
+                    Ok(Err(e))
+                } else {
+                    Err(e)
+                }
+            }
             Err(e) => {
                 self.link.close_input().await;
                 Ok(Err(Fail::unknown(codes::INPUT_FAILED, e.message).hint(sent_hint())))
@@ -409,8 +586,13 @@ impl Session {
     /// Bring an app to the front; its pid. A failure is the link's own.
     pub async fn launch_app(&mut self, req: &LaunchRequest) -> Res<i64> {
         self.check(Intent::Launch(req)).await?;
+        self.check_pause()?;
+        self.inputs += 1;
         let launched = self.link.launch(req).await;
-        self.count(launched)
+        if matches!(&launched, Err(f) if f.outcome == Outcome::NotSent) {
+            self.inputs -= 1;
+        }
+        launched
     }
 
     // ---- media and logs ----

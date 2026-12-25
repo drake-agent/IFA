@@ -13,8 +13,7 @@ launch(app, { restart: args.restart === true || args.restart === 'true' });
 sleep(700);
 
 if (query) {
-  coupang.focusSearch();
-  type(query, { clear: true, submit: true });
+  coupang.typeQuery(query, { submit: true });
   sleep(1500);
 }
 

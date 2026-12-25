@@ -44,9 +44,8 @@ if (!tryTap(/^(마이쿠팡|마이페이지|My 쿠팡)$/)) {
 tryTap(/^(주문목록|주문 내역|주문·배송)$/);
 
 const orders = [];
-const seen = new Set();
+const newOrders = createListReader(0);
 let scrolls = 0;
-let currentDate = null;
 
 for (;;) {
   const cur = read();
@@ -54,27 +53,29 @@ for (;;) {
     .filter((e) => e.on_screen !== false && e.frame && typeof e.label === 'string' && e.label.trim() !== '')
     .sort((a, b) => a.frame.y - b.frame.y || a.frame.x - b.frame.x);
 
+  const rows = [];
+  let pageDate = null;
   for (const el of els) {
-    if (orders.length >= limit) break;
+    if (el.role === 'tab') continue; // A bottom tab can include a price unrelated to the orders.
     const text = el.label.trim();
     const dm = text.match(DATE_RE);
-    if (dm) currentDate = dm[0].replace(/\s+/g, '');
-
-    if (PRICE_RE.test(text) || STATUS_RE.test(text)) {
-      if (/^(주문목록|주문 내역|배송조회|리뷰 작성|장바구니 담기)$/.test(text)) continue;
-      if (seen.has(text)) continue;
-      seen.add(text);
-      const pm = text.match(PRICE_RE);
-      const sm = text.match(STATUS_RE);
-      orders.push({
-        date: dm ? dm[0].replace(/\s+/g, '') : currentDate,
+    if (dm) pageDate = dm[0].replace(/\s+/g, '');
+    const pm = text.match(PRICE_RE);
+    const sm = text.match(STATUS_RE);
+    if (!pm && !sm) continue;
+    rows.push({
+      y: el.frame.y,
+      h: el.frame.h,
+      item: {
+        date: pageDate,
         status: sm ? sm[1] : null,
         price: pm ? Number(pm[1].replace(/,/g, '')) : null,
         priceText: pm ? `${pm[1]}원` : null,
         rawLabel: text,
-      });
-    }
+      },
+    });
   }
+  orders.push(...newOrders(rows, screenSize(cur).height, pageDate).slice(0, limit - orders.length));
 
   if (orders.length >= limit || scrolls >= maxScrolls) break;
   const moved = scroll('down');

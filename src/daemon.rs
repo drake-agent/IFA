@@ -21,6 +21,7 @@ use tokio::sync::Notify;
 use crate::client::{Conn, Endpoint};
 use crate::config::Config;
 use crate::ctx::Ctx;
+use crate::device::pause::PauseWatch;
 use crate::i18n::t;
 use crate::log;
 use crate::registry::Run;
@@ -90,6 +91,14 @@ struct State {
     /// Script recordings recovered at start, told by the first
     /// `record_script` call.
     recovered: Vec<crate::record::script::Recovered>,
+    /// Extra pause file passed by the active client request, if any.
+    request_pause: Option<PathBuf>,
+    /// True when the active request originated from an unnamed default-scoped call.
+    request_default_scope: bool,
+    /// In-memory hold after an `unknown` input outcome until a watched pause file changes.
+    unknown_hold: Option<crate::device::pause::UnknownHold>,
+    /// Daemon-private hold file refreshed immediately before every input in this request.
+    in_flight_hold: Option<PathBuf>,
 }
 
 /// Makes the phone link of a daemon's context.
@@ -104,6 +113,8 @@ pub(crate) struct Setup {
     pub drafts: PathBuf,
     /// Where `record_script` publishes.
     pub scripts: PathBuf,
+    /// Fleet pause state file checked before every input, if configured.
+    pub pause_file: Option<PathBuf>,
     pub config: Arc<Config>,
     pub link: LinkMaker,
 }
@@ -116,6 +127,7 @@ struct Daemon {
     ep: Endpoint,
     drafts: PathBuf,
     scripts: PathBuf,
+    pause_file: Option<PathBuf>,
     link: LinkMaker,
     /// The session state; taking it is what the watchdog watches.
     session: Watched,
@@ -146,7 +158,10 @@ struct Daemon {
 }
 
 impl Daemon {
-    fn new(udid: &str, stamp: String, config: Arc<Config>, ep: Endpoint, state: State) -> Daemon {
+    fn new(udid: &str, stamp: String, config: Arc<Config>, ep: Endpoint, mut state: State) -> Daemon {
+        if state.unknown_hold.is_none() {
+            state.unknown_hold = crate::device::pause::UnknownHold::load(&unknown_hold_path(&ep));
+        }
         Daemon {
             udid: udid.to_string(),
             stamp,
@@ -155,6 +170,7 @@ impl Daemon {
             ep,
             drafts: crate::paths::record_script_dir(),
             scripts: crate::paths::scripts_dir(),
+            pause_file: None,
             link: Box::new(real_link),
             session: Watched::new(state),
             last: std::sync::Mutex::new(Instant::now()),
@@ -252,6 +268,11 @@ fn watchdog(daemon: std::sync::Weak<Daemon>) {
         let Some(d) = daemon.upgrade() else { return };
         let Some(r) = d.overdue() else { continue };
         let secs = (r.budget + d.extra).as_secs();
+        if r.may_send_input && !r.pause_files.is_empty() {
+            let reason = format!("daemon_timeout after {secs} s: inspect the screen before resuming");
+            let _ = crate::device::pause::UnknownHold::snapshot(&d.udid, &r.pause_files, reason, r.default_scope)
+                .save(&unknown_hold_path(&d.ep));
+        }
         d.cleanup_files();
         if let Some(back) = r.back.as_ref().filter(|b| b.claim()) {
             let f = Fail::unknown(
@@ -291,6 +312,10 @@ struct Request {
     cmd: String,
     #[serde(default)]
     args: Value,
+    #[serde(default)]
+    pause_file: Option<PathBuf>,
+    #[serde(default)]
+    default_scope: bool,
 }
 
 async fn run(udid: &str) -> Result<(), String> {
@@ -310,6 +335,7 @@ async fn run(udid: &str) -> Result<(), String> {
         state,
         drafts: crate::paths::record_script_dir(),
         scripts: crate::paths::scripts_dir(),
+        pause_file: Some(crate::paths::fleet_state_file()),
         config,
         link: Box::new(real_link),
     })
@@ -318,7 +344,7 @@ async fn run(udid: &str) -> Result<(), String> {
 
 /// Serve one phone until the daemon is stopped or idle.
 pub(crate) async fn serve_phone(setup: Setup) -> Result<(), String> {
-    let Setup { udid, state: dir, drafts, scripts, config, link } = setup;
+    let Setup { udid, state: dir, drafts, scripts, pause_file, config, link } = setup;
     let udid = udid.as_str();
     // A rule whose selector does not parse stops the daemon as a bad file does.
     crate::rules::Rules::compile(&config.rules).map_err(|e| format!("{}: {e}", Config::path().display()))?;
@@ -340,8 +366,21 @@ pub(crate) async fn serve_phone(setup: Setup) -> Result<(), String> {
     // any command is taken (scripting.md §1.7).
     let recovered = crate::record::script::recover(udid, &drafts, &scripts);
 
-    let mut daemon = Daemon::new(udid, stamp, config, ep, State { ctx: None, recovered });
-    (daemon.drafts, daemon.scripts, daemon.link) = (drafts, scripts, link);
+    let mut daemon = Daemon::new(
+        udid,
+        stamp,
+        config,
+        ep,
+        State {
+            ctx: None,
+            recovered,
+            request_pause: None,
+            request_default_scope: false,
+            unknown_hold: None,
+            in_flight_hold: None,
+        },
+    );
+    (daemon.drafts, daemon.scripts, daemon.pause_file, daemon.link) = (drafts, scripts, pause_file, link);
     let daemon = Arc::new(daemon);
     start_watchdog(&daemon);
 
@@ -554,9 +593,84 @@ async fn serve(daemon: Arc<Daemon>, conn: Conn, back: Option<Arc<Back>>) {
     }
     let Some(mut state) = take_turn(&daemon, &mut conn, budget, back.clone()).await else { return };
     daemon.touch();
+    let hold_path = unknown_hold_path(&daemon.ep);
+    if state.unknown_hold.as_ref().is_some_and(|h| !h.is_active()) {
+        state.unknown_hold = None;
+        let _ = std::fs::remove_file(&hold_path);
+    }
+    let sends_input = crate::registry::command_sends_input(command.name, &req.args);
+    let may_send = sends_input
+        || matches!(command.run, Run::Batch | Run::Script)
+        || command.name == "dnd"
+        || command.name == "doctor";
+    state.request_pause = req.pause_file;
+    state.request_default_scope = req.default_scope;
+    state.in_flight_hold = may_send.then(|| hold_path.clone());
+    let active_pause = pause_watch(
+        &daemon,
+        state.request_pause.as_ref(),
+        state.unknown_hold.as_ref(),
+        state.in_flight_hold.as_ref(),
+        state.request_default_scope,
+    );
+    if let Some(ctx) = state.ctx.as_mut() {
+        ctx.session.set_pause(active_pause.clone());
+    }
     let deadline = tokio::time::Instant::now() + budget;
-    let result =
-        tokio::time::timeout_at(deadline, dispatch(&daemon, &mut state, command.run, req.args, deadline)).await;
+    let mut wrote_in_flight_hold = false;
+    if let Some(watch) = &active_pause
+        && !watch.files().is_empty()
+    {
+        state.note_pause(watch.files().to_vec(), may_send, req.default_scope);
+        if may_send && state.unknown_hold.is_none() {
+            let reason =
+                format!("previous `{cmd}` ended abruptly before finishing: inspect the screen before resuming");
+            let mut hold =
+                crate::device::pause::UnknownHold::snapshot(&daemon.udid, watch.files(), reason, req.default_scope);
+            if let Err(err) = hold.save(&hold_path) {
+                state.request_pause = None;
+                state.request_default_scope = false;
+                state.in_flight_hold = None;
+                let default_pause = pause_watch(&daemon, None, state.unknown_hold.as_ref(), None, false);
+                if let Some(ctx) = state.ctx.as_mut() {
+                    ctx.session.set_pause(default_pause);
+                }
+                let fail = Fail::not_sent(
+                    crate::codes::PAUSED_FOR_HUMAN,
+                    format!(
+                        "Device automation is paused for human control: cannot persist daemon unknown-outcome hold ({err}). Resume when ready."
+                    ),
+                );
+                let v = envelope(Err(fail), ms(received));
+                final_reply(&mut conn, back.as_deref(), &v).await;
+                drop(state);
+                daemon.touch();
+                return;
+            }
+            wrote_in_flight_hold = true;
+        }
+    }
+    let result = tokio::time::timeout_at(deadline, dispatch(&daemon, &mut state, command, req.args, deadline)).await;
+    let timed_out_state = if result.is_err() {
+        let inputs_delta = state.ctx.as_ref().map_or(0, |ctx| ctx.session.request_inputs_sent());
+        let clip_unrestored = state.ctx.as_ref().is_some_and(|ctx| ctx.session.clipboard_unrestored());
+        let check_pause = inputs_delta > 0
+            || matches!(command.run, Run::Batch | Run::Script)
+            || sends_input
+            || command.name == "dnd"
+            || command.name == "doctor";
+        let paused = if check_pause {
+            match &state.ctx {
+                Some(ctx) => ctx.session.check_pause().err(),
+                None => active_pause.as_ref().and_then(|w| w.check().err()),
+            }
+        } else {
+            None
+        };
+        Some((paused, inputs_delta, clip_unrestored))
+    } else {
+        None
+    };
     let result = match result {
         Ok(r) => r,
         Err(_) => {
@@ -566,12 +680,63 @@ async fn serve(daemon: Arc<Daemon>, conn: Conn, back: Option<Arc<Back>>) {
                 ctx.session.reset(&msg).await;
                 ctx.after_reset().await;
             }
-            Err(Fail::unknown(crate::codes::TIMEOUT, msg).hint(t(
-                "입력 일부가 이미 폰에 닿았을 수 있습니다. `ifa read`로 화면을 확인하세요.",
-                "Some input may have gone out. Check the screen with `ifa read`.",
-            )))
+            let (paused, inputs_delta, clip_unrestored) = timed_out_state.unwrap();
+            match paused {
+                Some(mut pf) => {
+                    if inputs_delta > 0 {
+                        pf = pf.after_input();
+                    }
+                    let reason = json!({"code": pf.code, "message": pf.message});
+                    pf = pf.with("reason", reason).with("inputs_sent", inputs_delta);
+                    if clip_unrestored {
+                        pf = pf.with("clipboard_restored", false);
+                    }
+                    Err(pf)
+                }
+                None => {
+                    let mut f = Fail::unknown(crate::codes::TIMEOUT, msg).hint(t(
+                        "입력 일부가 이미 폰에 닿았을 수 있습니다. `ifa read`로 화면을 확인하세요.",
+                        "Some input may have gone out. Check the screen with `ifa read`.",
+                    ));
+                    if clip_unrestored {
+                        f = f.with("clipboard_restored", false);
+                    }
+                    Err(f)
+                }
+            }
         }
     };
+    if state.unknown_hold.as_ref().is_some_and(|h| !h.is_active()) {
+        state.unknown_hold = None;
+    }
+    let mut keep_hold = state.unknown_hold.is_some();
+    let sent_any = state.ctx.as_ref().is_some_and(|ctx| ctx.session.request_inputs_sent() > 0)
+        || sends_input
+        || command.name == "dnd"
+        || command.name == "doctor";
+    if let Err(f) = &result
+        && f.outcome == crate::reply::Outcome::Unknown
+        && let Some(watch) = &active_pause
+        && !watch.files().is_empty()
+    {
+        let sent = f.extra.get("inputs_sent").and_then(Value::as_u64).unwrap_or(0) > 0 || sent_any;
+        if sent {
+            let reason =
+                format!("previous `{cmd}` ended with unknown outcome ({}): inspect the screen before resuming", f.code);
+            let mut hold =
+                crate::device::pause::UnknownHold::snapshot(&daemon.udid, watch.files(), reason, req.default_scope);
+            let _ = hold.save(&hold_path);
+            state.unknown_hold = Some(hold);
+            keep_hold = true;
+        }
+    }
+    state.request_pause = None;
+    state.request_default_scope = false;
+    state.in_flight_hold = None;
+    let default_pause = pause_watch(&daemon, None, state.unknown_hold.as_ref(), None, false);
+    if let Some(ctx) = state.ctx.as_mut() {
+        ctx.session.set_pause(default_pause);
+    }
     if let Some(ctx) = state.ctx.as_mut() {
         ctx.session.after_command().await;
         ctx.after_reset().await;
@@ -592,8 +757,31 @@ async fn serve(daemon: Arc<Daemon>, conn: Conn, back: Option<Arc<Back>>) {
         }
     }
     let v = envelope(result, ms(received));
-    // The hold lasts until the reply is written.
-    final_reply(&mut conn, back.as_deref(), &v).await;
+    // Keep the on-disk hold until the final reply is completely flushed to the client.
+    let replied = final_reply(&mut conn, back.as_deref(), &v).await;
+    if wrote_in_flight_hold || may_send {
+        if replied && !keep_hold {
+            let _ = std::fs::remove_file(&hold_path);
+        } else if !replied && state.unknown_hold.is_none() && (sent_any || wrote_in_flight_hold) {
+            if let Some(watch) = &active_pause
+                && !watch.files().is_empty()
+            {
+                let reason = format!(
+                    "previous `{cmd}` lost its client reply before finishing: inspect the screen before resuming"
+                );
+                let mut hold =
+                    crate::device::pause::UnknownHold::snapshot(&daemon.udid, watch.files(), reason, req.default_scope);
+                let _ = hold.save(&hold_path);
+                state.unknown_hold = Some(hold);
+            } else {
+                state.unknown_hold = crate::device::pause::UnknownHold::load(&hold_path);
+            }
+            let updated_pause = pause_watch(&daemon, None, state.unknown_hold.as_ref(), None, false);
+            if let Some(ctx) = state.ctx.as_mut() {
+                ctx.session.set_pause(updated_pause);
+            }
+        }
+    }
     drop(state);
     daemon.touch();
 }
@@ -602,12 +790,42 @@ fn ms(since: Instant) -> u64 {
     since.elapsed().as_millis() as u64
 }
 
+fn unknown_hold_path(ep: &Endpoint) -> PathBuf {
+    ep.pid.with_extension("unknown-hold.json")
+}
+
+fn pause_watch(
+    daemon: &Daemon,
+    request_pause: Option<&PathBuf>,
+    unknown_hold: Option<&crate::device::pause::UnknownHold>,
+    in_flight_hold: Option<&PathBuf>,
+    in_flight_default_scope: bool,
+) -> Option<PauseWatch> {
+    let mut files = Vec::new();
+    if let Some(p) = &daemon.pause_file {
+        files.push(p.clone());
+    }
+    if let Some(p) = request_pause {
+        files.push(p.clone());
+    }
+    (!files.is_empty() || unknown_hold.is_some()).then(|| {
+        PauseWatch::new(&daemon.udid, files)
+            .with_hold(unknown_hold.cloned())
+            .with_in_flight_hold(in_flight_hold.cloned(), in_flight_default_scope)
+    })
+}
+
 /// Make the phone context on first use (the phone is not contacted here).
 fn ctx_of<'a>(daemon: &Daemon, state: &'a mut State) -> &'a mut Ctx {
     let recovered = &mut state.recovered;
+    let request_pause = state.request_pause.as_ref();
+    let request_default_scope = state.request_default_scope;
+    let unknown_hold = state.unknown_hold.as_ref();
+    let in_flight_hold = state.in_flight_hold.as_ref();
     state.ctx.get_or_insert_with(|| {
         let link = (daemon.link)(&daemon.udid, daemon.config.clone());
-        let session = crate::device::session::Session::new(link, daemon.config.clone());
+        let mut session = crate::device::session::Session::new(link, daemon.config.clone());
+        session.set_pause(pause_watch(daemon, request_pause, unknown_hold, in_flight_hold, request_default_scope));
         let mut ctx = Ctx::new(daemon.udid.clone(), daemon.config.clone(), session);
         ctx.script_recorder = crate::record::script::Slot::new(&daemon.udid, daemon.drafts.clone());
         ctx.scripts = daemon.scripts.clone();
@@ -625,12 +843,15 @@ fn real_link(udid: &str, config: Arc<Config>) -> Box<dyn crate::model::link::Lin
 async fn dispatch(
     daemon: &Daemon,
     state: &mut State,
-    run: Run,
+    command: &crate::registry::Command,
     args: Value,
     deadline: tokio::time::Instant,
 ) -> Res<Fields> {
-    match run {
-        Run::Phone(handler) => crate::registry::on_phone(ctx_of(daemon, state), handler, args).await,
+    match command.run {
+        Run::Phone(handler) => {
+            let ctx = ctx_of(daemon, state);
+            crate::registry::on_phone(ctx, command.name, handler, args).await
+        }
         Run::Status => Ok(status(daemon, state).await),
         Run::DropTunnel => {
             let closed = ctx_of(daemon, state).session.debug_drop_tunnel().await;
@@ -642,7 +863,7 @@ async fn dispatch(
         }
         Run::Batch | Run::Script => {
             let mut c = calls::DaemonCalls::new(daemon, state);
-            scenario(run, args, &daemon.config.script, deadline, &mut c).await
+            scenario(command.run, args, &daemon.config.script, deadline, &mut c).await
         }
         // Answered before a command is queued.
         Run::Ping | Run::Shutdown | Run::View => Ok(Fields::new()),

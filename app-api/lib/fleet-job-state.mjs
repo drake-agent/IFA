@@ -7,6 +7,7 @@ export const JOB_TRANSITIONS = Object.freeze([
   { from: 'running', to: 'failed', why: 'step failed' },
   { from: 'running', to: 'paused_stuck', why: 'stuck, paused mid-job or worker exception' },
   { from: 'running', to: 'paused_stuck', why: 'crash recovery on load' },
+  { from: 'running', to: 'queued', why: 'requeued before next step on shutdown' },
   { from: 'paused_stuck', to: 'queued', why: 'resume retry' },
   { from: 'paused_stuck', to: 'queued', why: 'resume skip' },
   { from: 'paused_stuck', to: 'failed', why: 'resume abort' },

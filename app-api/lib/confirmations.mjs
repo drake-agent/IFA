@@ -25,8 +25,8 @@ export const TRANSITIONS = Object.freeze({
  * - Step 2 (`claimForConfirm`) requires explicit `approve === true`, matching `expectedRoom`
  *   and `expectedMessage`, and performs an atomic single-use transition (`pending -> confirming`).
  * - Before executing on the phone queue, `checkValidBeforeSend` re-checks expiry.
- * - If the send call returns `outcome === 'unknown'`, state becomes `unknown` so callers
- *   know to check KakaoTalk rather than blindly retrying.
+ * - If the send call returns `outcome === 'unknown'`, state becomes `unknown` and the phone
+ *   pauses until an explicit resume, so nobody blindly retries before checking KakaoTalk.
  * - Every state change goes through `_to`, which only allows the changes in `TRANSITIONS`.
  */
 export class ConfirmationStore {
@@ -279,8 +279,14 @@ export class ConfirmationStore {
       const meta = { app: 'kakao', action: 'send_cancel', udid: item.udid, waitMs, onPaused };
       item.cleanupCall = queue.enqueue(meta, async (record) => {
         const result = await runKakaoAction(runner, 'cancel', item);
-        if (result.error?.outcome === 'unknown') item.cleanupStatus = 'unknown';
-        else if (result.state === 'succeeded') item.cleanupStatus = 'cleared';
+        if (result.error?.outcome === 'unknown') {
+          item.cleanupStatus = 'unknown';
+          queue.pauseController.pinUnknownOutcome(
+            item.udid,
+            'KakaoTalk draft cleanup could not be verified. Check the phone before resuming.',
+            { preserveReason: result.error?.code === 'paused_for_human' },
+          );
+        } else if (result.state === 'succeeded') item.cleanupStatus = 'cleared';
         else item.cleanupStatus = result.state === 'skipped' ? 'skipped' : 'failed';
         // Keep the terminal result even if the caller only waited for a queued snapshot.
         item.cleanupCall = { ...result, callId: record?.callId };
@@ -328,9 +334,26 @@ export async function confirmAndSend({ store, queue, confirmationId, approval, w
 
     const result = await send(pending);
     const { outcome, ...executed } = result;
-    if (outcomeOf(result) === 'unknown' || (executed.state === 'succeeded' && executed.answer?.sent !== true)) {
-      const error = { code: 'send_unverified', ...executed.error, outcome: 'unknown' };
-      return { ...executed, state: 'failed', error, confirmation: store.markUnknown(confirmationId, error) };
+    try {
+      queue.pauseController.syncFromDisk?.();
+    } catch {
+      // Corrupt disk state already sets an in-memory global pause.
+    }
+    const activePause = executed.state === 'succeeded' ? queue.pauseController.activePause(pending.udid) : null;
+    if (outcomeOf(result) === 'unknown' || activePause || (executed.state === 'succeeded' && executed.answer?.sent !== true)) {
+      const error = activePause
+        ? { code: 'paused_for_human', message: activePause.reason, outcome: 'unknown' }
+        : { code: 'send_unverified', ...executed.error, outcome: 'unknown' };
+      const confirmation = store.markUnknown(confirmationId, error);
+      // Pause inside this turn, so a call already waiting for the phone cannot send again.
+      queue.pauseController.pinUnknownOutcome(
+        pending.udid,
+        'A KakaoTalk send could not be verified. Check the phone before resuming.',
+        { preserveReason: error.code === 'paused_for_human' },
+      );
+      const state = error.code === 'paused_for_human' ? 'needs_user_control' : 'failed';
+      const { answer: _discarded, ...safeExecuted } = executed;
+      return { ...safeExecuted, state, error, confirmation };
     }
     const confirmation = executed.state === 'succeeded'
       ? store.markSent(confirmationId, executed.answer)

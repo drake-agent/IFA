@@ -405,7 +405,7 @@ test('read-only status keeps only jobs updated during the live lock session runn
       updatedAt: new Date(Date.parse(startedAt) - i).toISOString(),
     };
   });
-  writeFileSync(owner.statePath, JSON.stringify({ jobs, activeJobs: { current: 'current', stale: 'stale' } }));
+  writeFileSync(owner.statePath, JSON.stringify({ jobs, activeJobs: { current: 'current', stale: 'stale' }, paused: {} }));
   const before = fleetSnapshot(stateDir);
   const reader = new FleetManager({ stateDir, autoStartWorkers: false });
   assert.equal(reader.getJob('current').state, 'running');
@@ -669,6 +669,31 @@ test('retry after end-of-session network failure does NOT re-execute already-suc
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('a pause during the verify retry delay holds the job before another search', async (t) => {
+  const stateDir = makeTempDir();
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const device = 'phone-a';
+  let calls = 0;
+  const fleet = new FleetManager({
+    stateDir,
+    runner: { async runRecipe() {
+      if (++calls === 1) setTimeout(() => fleet.pauseDevice(device), 0);
+      return { ok: true, outputs: { verified: calls > 1 } };
+    } },
+  });
+  const verify = { kind: 'verify', recipe: 'coupang-search', args: { query: 'soap' }, retries: 1, delayMs: 20 };
+  const { jobId } = fleet.enqueue({ device, workflow: { steps: [verify] } });
+  const held = await fleet.waitForJob(jobId);
+  assert.equal(calls, 1);
+  assert.equal(held.state, 'paused_stuck');
+  assert.equal(held.heldByPause, true);
+  assert.equal(held.stuckOutcomeUnknown, false);
+  assert.equal(fleet.pauseController.status(device).paused, true);
+  fleet.resumeDevice(device);
+  assert.equal((await fleet.waitForJob(jobId)).state, 'done');
+  assert.equal(calls, 2);
 });
 
 test('verify enforces concrete condition, explicit verified=true, never retries outcome=unknown, and experiment stops safely', async () => {
@@ -1399,6 +1424,38 @@ test('unknown step pauses inside the device lock before queued input or a slow f
   assert.equal(fleet.getJob(jobId).stuckScreenshotPath, null);
 });
 
+test('Fleet stops after unverified script typing but accepts an observed unchanged value', async (t) => {
+  const unreadable = { verified: false, value: null, warning: { code: 'value_unreadable' } };
+  for (const [result, unknown] of [
+    [{ outputs: unreadable }, true],
+    [{ output: unreadable }, true],
+    [{ outputs: { verified: false, value: null } }, true],
+    [{ outputs: { sent: true, verified: false } }, true],
+    [{ outputs: { verified: true, value: 'hello', warning: 'clear_not_observed' } }, true],
+    [{ outputs: { verified: true, value: '', warning: { code: 'value_empty' } } }, true],
+    [{ outputs: { verified: false, warning: { code: 'value_unchanged' } } }, true],
+    [{ outputs: { verified: false, value: 'hello', warning: { code: 'value_change_unknown' } } }, false],
+    [{ outputs: { verified: true, value: 'hello', warning: { code: 'value_unchanged' } } }, false],
+  ]) {
+    const stateDir = makeTempDir();
+    t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+    let calls = 0;
+    const fleet = new FleetManager({
+      stateDir, allowInlineCode: true,
+      runner: { async runScriptCode() { calls++; return { ok: true, ...result }; } },
+    });
+    const device = 'phone-a';
+    const step = { code: 'return type("hello")' };
+    const { jobId } = fleet.enqueue({ device, workflow: { pauseOnError: false, steps: [step, step] } });
+    const job = await fleet.waitForJob(jobId);
+    assert.equal(calls, unknown ? 1 : 2);
+    assert.equal(job.stepResults[0].ok, !unknown);
+    assert.equal(job.state, unknown ? 'paused_stuck' : 'done');
+    assert.equal(job.stuckOutcomeUnknown, unknown);
+    assert.equal(fleet.pauseController.status(device).paused, unknown);
+  }
+});
+
 test('unverified SoM typing blocks the next Fleet input and requires confirmation to retry', async (t) => {
   const dir = makeTempDir();
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -1440,13 +1497,87 @@ test('Fleet refuses incomplete Kakao draft cleanup before running any device com
   assert.deepEqual(commands, []);
 });
 
+test('Fleet cancel cannot clear a draft that prepare found already typed', async (t) => {
+  const stateDir = makeTempDir();
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const device = 'phone-a';
+  const args = { room: 'Room A', message: 'hello' };
+  let composer = 'hello';
+  const calls = [];
+  const fleet = new FleetManager({
+    stateDir,
+    runner: { async runRecipe(recipe) {
+      calls.push(recipe);
+      if (recipe === 'kakao-send-prepare') {
+        return { ok: true, outputs: { prepared: true, ...args, typedValue: composer, wroteDraft: false } };
+      }
+      composer = '';
+      return { ok: true, outputs: { cleared: true } };
+    } },
+  });
+  const prepare = { recipe: 'kakao-send-prepare', args: { ...args, stage: 'draft' } };
+  const cancel = { recipe: 'kakao-send-cancel', args };
+  const claimed = { ...cancel, args: { ...args, wroteDraft: true } };
+  for (const steps of [[prepare, cancel], [prepare, claimed], [claimed]]) {
+    const { jobId } = fleet.enqueue({ device, workflow: { steps, pauseOnError: false } });
+    const job = await fleet.waitForJob(jobId);
+    assert.equal(composer, 'hello');
+    assert.equal(job.error.code, 'not_owned');
+  }
+  assert.deepEqual(calls, ['kakao-send-prepare', 'kakao-send-prepare']);
+});
+
+test('Fleet cancel keeps draft ownership across a retry after a pre-input failure', async (t) => {
+  const stateDir = makeTempDir();
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const device = 'phone-a';
+  const args = { room: 'Room A', message: 'hello' };
+  let composer = '';
+  let cancelAttempts = 0;
+  const fleet = new FleetManager({
+    stateDir, captureScreenshotOnStuck: false,
+    runner: { async runRecipe(recipe) {
+      if (recipe === 'kakao-send-prepare') {
+        composer = args.message;
+        return { ok: true, outputs: { prepared: true, ...args, typedValue: composer, wroteDraft: true } };
+      }
+      cancelAttempts += 1;
+      if (cancelAttempts === 1) {
+        return { ok: false, outcome: 'not_sent', error: { code: 'no_device', message: 'disconnected' } };
+      }
+      composer = '';
+      return { ok: true, outputs: { cleared: true } };
+    } },
+  });
+  const workflow = { steps: [
+    { recipe: 'kakao-send-prepare', args: { ...args, stage: 'draft' } },
+    { recipe: 'kakao-send-cancel', args },
+  ] };
+  const { jobId } = fleet.enqueue({ device, workflow });
+  const stuck = await fleet.waitForJob(jobId);
+  assert.equal(stuck.state, 'paused_stuck');
+  assert.equal(cancelAttempts, 1);
+  assert.equal(composer, 'hello');
+  fleet.resumeDevice(device, { action: 'retry' });
+  const done = await fleet.waitForJob(jobId);
+  assert.equal(done.state, 'done');
+  assert.equal(cancelAttempts, 2);
+  assert.equal(composer, '');
+});
+
 test('Fleet never retries an unverified Kakao clear through vision', async (t) => {
   const stateDir = makeTempDir();
   let attempts = 0;
   let recoveries = 0;
   const fleet = new FleetManager({
     stateDir, captureScreenshotOnStuck: false,
-    runner: { async runRecipe() { attempts++; return { ok: true, outputs: { cleared: false, outcome: 'unknown' } }; } },
+    runner: { async runRecipe(recipe, args) {
+      if (recipe === 'kakao-send-prepare') {
+        return { ok: true, outputs: { prepared: true, ...args, typedValue: args.message, wroteDraft: true } };
+      }
+      attempts++;
+      return { ok: true, outputs: { cleared: false, outcome: 'unknown' } };
+    } },
     visionHandler: async () => { recoveries++; return { ok: true, retryStep: true }; },
   });
   t.after(() => {
@@ -1454,7 +1585,11 @@ test('Fleet never retries an unverified Kakao clear through vision', async (t) =
     rmSync(stateDir, { recursive: true, force: true });
   });
   fleet.registerDevice({ udid: 'phone-a', ready: true });
-  const workflow = { recipe: 'kakao-send-cancel', args: { room: 'Room A', message: 'hello' }, fallback: 'vision' };
+  const args = { room: 'Room A', message: 'hello' };
+  const workflow = { steps: [
+    { recipe: 'kakao-send-prepare', args: { ...args, stage: 'draft' } },
+    { recipe: 'kakao-send-cancel', args, fallback: 'vision' },
+  ] };
   const { jobId } = fleet.enqueue({ device: 'phone-a', workflow });
   const job = await fleet.waitForJob(jobId);
   assert.equal(job.state, 'paused_stuck');

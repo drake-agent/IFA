@@ -33,6 +33,22 @@ pub trait Calls: Send {
     async fn reset(&mut self, reason: &str);
     /// The readiness check (`ready`'s answer), probing until `deadline`.
     async fn ready(&mut self, deadline: tokio::time::Instant) -> crate::reply::Fields;
+    /// Check human-takeover pause state before an input call reads the screen.
+    fn check_pause(&self) -> Res<()> {
+        Ok(())
+    }
+    /// Number of inputs sent on the underlying session so far, when backed by a real session.
+    fn session_inputs(&self) -> Option<u64> {
+        None
+    }
+    /// Clear per-run pause/clipboard latches when a new script or batch starts.
+    fn begin_run(&mut self) {}
+    /// Whether an in-flight or just-finished paste left the phone clipboard unrestored.
+    fn clipboard_unrestored(&self) -> bool {
+        false
+    }
+    /// Record the run's step/call-level `inputs_sent` count for daemon timeout reporting.
+    fn note_run_inputs(&mut self, _count: u64) {}
 }
 
 /// Limits of one run (`[script]` config, clamped here).
@@ -72,6 +88,7 @@ impl Drop for StopOnDrop {
 
 /// `run` with an exact time limit (tests use less than a second).
 pub(crate) async fn run_with(request: Value, timeout: Duration, memory_mb: u64, calls: &mut dyn Calls) -> Res<Fields> {
+    calls.begin_run();
     let Some(code) = request.get("code").and_then(Value::as_str) else {
         return Err(Fail::invalid("script needs `code`"));
     };
@@ -134,10 +151,21 @@ pub(crate) async fn run_with(request: Value, timeout: Duration, memory_mb: u64, 
         let report = calls.end_recording("the script ended").await;
         fields.insert("recording".into(), report);
     }
-    finish(end, st, fields)
+    let clip_unrestored = calls.clipboard_unrestored();
+    if (st.inputs_sent > 0 || st.timed_out)
+        && st.stopped.is_none()
+        && let Err(mut f) = calls.check_pause()
+    {
+        if st.inputs_sent > 0 {
+            f = f.after_input();
+        }
+        f.extra.insert("reason".into(), json!({"code": f.code, "message": f.message}));
+        return Err(failed(f, &st, fields, false, clip_unrestored));
+    }
+    finish(end, st, fields, clip_unrestored)
 }
 
-fn finish(end: Option<End>, st: RunState, mut fields: Fields) -> Res<Fields> {
+fn finish(end: Option<End>, st: RunState, mut fields: Fields, clip_unrestored: bool) -> Res<Fields> {
     if st.timed_out {
         let hint = if st.inputs_sent > 0 {
             crate::i18n::t(
@@ -151,14 +179,22 @@ fn finish(end: Option<End>, st: RunState, mut fields: Fields) -> Res<Fields> {
             )
         };
         let f = Fail::not_sent(crate::codes::SCRIPT_TIMEOUT, "the script ran longer than it is allowed to").hint(hint);
-        return Err(failed(f, &st, fields, false));
+        return Err(failed(f, &st, fields, false, clip_unrestored));
     }
     if let Some((cmd, result)) = st.stopped.clone() {
-        return Err(call_failed(&cmd, &result, None, &st, fields));
+        return Err(call_failed(&cmd, &result, None, &st, fields, clip_unrestored));
     }
     match end {
-        None => Err(failed(Fail::not_sent(crate::codes::SCRIPT_ERROR, "the script did not stop"), &st, fields, true)),
-        Some(End::Broken(reason)) => Err(failed(Fail::not_sent(crate::codes::SCRIPT_ERROR, reason), &st, fields, true)),
+        None => Err(failed(
+            Fail::not_sent(crate::codes::SCRIPT_ERROR, "the script did not stop"),
+            &st,
+            fields,
+            true,
+            clip_unrestored,
+        )),
+        Some(End::Broken(reason)) => {
+            Err(failed(Fail::not_sent(crate::codes::SCRIPT_ERROR, reason), &st, fields, true, clip_unrestored))
+        }
         Some(End::Returned(v)) => {
             if let Some(Value::Object(outputs)) = fields.get_mut("outputs") {
                 match v {
@@ -169,20 +205,23 @@ fn finish(end: Option<End>, st: RunState, mut fields: Fields) -> Res<Fields> {
                     }
                 }
             }
+            if clip_unrestored {
+                fields.insert("clipboard_restored".into(), json!(false));
+            }
             Ok(fields)
         }
         Some(End::Threw(t)) => match t.call {
-            Some((cmd, result)) => Err(call_failed(&cmd, &result, t.line, &st, fields)),
+            Some((cmd, result)) => Err(call_failed(&cmd, &result, t.line, &st, fields, clip_unrestored)),
             None => {
                 fields.insert("line".into(), json!(t.line));
-                Err(failed(Fail::not_sent(crate::codes::SCRIPT_ERROR, t.message), &st, fields, true))
+                Err(failed(Fail::not_sent(crate::codes::SCRIPT_ERROR, t.message), &st, fields, true, clip_unrestored))
             }
         },
     }
 }
 
 /// The run's outcome, default hint, and the fields every failure carries.
-fn failed(mut f: Fail, st: &RunState, fields: Fields, default_hint: bool) -> Fail {
+fn failed(mut f: Fail, st: &RunState, fields: Fields, default_hint: bool, clip_unrestored: bool) -> Fail {
     if st.inputs_sent > 0 {
         f.outcome = Outcome::Unknown;
         if f.hint.is_none() && default_hint {
@@ -191,6 +230,9 @@ fn failed(mut f: Fail, st: &RunState, fields: Fields, default_hint: bool) -> Fai
     }
     for (k, v) in fields {
         f.extra.entry(k).or_insert(v);
+    }
+    if clip_unrestored {
+        f.extra.insert("clipboard_restored".into(), json!(false));
     }
     if !f.extra.contains_key("screen_summary") {
         f.extra.insert("screen_summary".into(), st.last_summary.clone().unwrap_or(Value::Null));
@@ -206,9 +248,21 @@ fn after_input_hint() -> String {
 }
 
 /// `script_failed` for a call that failed and was not caught (or stopped the run).
-fn call_failed(cmd: &str, result: &Value, line: Option<u64>, st: &RunState, fields: Fields) -> Fail {
+fn call_failed(
+    cmd: &str,
+    result: &Value,
+    line: Option<u64>,
+    st: &RunState,
+    fields: Fields,
+    clip_unrestored: bool,
+) -> Fail {
     let inner = Fail::from_json(result).unwrap_or_else(|| Fail::unknown(crate::codes::FAILED, "the call failed"));
-    let mut f = Fail::new(inner.outcome, crate::codes::SCRIPT_FAILED, format!("`{cmd}` failed: {}", inner.message));
+    let code = if inner.code == crate::codes::PAUSED_FOR_HUMAN {
+        crate::codes::PAUSED_FOR_HUMAN
+    } else {
+        crate::codes::SCRIPT_FAILED
+    };
+    let mut f = Fail::new(inner.outcome, code, format!("`{cmd}` failed: {}", inner.message));
     if inner.outcome != Outcome::Unknown {
         f.outcome = Outcome::NotSent;
     }
@@ -221,5 +275,5 @@ fn call_failed(cmd: &str, result: &Value, line: Option<u64>, st: &RunState, fiel
     for (k, v) in inner.extra {
         f.extra.entry(k).or_insert(v);
     }
-    failed(f, st, Map::new(), true)
+    failed(f, st, Map::new(), true, clip_unrestored)
 }

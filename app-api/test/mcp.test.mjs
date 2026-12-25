@@ -14,9 +14,9 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const MCP_SERVER_BIN = resolve(__dirname, '..', 'mcp-server.mjs');
 const FLEET_MODULE_URL = pathToFileURL(resolve(__dirname, '..', 'lib', 'fleet.mjs')).href;
 
-function spawnMcpServer(stateDir, bin) {
+function spawnMcpServer(stateDir, bin, extraEnv = {}) {
   return spawn(process.execPath, [MCP_SERVER_BIN], {
-    env: { ...process.env, IFA_FLEET_STATE_DIR: stateDir, IFA_BIN: bin || join(stateDir, 'unused-ifa') },
+    env: { ...process.env, IFA_FLEET_STATE_DIR: stateDir, IFA_BIN: bin || join(stateDir, 'unused-ifa'), ...extraEnv },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 }
@@ -41,7 +41,7 @@ async function waitFor(check, what, timeoutMs = 10000) {
   }
 }
 
-test('MCP handler exposes all 26 tools, returns inline PNG on som_observe/som_tap, and enforces KakaoTalk confirm gate', async () => {
+test('MCP handler exposes all 26 tools, returns inline PNG on som_observe/som_tap, and enforces KakaoTalk confirm gate', async (t) => {
   const taps = [];
   let screen = 'home';
 
@@ -92,7 +92,20 @@ test('MCP handler exposes all 26 tools, returns inline PNG on som_observe/som_ta
   };
 
   // Default handler: confirmToken=null, allowMcpConfirm=false (blocks AI self-approval!).
-  const mcp = createAppApiMcpHandler({ runner, allowWireframeFallback: true, settleMs: 0, confirmToken: null });
+  const stateDir1 = mkdtempSync(join(tmpdir(), 'ifa-mcp-tools-1-'));
+  const stateDir2 = mkdtempSync(join(tmpdir(), 'ifa-mcp-tools-2-'));
+  t.after(() => {
+    rmSync(stateDir1, { recursive: true, force: true });
+    rmSync(stateDir2, { recursive: true, force: true });
+  });
+  const mcp = createAppApiMcpHandler({
+    runner,
+    allowWireframeFallback: true,
+    settleMs: 0,
+    confirmToken: null,
+    fleetOptions: { stateDir: stateDir1 },
+  });
+  t.after(() => mcp.fleet.close());
 
   const init = await mcp.handleMessage({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
   assert.equal(init.result.serverInfo.name, 'ifa-app-api');
@@ -183,7 +196,12 @@ test('MCP handler exposes all 26 tools, returns inline PNG on som_observe/som_ta
   assert.equal(JSON.parse(selfConfirm.result.content[0].text).error.code, 'confirm_disabled_in_mcp');
 
   // When confirmToken IS configured, matching token + approve=true succeeds!
-  const gatedMcp = createAppApiMcpHandler({ runner, confirmToken: 'human-secret-42' });
+  const gatedMcp = createAppApiMcpHandler({
+    runner,
+    confirmToken: 'human-secret-42',
+    fleetOptions: { stateDir: stateDir2 },
+  });
+  t.after(() => gatedMcp.fleet.close());
   const prep2 = await gatedMcp.handleMessage({
     jsonrpc: '2.0',
     id: 12,
@@ -292,7 +310,9 @@ test('stdio mcp-server.mjs refuses with fleet_state_locked and leaves state.json
   }
 });
 
-test('MCP kakao_send_confirm leaves the confirmation in state unknown when kakao-send-confirm outcome is unknown', async () => {
+test('MCP kakao_send_confirm leaves the confirmation in state unknown when kakao-send-confirm outcome is unknown', async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'ifa-mcp-unknown-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
   const runner = {
     async runRecipe(recipe, args) {
       if (recipe === 'kakao-send-prepare') {
@@ -304,7 +324,7 @@ test('MCP kakao_send_confirm leaves the confirmation in state unknown when kakao
       return { ok: true, outcome: 'done', outputs: {} };
     },
   };
-  const mcp = createAppApiMcpHandler({ runner, confirmToken: 'human-secret-42' });
+  const mcp = createAppApiMcpHandler({ runner, confirmToken: 'human-secret-42', fleetOptions: { stateDir } });
   const call = (id, name, args) => mcp.handleMessage({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } });
 
   const prep = await call(1, 'kakao_send_prepare', { room: '엄마', message: '도착!' });
@@ -586,17 +606,20 @@ test('MCP queued cleanup remains pollable and cannot be queued twice', async (t)
 
 test('MCP never treats unknown recipe outputs as a verified prepare or send', async (t) => {
   let calls = 0;
-  const { call, confirmationId, store } = kakaoTools(t, {
+  const unknownRunner = {
     async runRecipe() {
       calls++;
       return { ok: true, outcome: 'done', outputs: { prepared: false, sent: false, outcome: 'unknown' } };
     },
-  });
-  const prep = await call('kakao_send_prepare', { room: 'Room A', message: 'hello', stage: 'draft' });
+  };
+  const { call: callPrep, store: prepStore } = kakaoTools(t, unknownRunner);
+  const prep = await callPrep('kakao_send_prepare', { room: 'Room A', message: 'hello', stage: 'draft' });
   assert.equal(prep.isError, true);
   assert.equal(prep.error.outcome, 'unknown');
-  assert.equal(store.list().length, 1);
-  const confirm = await call('kakao_send_confirm', {
+  assert.equal(prepStore.list().length, 1);
+
+  const { call: callConfirm, confirmationId } = kakaoTools(t, unknownRunner);
+  const confirm = await callConfirm('kakao_send_confirm', {
     confirmation_id: confirmationId, approve: true, expected_room: 'Room A', expected_message: 'hello',
   });
   assert.equal(confirm.isError, true);
@@ -604,3 +627,62 @@ test('MCP never treats unknown recipe outputs as a verified prepare or send', as
   assert.equal(confirm.error.outcome, 'unknown');
   assert.equal(calls, 2);
 });
+
+for (const udid of ['phone-a', undefined]) {
+  test(`stdio unverified send pauses ${udid || 'every phone'} until an explicit resume, also after a restart`, async (t) => {
+    // Real case: an agent retries over MCP after the approved send ended without delivery evidence.
+    const stateDir = mkdtempSync(join(tmpdir(), 'ifa-mcp-unverified-'));
+    const ifa = heldRunner(stateDir);
+    const confirmToken = 'throwaway-confirm';
+    let server;
+    const start = () => {
+      const child = spawnMcpServer(stateDir, ifa.bin, { APP_API_CONFIRM_TOKEN: confirmToken });
+      server = { child, exited: waitForExit(child), out: collect(child.stdout), err: collect(child.stderr) };
+    };
+    const stop = async () => {
+      server.child.stdin.end();
+      assert.equal(await server.exited, 0, server.err.text);
+    };
+    t.after(async () => {
+      ifa.release();
+      server.child.kill('SIGKILL');
+      await server.exited;
+      rmSync(stateDir, { recursive: true, force: true });
+    });
+    let nextId = 0;
+    const call = async (name, args) => {
+      const id = ++nextId;
+      const { child, out, err } = server;
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })}\n`);
+      const reply = () => out.text.split('\n').slice(0, -1).map((line) => JSON.parse(line)).find((r) => r.id === id);
+      await waitFor(reply, `${name} reply (stderr: ${err.text})`);
+      return JSON.parse(reply().result.content[0].text);
+    };
+    const scroll = (phone) => call('som_scroll', { udid: phone, observe_after: false });
+    const letter = { udid, room: 'Room A', message: 'hello' };
+
+    start();
+    ifa.release();
+    const { confirmation } = await call('kakao_send_prepare', { ...letter, stage: 'preview_only' });
+    const sent = await call('kakao_send_confirm', {
+      confirmation_id: confirmation.confirmationId, approve: true, confirm_token: confirmToken,
+      expected_room: letter.room, expected_message: letter.message,
+    });
+    assert.equal(sent.confirmation.state, 'unknown');
+    assert.equal(sent.outcomeUnknown, true);
+    assert.equal((await call('kakao_send_prepare', letter)).error?.code, 'paused_for_human');
+    assert.equal(ifa.calls().length, 1);
+    assert.equal((await scroll('phone-b')).error?.code, udid ? undefined : 'paused_for_human');
+    const before = ifa.calls().length;
+    assert.equal(before, udid ? 2 : 1);
+
+    await stop();
+    start();
+    assert.equal((await scroll(udid)).error?.code, 'paused_for_human');
+    assert.equal(ifa.calls().length, before);
+    await call('device_resume', { udid });
+    assert.equal((await scroll(udid)).state, 'succeeded');
+    assert.equal(ifa.calls().length, before + 1);
+    await stop();
+  });
+}

@@ -20,7 +20,11 @@ function defaultOutputDir() {
 
 function inputFailure(result, code, message) {
   const error = runnerError(result, code, message);
-  return { state: error.code === 'guarded_action' ? 'needs_user_control' : 'failed', path: 'som', error };
+  return {
+    state: ['guarded_action', 'paused_for_human'].includes(error.code) ? 'needs_user_control' : 'failed',
+    path: 'som',
+    error,
+  };
 }
 
 function snapshotFailure({ status, code, message }) {
@@ -186,9 +190,13 @@ export class SomController {
   }
 
   // A focus tap consumes the same mark and obeys the same guards as an ordinary tap.
-  async #tapTarget({ udid, target, snapshotId, longMs }) {
+  async #tapTarget({ udid, target, snapshotId, longMs, beforeInput = null, persistUnknown = true }) {
     const refused = pausedCall(this.pauseController, udid);
     if (refused) return refused;
+    const writeErr = beforeInput ? beforeInput() : this.pauseController.writableFailure();
+    if (writeErr) return { state: 'failed', path: 'pause', error: writeErr };
+    const refusedAfter = pausedCall(this.pauseController, udid);
+    if (refusedAfter) return refusedAfter;
     const resolved = this.somStore.resolveTarget({ udid, target, snapshotId });
     if (!resolved.ok) return snapshotFailure(resolved);
     const { mark } = resolved;
@@ -206,14 +214,24 @@ export class SomController {
     const tap = await this.runner.tapPoint({ udid, x: mark.center.x, y: mark.center.y, longMs });
     if (!runnerSucceeded(tap)) {
       const failure = inputFailure(tap, 'tap_failed', 'Tap failed');
+      if (failure.error.outcome === 'unknown') {
+        this.pauseController.pinUnknownOutcome(
+          udid,
+          'Tap could not be verified. Check the phone before resuming.',
+          { preserveReason: failure.error.code === 'paused_for_human', persist: persistUnknown },
+        );
+      }
       failure.error.target = mark;
       return failure;
     }
     return { mark, tap };
   }
 
-  async tap({ udid = null, target, snapshotId = null, longMs = null, observeAfter = false, settleMs = 350, ...view } = {}) {
-    const result = await this.#tapTarget({ udid, target, snapshotId, longMs });
+  async tap({
+    udid = null, target, snapshotId = null, longMs = null, observeAfter = false, settleMs = 350,
+    beforeInput = null, persistUnknown = true, ...view
+  } = {}) {
+    const result = await this.#tapTarget({ udid, target, snapshotId, longMs, beforeInput, persistUnknown });
     if (!result.tap) return result;
     const observation = observeAfter ? await this.#observeAfter({ udid, settleMs, ...view }) : null;
     return {
@@ -224,12 +242,12 @@ export class SomController {
 
   async type({
     udid = null, target = null, snapshotId = null, text, clear = false, submit = false,
-    observeAfter = false, settleMs = 300, ...view
+    observeAfter = false, settleMs = 300, beforeInput = null, persistUnknown = true, ...view
   } = {}) {
     let focused = null;
     let focusOutcome;
     if (target != null && target !== '') {
-      const result = await this.#tapTarget({ udid, target, snapshotId });
+      const result = await this.#tapTarget({ udid, target, snapshotId, beforeInput, persistUnknown });
       if (!result.tap) return result;
       focused = result.mark;
       focusOutcome = outcomeOf(result.tap) || 'done';
@@ -241,12 +259,32 @@ export class SomController {
       if (!focused) return refused;
       return { ...refused, path: 'som', answer: { focused, focusOutcome, typed: null } };
     }
+    const writeErr = beforeInput ? beforeInput() : this.pauseController.writableFailure();
+    if (writeErr) {
+      const fail = { state: 'failed', path: 'pause', error: writeErr };
+      if (!focused) return fail;
+      return { ...fail, path: 'som', answer: { focused, focusOutcome, typed: null } };
+    }
+    const refusedAfter = pausedCall(this.pauseController, udid);
+    if (refusedAfter) {
+      if (!focused) return refusedAfter;
+      return { ...refusedAfter, path: 'som', answer: { focused, focusOutcome, typed: null } };
+    }
     if (!focused) this.somStore.invalidate(udid);
     const res = await this.runner.typeText({ udid, text, clear, submit });
+    const unverified = outcomeOf(res) === 'unknown' ||
+      (res?.ok && (res.verified === false || res.value === null || res.warning));
+    if (unverified) {
+      const isPaused = res?.error?.code === 'paused_for_human' || res?.reason?.code === 'paused_for_human';
+      this.pauseController.pinUnknownOutcome(
+        udid,
+        'Typing could not be verified. Check the phone before resuming.',
+        { preserveReason: isPaused, persist: persistUnknown },
+      );
+    }
     if (!res?.ok) return inputFailure(res, 'type_failed', 'Typing failed');
-    if (res.verified === false || res.value === null || res.warning || outcomeOf(res) === 'unknown') {
+    if (unverified) {
       const message = res.warning?.message || 'Typing was not verified. Check the field before sending more input.';
-      this.pauseController.pause(udid, { reason: message, persistent: true });
       return {
         state: 'needs_user_control', path: 'som',
         answer: { focused, typed: null, verified: false, warning: res.warning ?? null },
@@ -260,16 +298,33 @@ export class SomController {
     };
   }
 
-  async scroll({ udid = null, direction = 'down', observeAfter = true, settleMs = 300, requireSnapshot = false, ...view } = {}) {
+  async scroll({
+    udid = null, direction = 'down', observeAfter = true, settleMs = 300, requireSnapshot = false,
+    beforeInput = null, persistUnknown = true, ...view
+  } = {}) {
     const refused = pausedCall(this.pauseController, udid);
     if (refused) return refused;
+    const writeErr = beforeInput ? beforeInput() : this.pauseController.writableFailure();
+    if (writeErr) return { state: 'failed', path: 'pause', error: writeErr };
+    const refusedAfter = pausedCall(this.pauseController, udid);
+    if (refusedAfter) return refusedAfter;
     if (requireSnapshot) {
       const resolved = this.somStore.resolveSnapshot(udid);
       if (!resolved.ok) return snapshotFailure(resolved);
     }
     this.somStore.invalidate(udid);
     const res = await this.runner.scroll({ udid, direction });
-    if (!runnerSucceeded(res)) return inputFailure(res, 'scroll_failed', 'Scroll failed');
+    if (!runnerSucceeded(res)) {
+      const failure = inputFailure(res, 'scroll_failed', 'Scroll failed');
+      if (failure.error.outcome === 'unknown') {
+        this.pauseController.pinUnknownOutcome(
+          udid,
+          'Scroll could not be verified. Check the phone before resuming.',
+          { preserveReason: failure.error.code === 'paused_for_human', persist: persistUnknown },
+        );
+      }
+      return failure;
+    }
 
     const observation = observeAfter ? await this.#observeAfter({ udid, settleMs, ...view }) : null;
     return {

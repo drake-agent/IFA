@@ -37,6 +37,19 @@ pub fn scripts_dir() -> PathBuf {
     config_dir().join("scripts")
 }
 
+/// Resolve a possibly relative path against the current working directory.
+pub fn absolute_path(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Where `app-api` / Fleet persists device pause state (`<fleet_state_dir>/state.json`).
+pub fn fleet_state_file() -> PathBuf {
+    let p = env::fleet_state_dir()
+        .unwrap_or_else(|| home().join(".local").join("state").join("ifa").join("fleet"))
+        .join("state.json");
+    absolute_path(&p)
+}
+
 /// Where a running script recording keeps its private draft,
 /// `<state dir>/record-script` (scripting.md §1.7).
 pub fn record_script_dir() -> PathBuf {

@@ -56,6 +56,8 @@ pub struct FakeState {
     pub shutdown_blocks: Duration,
     /// How old a new reading says it is.
     pub reading_age: Duration,
+    /// How long before `video_start` returns its first datagrams arrived.
+    pub feed_age: Duration,
     /// Reads that asked the phone.
     pub phone_reads: usize,
     pub seq: u64,
@@ -112,6 +114,7 @@ pub struct FakeState {
     pub clipboard: Clip,
     pub clip_sets: Vec<Clip>,
     pub clip_peeks: usize,
+    pub clip_set_delay: Duration,
     pub fail_clip_set: Option<Fail>,
     pub apps: Vec<AppEntry>,
     pub app_lists: usize,
@@ -152,6 +155,7 @@ impl Default for FakeState {
             media_status_blocks: Duration::ZERO,
             shutdown_blocks: Duration::ZERO,
             reading_age: Duration::ZERO,
+            feed_age: Duration::ZERO,
             phone_reads: 0,
             seq: 0,
             latest: None,
@@ -192,6 +196,7 @@ impl Default for FakeState {
             clipboard: Clip::Empty,
             clip_sets: Vec::new(),
             clip_peeks: 0,
+            clip_set_delay: Duration::ZERO,
             fail_clip_set: None,
             apps: Vec::new(),
             app_lists: 0,
@@ -484,13 +489,19 @@ impl Link for Fake {
     }
 
     async fn clipboard_set(&mut self, clip: &Clip) -> Res<()> {
-        self.with(|s| {
-            if let Some(f) = s.fail_clip_set.clone() {
-                return Err(f);
+        let delay = self.with(|s| {
+            if s.fail_clip_set.is_none() {
+                s.clip_sets.push(clip.clone());
+                s.clipboard = clip.clone();
             }
-            s.clip_sets.push(clip.clone());
-            s.clipboard = clip.clone();
-            Ok(())
+            s.clip_set_delay
+        });
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        self.with(|s| match s.fail_clip_set.clone() {
+            Some(f) => Err(f),
+            None => Ok(()),
         })
     }
 
@@ -532,8 +543,9 @@ impl Link for Fake {
             s.opened.push(display);
             s.video_sessions.push(session_id.to_string());
             let (tx, rx) = mpsc::channel(1024);
+            let at = Instant::now().checked_sub(s.feed_age).unwrap_or_else(Instant::now);
             for dg in s.feeds.get(&display).cloned().unwrap_or_default() {
-                tx.try_send((Instant::now(), dg)).expect("room in the feed");
+                tx.try_send((at, dg)).expect("room in the feed");
             }
             s.senders.push(tx);
             Ok(VideoFeed { rx, session_id: session_id.to_string() })

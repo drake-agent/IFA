@@ -55,12 +55,14 @@ impl Session {
     /// Whether this input may go out. Call it before anything reaches the
     /// phone.
     pub async fn check(&mut self, intent: Intent<'_>) -> Res<()> {
+        self.check_pause()?;
         match intent {
             Intent::Gesture(gesture) => {
                 let judged = self.guard_gesture(gesture).await?;
                 if let Some(aim) = aim(gesture) {
                     self.rules_gesture(gesture, aim, judged).await?;
                 }
+                self.check_pause()?;
                 // A button changes the screen too.
                 self.guard_touched();
                 Ok(())
@@ -70,11 +72,13 @@ impl Session {
                 if submit {
                     self.guard_submit(&reading.screen).await?;
                 }
-                self.rules_typing(reading, submit).await
+                self.rules_typing(reading, submit).await?;
+                self.check_pause()
             }
             Intent::Submit { reading } => {
                 self.guard_submit(&reading.screen).await?;
-                self.rules_typing(reading, true).await
+                self.rules_typing(reading, true).await?;
+                self.check_pause()
             }
             Intent::Launch(req) => {
                 if req.url.is_some() {

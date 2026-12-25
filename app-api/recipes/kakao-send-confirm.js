@@ -67,7 +67,10 @@ const tapped = tap(centerOf(sendBtn), {
 sleep(300);
 const after = readDraft(room, '');
 const inputCleared = !after.mismatch;
-if (!after.header || (!inputCleared && transcriptCount(after.screen) <= transcriptCount(draft.screen))) {
+// A vanished composer and a new transcript entry can show a change missed by the tap snapshot.
+const transcriptVerified = after.header && after.value === null && (!after.input || tapped.screen_changed === true) &&
+  transcriptCount(after.screen) > transcriptCount(draft.screen);
+if (!inputCleared && !transcriptVerified) {
   return {
     app: 'kakao', sent: false, room, message,
     ...unknown('send_unverified', '전송 결과를 확인하지 못했습니다. 다시 보내기 전에 대화를 직접 확인하세요.'),
