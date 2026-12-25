@@ -80,11 +80,23 @@ impl Session {
                 self.rules_typing(reading, true).await?;
                 self.check_pause()
             }
-            Intent::Launch => {
+            Intent::Launch(req) => {
+                if req.url.is_some() {
+                    self.guard_link(&req.bundle_id).await?;
+                }
                 self.guard_touched();
                 Ok(())
             }
         }
+    }
+
+    /// What a link makes an app do cannot be seen before it is sent, so a
+    /// finance app and an app with rules open none.
+    async fn guard_link(&mut self, bundle: &str) -> Res<()> {
+        let installed = self.list_apps(false).await?;
+        let name = installed.iter().find(|a| a.bundle_identifier.eq_ignore_ascii_case(bundle)).map(|a| a.name.as_str());
+        crate::guard::check_link(&self.config.guard, bundle, name)?;
+        self.app_rules()?.for_app(Some(bundle))?.check_link()
     }
 
     /// Check a gesture and send it: the only way a gesture reaches the phone.

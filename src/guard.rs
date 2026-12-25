@@ -721,6 +721,14 @@ pub fn check_aim(cfg: &GuardConfig, screen: &Screen, on: &Canvas, points: &[(f64
     Ok(())
 }
 
+/// A link opened in the app `bundle`, installed as `name`.
+pub(crate) fn check_link(cfg: &GuardConfig, bundle: &str, name: Option<&str>) -> Result<(), Fail> {
+    if cfg.enabled && cfg.is_finance_app(Some(bundle), name) {
+        return Err(refusal("opening a link in a finance app", None));
+    }
+    Ok(())
+}
+
 /// Whether `screen` is the canvas `on` was aimed on: the same display,
 /// turned the same way.
 pub(crate) fn aimed_on(screen: &Screen, on: &Canvas) -> bool {

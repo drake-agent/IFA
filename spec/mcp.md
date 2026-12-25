@@ -161,7 +161,7 @@ launch and dnd. The argument parsing of syslog, record, record_script and doctor
 | `ifa_type` | `text` | `text` string (may be `""` with `clear`); `clear` bool; `submit` bool | Paste text into the focused field through the clipboard (see `scripting.md` "Typing"). | `sent`, `verified`, `value_before`, `value`, `value_changed`, `field`, `submit_sent`, `clipboard_restored`, `screen_changed`, `warning`?, `clipboard_note`? |
 | `ifa_key` | `key` | key name or combo (`scripting.md` "Keys") | One key press. | `sent`, `verified`, `screen_changed`, `key` (as given) |
 | `ifa_button` | `button` | enum home/lock/volume_up/volume_down | One hardware button press. | `sent`, `verified`, `screen_changed`, `button` (as given), `note`? |
-| `ifa_launch` | `app` | `app` bundle id or display name; `restart` bool; `arguments` string array; `environment` object of strings | Launch and check it came to the front (see below). | `sent`, `verified`, `foreground`, `bundle_id`, `pid`, `restart`; with arguments/environment also `restart_implied`, `arguments`, `environment_keys` |
+| `ifa_launch` | `app` | `app` bundle id or display name; `restart` bool; `url` string; `arguments` string array; `environment` object of strings | Launch and check it came to the front (see below). | `sent`, `verified`, `foreground`, `bundle_id`, `pid`, `restart`; with arguments/environment also `restart_implied`, `arguments`, `environment_keys` |
 | `ifa_apps` | — | none | Installed apps. | `count`, `apps: [{bundle_id, name, version, first_party, removable}]` |
 | `ifa_dnd` | `action` | `action` on/off/status | Do Not Disturb through Control Center (see below). | see below |
 | `ifa_syslog` | `action` | `action` start/read/stop/status; start: `app` [string], `process` [string], `pid` int, `level` debug/info/notice/error/fault, `buffer_entries` 1..1000000 default 100000, `buffer_mb` 1..1024 default 64, `output` absolute path, `max_mb` 1..4096 default 64 (with `output`); read: `after` int (cursor), `grep` regex, `max` default 50, at most 1000; stop: `grep`, `max` | Background log capture. | `syslog.md` |
@@ -190,6 +190,10 @@ The tool name minus `ifa_` is the daemon command name (`ifa_tap` → `tap`); bud
   app names after Unicode NFC normalization and lowercasing on both sides. No match: `not_sent` `app_not_found`
   (`no installed app is named "<app>"`, hint to list apps). Several: `not_sent` `ambiguous_app`
   (`<n> apps are named "<app>"`) with `candidates` = their bundle ids.
+- `url` is a link the app opens as it comes to the front: `<scheme>:<rest>` in printable ASCII (percent-encode the
+  rest), otherwise `invalid_argument` before anything is sent. It implies no restart; the result repeats it as `url`.
+  It travels as `options.payloadURL.relative` of the launch request. Finance apps and apps with rules refuse it
+  (`guard.md` §1.1, §1.12): `not_sent`.
 - Environment variable names must be non-empty and contain no `=`; otherwise `invalid_argument`
   ``environment names must be non-empty and contain no `=`: "<name>"`` before anything is sent. Values may contain `=`.
   A non-string value, a non-array `arguments` or a non-string argument is `invalid_argument`.

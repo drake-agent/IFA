@@ -141,11 +141,12 @@ pub fn build(command: &Command, now: std::time::Duration) -> Option<Res<Request>
         }
         Command::Key { key } => Ok(("key".to_string(), json!({"key": key}))),
         Command::Button { button } => Ok(("button".to_string(), json!({"button": button}))),
-        Command::Launch { app, restart, env, arguments } => env_pairs(env).map(|environment| {
-            (
-                "launch".to_string(),
-                json!({"app": app, "restart": restart, "arguments": arguments, "environment": environment}),
-            )
+        Command::Launch { app, restart, url, env, arguments } => env_pairs(env).map(|environment| {
+            let mut args = json!({"app": app, "restart": restart, "arguments": arguments, "environment": environment});
+            if let Some(url) = url {
+                args["url"] = json!(url);
+            }
+            ("launch".to_string(), args)
         }),
         Command::Apps => Ok(("apps".to_string(), Value::Null)),
         Command::Screenshot { output } => {

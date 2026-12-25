@@ -59,7 +59,7 @@ pub const PINCH_ARGS: &[&str] = &["direction", "scale", "rotate", "at", "duratio
 pub const SCROLL_ARGS: &[&str] = &["direction", "until", "max"];
 pub const KEY_ARGS: &[&str] = &["key"];
 pub const BUTTON_ARGS: &[&str] = &["button"];
-pub const LAUNCH_ARGS: &[&str] = &["app", "restart", "arguments", "environment"];
+pub const LAUNCH_ARGS: &[&str] = &["app", "restart", "arguments", "environment", "url"];
 
 /// The arguments as a map; keys not in `allowed` and a non-object are
 /// refused. `null` counts as no arguments.
