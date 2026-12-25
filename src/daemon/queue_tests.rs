@@ -944,6 +944,7 @@ async fn default_scoped_unknown_hold_clears_on_default_resume_without_weakening_
 
     let err = request_at(&d.ep, cmd_script, json!({"code": "tap({x:100,y:200})"}), &default_opts).await.unwrap();
     assert_eq!(err["outcome"], "unknown", "{err}");
+    assert_eq!(err["daemon_paused"], true, "{err}");
 
     // Blocked before resume.
     let blocked = request_at(&d.ep, cmd_key, key_a.clone(), &default_opts).await.unwrap();
@@ -971,6 +972,7 @@ async fn default_scoped_unknown_hold_clears_on_default_resume_without_weakening_
     fake.with(|s| s.fail_gesture = Some(Fail::unknown(crate::codes::INPUT_FAILED, "named-lost")));
     let err_named = request_at(&d.ep, cmd_script, json!({"code": "tap({x:100,y:200})"}), &named_opts).await.unwrap();
     assert_eq!(err_named["outcome"], "unknown", "{err_named}");
+    assert_eq!(err_named["daemon_paused"], true, "{err_named}");
 
     // Unnamed follow-up hits the active named hold and cannot downgrade allow_default_resume.
     let blocked_unnamed = request_at(&d.ep, cmd_key, key_a.clone(), &default_opts).await.unwrap();
@@ -985,7 +987,38 @@ async fn default_scoped_unknown_hold_clears_on_default_resume_without_weakening_
     // Explicit per-phone resume token DOES clear the named hold.
     std::fs::write(&state, r#"{"version":1,"paused":{},"resumed":{"default":"r1-default-2","fake":"r1-named-1"}}"#)
         .unwrap();
-    let resumed_named = request_at(&d.ep, cmd_key, key_a, &named_opts).await.unwrap();
+    let resumed_named = request_at(&d.ep, cmd_key, key_a.clone(), &named_opts).await.unwrap();
     assert_eq!(resumed_named["ok"], true, "{resumed_named}");
     assert_eq!(fake.with(|s| s.key_presses.len()), 2);
+
+    // 3. An unnamed read-only script hitting watchdog or budget timeout while a named UnknownHold is
+    //    active must NEVER downgrade allow_default_resume to true!
+    let dir_wd = short_dir();
+    let state_wd = dir_wd.path().join("state.json");
+    let fake_wd = recordable();
+    fake_wd.with(|s| s.fail_gesture = Some(Fail::unknown(crate::codes::INPUT_FAILED, "named-wd")));
+    let d_wd = daemon_with(dir_wd.path(), &fake_wd, |d| {
+        d.pause_file = Some(state_wd.clone());
+        d.budgets.insert("script", Duration::from_millis(80));
+        d.extra = Duration::from_millis(40);
+    });
+    let named_wd = Opts { pause_file: Some(state_wd.clone()), default_scope: false, ..opts() };
+    let default_wd = Opts { pause_file: Some(state_wd.clone()), default_scope: true, ..opts() };
+    let err_wd = request_at(&d_wd.ep, cmd_script, json!({"code": "tap({x:100,y:200})"}), &named_wd).await.unwrap();
+    assert_eq!(err_wd["outcome"], "unknown", "{err_wd}");
+    assert_eq!(err_wd["daemon_paused"], true, "{err_wd}");
+
+    // Hang a read-only unnamed script so watchdog fires while the named hold is active.
+    fake_wd.with(|s| s.read_blocks = Duration::from_secs(2));
+    let wd_reply = request_at(&d_wd.ep, cmd_script, json!({"code": "read()"}), &default_wd).await.unwrap();
+    assert_eq!(wd_reply["error"]["code"], crate::codes::DAEMON_TIMEOUT, "{wd_reply}");
+    assert_eq!(wd_reply["daemon_paused"], true, "{wd_reply}");
+
+    // Default resume alone must NOT unlock the restarted daemon!
+    std::fs::write(&state_wd, r#"{"version":1,"paused":{},"resumed":{"default":"wd-default-only"}}"#).unwrap();
+    fake_wd.with(|s| s.read_blocks = Duration::ZERO);
+    let d_wd2 = daemon_with(dir_wd.path(), &fake_wd, |d| d.pause_file = Some(state_wd.clone()));
+    let after_wd = request_at(&d_wd2.ep, cmd_key, key_a, &named_wd).await.unwrap();
+    assert_eq!(after_wd["error"]["code"], crate::codes::PAUSED_FOR_HUMAN, "{after_wd}");
+    assert_eq!(fake_wd.with(|s| s.key_presses.len()), 0);
 }

@@ -97,7 +97,7 @@ export function createAppApiServer(options = {}) {
     const call = recipeCall(res);
     if (call.state === 'succeeded') return call;
     if (call.error.code === 'paused_for_human') {
-      if (call.error.outcome === 'unknown') {
+      if (call.error.outcome === 'unknown' || res?.daemon_paused === true) {
         pauseController.pinUnknownOutcome(
           udid,
           'Recipe input could not be verified. Check the phone before resuming.',
@@ -106,7 +106,7 @@ export function createAppApiServer(options = {}) {
       }
       return call;
     }
-    if (call.error.outcome === 'unknown' && mayHaveSentInput(res)) {
+    if (res?.daemon_paused === true || (call.error.outcome === 'unknown' && mayHaveSentInput(res))) {
       pauseController.pinUnknownOutcome(udid, 'Recipe input could not be verified. Check the phone before resuming.');
       return call;
     }

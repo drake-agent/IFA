@@ -1172,8 +1172,8 @@ export class FleetManager extends FleetWorker {
       return this.resumeDevice(udid, options);
     }
     this.lastSaveError = null;
-    const res = this.pauseController.resume(udid);
-    if (!res.wasPaused && udid) {
+    const res = this._withPauseOwner(() => this.pauseController.resume(udid));
+    if (!res.wasPaused) {
       this._saveState({ ignorePauseKey: key, deletePauseKey: key, pauseOnlyKey: key, markResumedKey: key });
     }
     const persistErr = this.pauseController.persistError(udid) || this.lastSaveError;

@@ -244,6 +244,10 @@ impl UnknownHold {
         }
     }
 
+    pub(crate) fn allows_default_resume(&self) -> bool {
+        self.allow_default_resume
+    }
+
     pub(crate) fn is_active(&self) -> bool {
         for snap in &self.snapshots {
             let Some(now_mtime) = file_mtime_ns(&snap.path) else { continue };
