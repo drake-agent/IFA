@@ -22,13 +22,6 @@ import { SomController } from './lib/som-controller.mjs';
 const STATE_DIR = join(tmpdir(), 'ifa-som-cli-state');
 
 function consumeSnapshots(store, file, udid) {
-  // Default and named marks can refer to the same phone. Remove aliases before claiming our key.
-  const names = udid ? [`${phoneKey(null)}.json`] : readdirSync(STATE_DIR);
-  for (const name of names) {
-    const other = join(STATE_DIR, name);
-    if (other !== file && /^[a-z0-9-]{1,128}\.json$/i.test(name)) rmSync(other, { force: true });
-  }
-
   const claim = `${file}.${process.pid}.${randomUUID()}.claim`;
   try {
     renameSync(file, claim);
@@ -39,11 +32,19 @@ function consumeSnapshots(store, file, udid) {
   try {
     const entry = readJsonSafe(claim, null);
     if (entry?.udid != null && typeof entry.udid !== 'string') return;
-    if (entry?.snapshotId && Array.isArray(entry.marks) && phoneKey(entry.udid) === phoneKey(udid)) {
-      store.byDevice.set(phoneKey(udid), entry);
-    }
+    if (!entry?.snapshotId || !Array.isArray(entry.marks) || phoneKey(entry.udid) !== phoneKey(udid)) return;
+    if (!Number.isFinite(entry.expiresAtMs)) return;
+    store.byDevice.set(phoneKey(udid), entry);
+    if (store.now() >= entry.expiresAtMs) return;
   } finally {
     unlinkSync(claim);
+  }
+
+  // Default and named marks can refer to the same phone.
+  const names = udid ? [`${phoneKey(null)}.json`] : readdirSync(STATE_DIR);
+  for (const name of names) {
+    const other = join(STATE_DIR, name);
+    if (other !== file && /^[a-z0-9-]{1,128}\.json$/i.test(name)) rmSync(other, { force: true });
   }
 }
 
@@ -136,7 +137,7 @@ if (!isInput) {
   const refused = pausedCall(pauseController, udid);
   if (refused) {
     result = refused;
-  } else if ((cmd === 'tap' || cmd === 'scroll') && !existsSync(file)) {
+  } else if (!existsSync(file)) {
     result = {
       state: 'failed',
       path: 'som',
