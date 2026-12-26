@@ -70,7 +70,7 @@ fn cli2_every_command_shows_its_flags() {
         ("record-script", "ifa record-script [OPTIONS] <ACTION>", &["--name <NAME>"]),
         ("batch", "ifa batch [OPTIONS] <FILE>", &["--check-ready"]),
         ("script", "ifa script [OPTIONS] <FILE>", &["--arg <K=V>", "--check-ready"]),
-        ("run", "ifa run [OPTIONS] <NAME>", &["--arg <K=V>", "--check-ready"]),
+        ("run", "ifa run [OPTIONS] <NAME>", &["--arg <K=V>", "--check-ready", "--phones <all|UDID,...>"]),
         ("scripts", "ifa scripts [OPTIONS]", &[]),
         ("mcp", "ifa mcp [OPTIONS]", &["--tools <TOOLS>"]),
         ("dnd", "ifa dnd [OPTIONS] <ACTION>", &[]),

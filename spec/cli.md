@@ -63,7 +63,7 @@ Phone column: **no** = runs without selecting a phone; **CLI** = selects a phone
 | `record-script` | `<ACTION>` (`start`/`stop`/`status`) | `--name <NAME>` (string, none) | daemon (request kind `record_script`, `scripting.md` §1.7) |
 | `batch` | `<FILE>` (path or `-` for stdin) | `--check-ready` (bool; check the phone first, `scripting.md` §1.7) | daemon |
 | `script` | `<FILE>` (path or `-` for stdin) | `--arg <K=V>` (repeatable string); `--check-ready` (bool; check the phone first, `scripting.md` §1.7) | daemon |
-| `run` | `<NAME>` | `--arg <K=V>` (repeatable string); `--check-ready` (bool; check the phone first, `scripting.md` §1.7) | daemon (request kind `script`) |
+| `run` | `<NAME>` | `--arg <K=V>` (repeatable string); `--check-ready` (bool; check the phone first, `scripting.md` §1.7); `--phones <all\|UDID,...>` (string, none; several phones at once, section 3.10) | daemon (request kind `script`) |
 | `scripts` | — | — | no |
 | `mcp` | — | `--tools <TOOLS>` (comma separated list, none = all) | CLI (stdio server, `mcp.md`) |
 | `dnd` | `<ACTION>` (`on`/`off`/`status`) | — | daemon |
@@ -84,7 +84,7 @@ are passed to the daemon, which refuses a bad one with `invalid_argument` (detai
 
 Order of work for a daemon command: parse flags → select the phone (section 5) → build the request arguments →
 send. So a phone-selection failure wins over a bad argument: `ifa swipe nonsense,1` with no phone connected fails with
-`no_device`, not `invalid_argument`.
+`no_device`, not `invalid_argument`. `run --phones` has its own order (section 3.10).
 
 The request arguments each command sends are listed in `daemon.md` §5. Local checks the CLI does, each failing with
 `outcome: "not_sent"`, `error.code: "invalid_argument"` and exit 1 without contacting the daemon:
@@ -98,6 +98,8 @@ The request arguments each command sends are listed in `daemon.md` §5. Local ch
 | `batch` | the text is not JSON | `<file>: not JSON: <parser error>` |
 | `batch` | the JSON is not an array | `batch needs a JSON array of steps` |
 | `run` | the name ends in `.js`, is empty, starts with `.`, or contains `/`, `\`, `:` or NUL | `"<name>" is a file, not the name of a saved script` (with a hint to use `ifa script <file>`) |
+| `run` | `--phones` is not `all` or a comma-separated list of UDIDs (1 to 128 ASCII letters, digits or `-` each; an empty value, an empty entry, a space and `all` inside a list are refused) | ``--phones takes `all` or UDIDs separated by commas, not "<value>"`` (with a hint to use `ifa devices`) |
+| `run` | `--phones` with a non-empty `--udid` | `--phones and --udid cannot be used together` |
 | `run` | no personal or built-in script by that name | code `script_not_found`, message `no script named "<name>"`, hint names `ifa scripts` and the personal scripts folder |
 
 `--env NAME=value` splits at the first `=`: `TOKEN=a=b` gives `TOKEN` → `a=b`; `EMPTY=` gives an empty value.
@@ -202,6 +204,37 @@ never quote screen text or phone ids. The check is a snapshot that takes at most
 by then is `unknown` with reason `no answer in time`. With no phone selected it fails like any command
 (`no_device` / `multiple_devices`). Like `doctor`, `ready: false` is still exit 0.
 
+### 3.10 `run --phones`
+
+`ifa run <name> --phones <all|UDID,...>` runs one saved script, with the same `--arg` values, on several phones at the
+same time and prints one result when every phone has answered.
+
+Order of work: read the selection → build the request (script name, `--arg`) → for `all`, list the phones → send. A
+failure in any step before the send is one ordinary failure (`not_sent`, exit 1, no `phones`) and no daemon is
+contacted or started.
+
+- `all` (any letter case) is every phone usbmuxd lists, one per UDID, in listing order. `IFA_UDID` and the config's
+  `udid` are not read. No phone → `no_device`; usbmuxd unreachable → `usbmuxd_unreachable` (section 5).
+- Listed UDIDs are used as given and need not be connected. One UDID given twice, in any letter case, runs once, at its
+  first place in the list.
+- Each phone gets its own request, to its own daemon, addressed to that phone: an uncertain result pauses only the phone
+  it came from, and a paused phone answers `paused_for_human` in its own row. `--check-ready` checks each phone
+  separately. A phone that fails, or whose daemon is lost, changes nothing for the others.
+
+The result is the normal envelope with these fields:
+
+| Field | Value |
+|---|---|
+| `count` | phones in the selection |
+| `passed`, `failed` | how many phones answered `ok: true`, and how many did not |
+| `phones` | `[{udid, result}]` in selection order; `result` is the phone's own reply, unchanged |
+
+`ok` is true only when every phone passed. Otherwise the code is `phones_failed`, message
+`<failed> of <count> phones failed` (exact form), with a hint to read each phone's result before running again. The
+outcome is `not_sent` only when no phone was sent any input: every row has `inputs_sent: 0` and an outcome other than
+`unknown`, or has no `inputs_sent` and the outcome `not_sent`. In every other failure it is `unknown`. Exit codes follow
+section 4.2.
+
 ## 4. Output and exit codes
 
 ### 4.1 The result envelope (JSON)
@@ -268,7 +301,8 @@ Used by every command marked CLI or daemon in section 3. First match wins:
 All are `not_sent`, exit 1. Selection writes a `device_selection` event (`config-env.md` §4) when it had to list.
 `ifa mcp` uses this selection for its default phone, but starts with no default instead of failing on
 `multiple_devices`; its calls then pick a phone with a `udid` argument (`mcp.md` "Several phones"). Separate CLI calls
-with different `--udid` values run at the same time, each against its own phone's daemon.
+with different `--udid` values run at the same time, each against its own phone's daemon. `run --phones` names its
+phones itself and does not use this selection (section 3.10).
 
 A UDID given by flag, env or config is used as is; it need not be connected (the request may then fail on the phone
 side). Selection does not consult saved Wi-Fi addresses; the connection layer does (`device-protocol.md`).
@@ -292,6 +326,10 @@ failure, `→` a hint or action, `·` a candidate, `⚠` a warning, `!` a doctor
   <type observation lines>         (6.3)
   <elapsed> ms
 ```
+
+`run --phones` prints its rows instead, passed or failed: per phone `✓ <udid>` or
+`✗ <udid>  <code> (<outcome>): <message>` (the message on one line), then
+`<passed> passed, <failed> failed  <elapsed> ms`. A failure before any phone was contacted has the form above.
 
 ### 6.2 Success, per command
 
@@ -425,3 +463,8 @@ its own language the same way in its own process (its environment is inherited f
     together each answer from their own phone, and their requests overlap in time.
 21. `ifa record-script start --name 정보-보기` sends `record_script {"action":"start","name":"정보-보기"}`;
     `ifa record-script stop` sends `{"action":"stop","name":null}`.
+22. The same two phones: `ifa run settings-version --phones all` gives two rows in listing order, exit 0, and the two
+    runs overlap in time. When B fails with `not_sent` and A passed with `inputs_sent: 1`: `phones_failed`, `unknown`,
+    exit 2, and each row holds that phone's own reply. When neither phone was sent input: `not_sent`, exit 1.
+23. `--phones ""`, a malformed UDID, `--phones` with `--udid`, or an unknown script name: one failure, exit 1, and no
+    daemon is contacted.

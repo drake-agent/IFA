@@ -1,7 +1,8 @@
 //! Several phones from one agent session (mcp.md "Several phones", cli.md
 //! §5): two fake phones, each with its own fake daemon, behind a fake
 //! usbmuxd that lists both. Calls carry `udid`; calls to different phones
-//! overlap, calls to one phone keep their order.
+//! overlap, calls to one phone keep their order. `ifa run --phones` runs one
+//! saved script on both from one command (cli.md §3.10).
 
 mod common;
 
@@ -385,4 +386,203 @@ fn cli_calls_to_two_phones_overlap() {
     assert_eq!((code(&oa), code(&ob)), (0, 0));
     let (a, b) = (p.spans_of(A)[0], p.spans_of(B)[0]);
     assert!(a.0 < b.1 && b.0 < a.1, "the two CLI calls did not overlap");
+}
+
+// ---- `ifa run --phones` ----
+
+/// Two phones behind the fake usbmuxd, each daemon answering a request after
+/// `delay` with `reply` (`None` closes the connection without an answer).
+fn phones_answering(a: (Duration, Option<Value>), b: (Duration, Option<Value>)) -> Phones {
+    let sb = Sandbox::new();
+    std::fs::create_dir_all(sb.state()).unwrap();
+    let mux = sb.dir.path().join("mux");
+    fake_usbmuxd(&mux, 2);
+    let spans: Spans = Arc::new(Mutex::new(Vec::new()));
+    let start = |udid: &'static str, (delay, reply): (Duration, Option<Value>)| {
+        let spans = spans.clone();
+        FakeDaemon::start(&sb.sock(udid), move |_| {
+            let began = Instant::now();
+            std::thread::sleep(delay);
+            spans.lock().unwrap().push((udid.to_string(), began, Instant::now()));
+            reply.as_ref().map(Value::to_string)
+        })
+    };
+    let (a, b) = (start(A, a), start(B, b));
+    Phones { sb, mux, a, b, spans }
+}
+
+/// A script run that passed after `inputs` input calls.
+fn passed(inputs: u64) -> Value {
+    json!({"ok": true, "outcome": "done", "elapsed_ms": 7, "outputs": {"version": "26.1"}, "logs": [],
+           "calls": 3, "inputs_sent": inputs})
+}
+
+/// A script run that failed before it sent any input.
+fn failed_before_input() -> Value {
+    json!({"ok": false, "outcome": "not_sent", "elapsed_ms": 4, "line": 3, "inputs_sent": 0,
+           "error": {"code": ifa::codes::SCRIPT_FAILED, "message": "no \"About\" row", "hint": "look"}})
+}
+
+fn row<'a>(v: &'a Value, udid: &str) -> &'a Value {
+    let rows = v["phones"].as_array().unwrap_or_else(|| panic!("no phones: {v}"));
+    &rows.iter().find(|r| r["udid"] == udid).unwrap_or_else(|| panic!("no row {udid}: {v}"))["result"]
+}
+
+const AT_ONCE: Duration = Duration::ZERO;
+
+// Real case: Drake checks the iOS version of every phone on the Mac at once.
+#[test]
+fn run_on_all_phones_overlaps_and_reports_one_row_per_phone() {
+    let p = phones_answering((WORK, Some(passed(2))), (WORK, Some(passed(2))));
+    let o = p.cmd().args(["run", "settings-version", "--phones", "all", "--arg", "k=v"]).output().unwrap();
+    let v = json_out(&o);
+    assert_eq!(code(&o), 0, "{v}");
+    assert_eq!((&v["ok"], &v["outcome"]), (&json!(true), &json!("done")));
+    assert_eq!((&v["count"], &v["passed"], &v["failed"]), (&json!(2), &json!(2), &json!(0)));
+    assert_eq!(v["phones"], json!([{"udid": A, "result": passed(2)}, {"udid": B, "result": passed(2)}]));
+    let (ra, rb) = (p.a.requests(), p.b.requests());
+    assert_eq!((ra.len(), rb.len()), (1, 1));
+    assert_eq!(ra[0]["cmd"], "script");
+    assert_eq!(ra[0]["args"]["script"], "settings-version");
+    assert_eq!(ra[0]["args"]["args"], json!({"k": "v"}));
+    assert_eq!(ra[0]["args"], rb[0]["args"], "the phones got different requests");
+    let (a, b) = (p.spans_of(A)[0], p.spans_of(B)[0]);
+    assert!(a.0 < b.1 && b.0 < a.1, "the two phones' runs did not overlap");
+}
+
+// Real case: one phone sits on another screen, so its script stops, while the
+// other phone's run goes through.
+#[test]
+fn run_with_one_failing_phone_keeps_each_result_and_is_unknown() {
+    let p = phones_answering((AT_ONCE, Some(passed(1))), (AT_ONCE, Some(failed_before_input())));
+    let list = format!("{A},{B}");
+    let o = p.cmd().args(["run", "settings-version", "--phones", &list]).output().unwrap();
+    let v = json_out(&o);
+    assert_eq!(code(&o), 2, "{v}");
+    assert_eq!((&v["ok"], &v["outcome"]), (&json!(false), &json!("unknown")));
+    assert_eq!(v["error"]["code"], "phones_failed");
+    assert_eq!(v["error"]["message"], "1 of 2 phones failed");
+    assert!(v["error"]["hint"].as_str().unwrap().contains("`phones`"), "{v}");
+    assert_eq!((&v["count"], &v["passed"], &v["failed"]), (&json!(2), &json!(1), &json!(1)));
+    assert_eq!(row(&v, A), &passed(1));
+    assert_eq!(row(&v, B), &failed_before_input());
+
+    let o = p.cmd().args(["--human", "run", "settings-version", "--phones", &list]).output().unwrap();
+    assert_eq!(code(&o), 2);
+    let text = String::from_utf8(o.stdout).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert_eq!(lines[0], format!("✓ {A}"));
+    assert_eq!(lines[1], format!("✗ {B}  {} (not_sent): no \"About\" row", ifa::codes::SCRIPT_FAILED));
+    assert!(lines[2].starts_with("1 passed, 1 failed  ") && lines[2].ends_with(" ms"), "{text}");
+}
+
+// Real case: every phone is paused or on the wrong screen, so the whole
+// command is safe to repeat; a phone that only read the screen does not
+// change that.
+#[test]
+fn run_that_sent_nothing_anywhere_is_not_sent() {
+    for a in [failed_before_input(), passed(0)] {
+        let p = phones_answering((AT_ONCE, Some(a)), (AT_ONCE, Some(failed_before_input())));
+        let o = p.cmd().args(["run", "settings-version", "--phones", "all"]).output().unwrap();
+        let v = json_out(&o);
+        assert_eq!(code(&o), 1, "{v}");
+        assert_eq!(v["outcome"], "not_sent");
+        assert_eq!(v["error"]["code"], "phones_failed");
+    }
+}
+
+// Real case: one phone's daemon dies mid-run while the other phone still works.
+#[test]
+fn run_with_a_lost_daemon_still_waits_for_the_other_phone() {
+    let p = phones_answering((WORK, Some(passed(0))), (AT_ONCE, None));
+    let o = p.cmd().args(["run", "settings-version", "--phones", "all"]).output().unwrap();
+    let v = json_out(&o);
+    assert_eq!(code(&o), 2, "{v}");
+    assert_eq!(row(&v, A), &passed(0));
+    assert_eq!(row(&v, B)["error"]["code"], ifa::codes::DAEMON_CONNECTION_LOST);
+    assert_eq!(row(&v, B)["outcome"], "unknown");
+    assert_eq!(v["outcome"], "unknown");
+    assert_eq!(p.b.requests().len(), 1, "the lost request was sent again");
+}
+
+// Real case: a UDID pasted twice, once in lower case, must not run twice.
+#[test]
+fn run_on_one_phone_named_twice_runs_once() {
+    let p = phones_answering((AT_ONCE, Some(passed(0))), (AT_ONCE, Some(passed(0))));
+    let list = format!("{A},{}", A.to_ascii_lowercase());
+    let o = p.cmd().args(["run", "settings-version", "--phones", &list]).output().unwrap();
+    let v = json_out(&o);
+    assert_eq!(code(&o), 0, "{v}");
+    assert_eq!(v["phones"], json!([{"udid": A, "result": passed(0)}]));
+    assert_eq!((p.a.requests().len(), p.b.connections()), (1, 0));
+}
+
+// Real case: a shell with IFA_UDID exported for daily use; `all` still means
+// every phone, and an uncertain result must not pause the unnamed default.
+#[test]
+fn run_on_all_phones_ignores_the_default_phone() {
+    let p = phones_answering((AT_ONCE, Some(passed(0))), (AT_ONCE, Some(passed(0))));
+    let mut c = p.cmd();
+    c.env("IFA_UDID", A).args(["run", "settings-version", "--phones", "all", "--check-ready"]);
+    let o = c.output().unwrap();
+    assert_eq!(code(&o), 0, "{}", json_out(&o));
+    for d in [&p.a, &p.b] {
+        let r = d.requests();
+        assert_eq!(r.len(), 1);
+        assert!(r[0].get("default_scope").is_none(), "{}", r[0]);
+        assert_eq!(r[0]["args"]["check_ready"], true, "{}", r[0]);
+    }
+}
+
+// Real case: a typo in the command must not start the script on some phones.
+#[test]
+fn run_with_a_bad_selection_contacts_no_phone() {
+    let p = phones_answering((AT_ONCE, Some(passed(0))), (AT_ONCE, Some(passed(0))));
+    let bad = ifa::codes::INVALID_ARGUMENT;
+    let (malformed, trailing, mixed) = (format!("{A},../x"), format!("{A},"), format!("{A},all"));
+    let cases: &[(&[&str], &str)] = &[
+        (&["run", "settings-version", "--phones", ""], bad),
+        (&["run", "settings-version", "--phones", &malformed], bad),
+        (&["run", "settings-version", "--phones", &trailing], bad),
+        (&["run", "settings-version", "--phones", &mixed], bad),
+        (&["run", "settings-version", "--phones", "all", "--udid", A], bad),
+        (&["run", "settings-version", "--phones", "all", "--arg", "novalue"], bad),
+        (&["run", "nosuch", "--phones", "all"], ifa::codes::SCRIPT_NOT_FOUND),
+    ];
+    for (args, want) in cases {
+        let o = p.cmd().args(*args).output().unwrap();
+        let v = json_out(&o);
+        assert_eq!(code(&o), 1, "{args:?}: {v}");
+        assert_eq!((&v["outcome"], &v["error"]["code"]), (&json!("not_sent"), &json!(want)), "{args:?}: {v}");
+        assert!(v.get("phones").is_none(), "{args:?}: {v}");
+    }
+    assert_eq!(p.a.connections() + p.b.connections(), 0);
+}
+
+// Real case: `--phones all` with the cables unplugged, or without usbmuxd.
+#[test]
+fn run_on_all_phones_with_none_listed_is_no_device() {
+    let sb = Sandbox::new();
+    let mux = sb.dir.path().join("mux");
+    let run = || {
+        let mut c = sb.cmd();
+        c.env("USBMUXD_SOCKET_ADDRESS", &mux).args(["run", "settings-version", "--phones", "all"]);
+        c.output().unwrap()
+    };
+    let o = run();
+    assert_eq!((code(&o), &json_out(&o)["error"]["code"]), (1, &json!(ifa::codes::USBMUXD_UNREACHABLE)));
+    fake_usbmuxd(&mux, 0);
+    let o = run();
+    assert_eq!((code(&o), &json_out(&o)["error"]["code"]), (1, &json!(ifa::codes::NO_DEVICE)));
+}
+
+// Real case: the command without the option, two phones plugged in.
+#[test]
+fn run_without_phones_still_needs_one_phone() {
+    let p = phones_answering((AT_ONCE, Some(passed(0))), (AT_ONCE, Some(passed(0))));
+    let o = p.cmd().args(["run", "settings-version"]).output().unwrap();
+    let v = json_out(&o);
+    assert_eq!((code(&o), &v["error"]["code"]), (1, &json!(ifa::codes::MULTIPLE_DEVICES)), "{v}");
+    assert_eq!(p.a.connections() + p.b.connections(), 0);
 }
