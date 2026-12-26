@@ -561,13 +561,17 @@ async fn daemon_budget_timeout_preserves_pause_error_and_inputs_sent() {
         874.0,
         vec![crate::device::fake::el("ok", "button", Some("OK"), (100.0, 400.0, 200.0, 60.0))],
     ));
-    let d = daemon_at(dir.path(), &fake, &[("batch", Duration::from_secs(1))], None);
+    // Long enough for a loaded machine to send both taps of the second batch.
+    let d = daemon_at(dir.path(), &fake, &[("batch", Duration::from_secs(4))], None);
     let ep = d.ep.clone();
+    let tap_wait = Duration::from_secs(6);
 
     let fake_watch = fake.clone();
     let sf = req_state.clone();
     let pauser = tokio::spawn(async move {
+        let until = Instant::now() + tap_wait;
         while fake_watch.with(|s| s.gestures.is_empty()) {
+            assert!(Instant::now() < until, "the budget ended before the tap");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         std::fs::write(&sf, r#"{"version":1,"paused":{"fake":{"udid":"FAKE","paused":true,"reason":"during sleep"}}}"#)
@@ -577,7 +581,7 @@ async fn daemon_budget_timeout_preserves_pause_error_and_inputs_sent() {
     let res = request_at(
         &ep,
         "batch",
-        json!({"steps": [{"tap": "OK"}, {"sleep": 3000}]}),
+        json!({"steps": [{"tap": "OK"}, {"sleep": 30000}]}),
         &Opts { stamp: "s".into(), spawn: false, pause_file: Some(req_state.clone()), default_scope: false },
     )
     .await
@@ -595,7 +599,9 @@ async fn daemon_budget_timeout_preserves_pause_error_and_inputs_sent() {
     let fake_watch2 = fake.clone();
     let sf2 = req_state.clone();
     let pauser2 = tokio::spawn(async move {
+        let until = Instant::now() + tap_wait;
         while fake_watch2.with(|s| s.gestures.len() < before_g + 2) {
+            assert!(Instant::now() < until, "the budget ended before both taps");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         std::fs::write(&sf2, r#"{"version":1,"paused":{"fake":{"udid":"FAKE","paused":true,"reason":"after 2-tap"}}}"#)
@@ -604,7 +610,7 @@ async fn daemon_budget_timeout_preserves_pause_error_and_inputs_sent() {
     let res2 = request_at(
         &ep,
         "batch",
-        json!({"steps": [{"tap": ["OK", "OK"]}, {"sleep": 3000}]}),
+        json!({"steps": [{"tap": ["OK", "OK"]}, {"sleep": 30000}]}),
         &Opts { stamp: "s".into(), spawn: false, pause_file: Some(req_state.clone()), default_scope: false },
     )
     .await
