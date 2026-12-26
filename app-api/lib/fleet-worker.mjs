@@ -28,7 +28,7 @@ function visionFailure(result, originalMessage) {
 
 export class FleetWorker {
   _kickDeviceWorker(udid) {
-    if (this._closed || this.corruptStateError) return;
+    if (this._closed || this.stateFile.corruptStateError) return;
     const key = phoneKey(udid);
     if (this._workers.has(key)) return;
     let deferred = false;
@@ -40,7 +40,7 @@ export class FleetWorker {
       .finally(() => {
         this._workers.delete(key);
         const q = this.deviceQueues.get(key) || [];
-        const ownsActive = this._ownedActiveKeys?.has(key) && this.activeJobs.has(key);
+        const ownsActive = this.stateFile.ownedActiveKeys.has(key) && this.activeJobs.has(key);
         if (!this._closed && q.length > 0 && !ownsActive && !this.pauseController.activePause(udid)) {
           if (deferred) {
             setTimeout(() => this._kickDeviceWorker(udid), 25).unref?.();
@@ -58,7 +58,7 @@ export class FleetWorker {
     while (!this._closed) {
       let diskState;
       try {
-        diskState = this._checkDiskState?.();
+        diskState = this.stateFile.check();
       } catch {
         return;
       }
@@ -69,7 +69,7 @@ export class FleetWorker {
         if (diskActive && (diskActive.state === 'running' || diskActive.state === 'paused_stuck')) {
           return 'disk_busy';
         }
-      } else if (diskState && !diskActiveId && this.activeJobs.has(key) && !this._ownedActiveKeys?.has(key)) {
+      } else if (diskState && !diskActiveId && this.activeJobs.has(key) && !this.stateFile.ownedActiveKeys.has(key)) {
         this.activeJobs.delete(key);
       }
       const localQueue = this.deviceQueues.get(key) || [];
@@ -77,7 +77,7 @@ export class FleetWorker {
       if (localQueue.length > 0 && diskQueue.length > 0 && Array.isArray(diskState?.jobs)) {
         const synced = [];
         for (const id of diskQueue) {
-          if (this._evictedJobIds?.has(id)) continue;
+          if (this.stateFile.evictedJobIds.has(id)) continue;
           const dj = diskState.jobs.find((j) => j?.jobId === id);
           if (!dj || dj.state !== 'queued') continue;
           if (!this.jobs.has(id)) this.jobs.set(id, dj);
@@ -92,7 +92,7 @@ export class FleetWorker {
           if (this._closed || this._workers.has(key)) return;
           let st;
           try {
-            st = this._checkDiskState?.();
+            st = this.stateFile.check();
           } catch {
             return;
           }
@@ -101,7 +101,7 @@ export class FleetWorker {
           if (pending.length === 0 || !Array.isArray(st?.jobs)) return;
           const adopted = [];
           for (const id of pending) {
-            if (this._evictedJobIds?.has(id)) continue;
+            if (this.stateFile.evictedJobIds.has(id)) continue;
             const dj = st.jobs.find((j) => j?.jobId === id);
             if (!dj || dj.state !== 'queued') continue;
             if (!this.jobs.has(id)) this.jobs.set(id, dj);
@@ -123,7 +123,7 @@ export class FleetWorker {
       if (diskState && Array.isArray(diskState.jobs)) {
         const diskJob = diskState.jobs.find((j) => j?.jobId === jobId);
         if (!diskJob) {
-          if (!this._dirtyJobIds?.has(jobId)) {
+          if (!this.stateFile.dirtyJobIds.has(jobId)) {
             this.jobs.delete(jobId);
             continue;
           }
@@ -136,7 +136,7 @@ export class FleetWorker {
         }
       }
 
-      this._ownedActiveKeys?.add(key);
+      this.stateFile.ownedActiveKeys.add(key);
       this.activeJobs.set(key, jobId);
       let execResult;
       try {
@@ -147,7 +147,7 @@ export class FleetWorker {
       }
       if (execResult === 'disk_busy' || execResult === 'paused') {
         this.activeJobs.delete(key);
-        this._ownedActiveKeys?.delete(key);
+        this.stateFile.ownedActiveKeys.delete(key);
         if (!queue.includes(jobId)) queue.unshift(jobId);
         return execResult === 'disk_busy' ? 'disk_busy' : undefined;
       }
@@ -166,7 +166,7 @@ export class FleetWorker {
 
       if (this.activeJobs.has(key)) {
         this.activeJobs.delete(key);
-        this._ownedActiveKeys?.delete(key);
+        this.stateFile.ownedActiveKeys.delete(key);
         this._saveState();
       }
       this._notifyWaiters(job);
@@ -220,7 +220,7 @@ export class FleetWorker {
     }
 
     dev.lastNetwork = { ip, region, checkedAt: new Date().toISOString() };
-    this._saveDevices({ patchFields: new Map([[phoneKey(dev.udid), { lastNetwork: dev.lastNetwork }]]) });
+    this.registry.save({ patchFields: new Map([[phoneKey(dev.udid), { lastNetwork: dev.lastNetwork }]]) });
     this._log(dev.udid, 'network_check', { stage, ip, region });
 
     if (netCfg.expectedIp && ip !== netCfg.expectedIp) {
@@ -295,9 +295,9 @@ export class FleetWorker {
       setJobState(job, 'failed', 'evicted on disk');
       job.error = { code: 'job_evicted', message: 'Job was already finalized or evicted by another manager' };
     }
-    this._dirtyJobIds?.delete(job.jobId);
+    this.stateFile.dirtyJobIds.delete(job.jobId);
     this.activeJobs.delete(key);
-    this._ownedActiveKeys?.delete(key);
+    this.stateFile.ownedActiveKeys.delete(key);
     return true;
   }
 
@@ -311,7 +311,7 @@ export class FleetWorker {
     job.stuckScreenshotPath = null;
     job.error = { code, message, stepId, outcomeUnknown };
     job.updatedAt = new Date().toISOString();
-    this._dirtyJobIds?.add(job.jobId);
+    this.stateFile.dirtyJobIds.add(job.jobId);
 
     this.pauseController.clearPersistError(job.udid);
     if (code === 'paused_for_human') {
@@ -322,7 +322,7 @@ export class FleetWorker {
         persist: false,
       });
     }
-    this._syncedPauseKeys?.delete(key);
+    this.stateFile.syncedPauseKeys.delete(key);
     const stuckJob = !preClaim && job.claimId
       ? { jobId: job.jobId, activeKey: key, claimId: job.claimId, outcomeUnknown }
       : null;
@@ -392,7 +392,7 @@ export class FleetWorker {
 
   async _executeJob(job) {
     const key = phoneKey(job.udid);
-    this._syncDevicesFromDisk?.();
+    this.registry.syncFromDisk();
     const dev = this.devices.get(key);
     const now = new Date().toISOString();
     const startedAt = job.startedAt || now;
@@ -424,7 +424,7 @@ export class FleetWorker {
     job.claimId = claimId;
     if (!job.startedAt) job.startedAt = startedAt;
     job.updatedAt = now;
-    this._dirtyJobIds?.add(job.jobId);
+    this.stateFile.dirtyJobIds.add(job.jobId);
     this._log(job.udid, 'job_started', {
       jobId: job.jobId,
       workflow: job.workflow.name,
@@ -528,7 +528,7 @@ export class FleetWorker {
     job.finishedAt = finishedAt;
     job.updatedAt = finishedAt;
     this.activeJobs.delete(key);
-    this._ownedActiveKeys?.delete(key);
+    this.stateFile.ownedActiveKeys.delete(key);
     this._log(job.udid, 'job_done', {
       jobId: job.jobId,
       workflow: job.workflow.name,
@@ -552,11 +552,11 @@ export class FleetWorker {
     job.claimId = null;
     job.updatedAt = new Date().toISOString();
     this.activeJobs.delete(key);
-    this._ownedActiveKeys?.delete(key);
+    this.stateFile.ownedActiveKeys.delete(key);
     const q = (this.deviceQueues.get(key) || []).filter((id) => id !== job.jobId);
     q.unshift(job.jobId);
     this.deviceQueues.set(key, q);
-    this._dirtyJobIds?.add(job.jobId);
+    this.stateFile.dirtyJobIds.add(job.jobId);
     if (!this._saveState({ verifyRunningJob, prependQueue: [{ key, jobId: job.jobId }] })) {
       this._handleOwnershipLost(job, key);
     }
@@ -605,7 +605,7 @@ export class FleetWorker {
       setJobState(job, 'paused_stuck', 'paused mid-job');
       job.stuckReason = result.heldBy.reason;
       job.heldByPause = true;
-      this._dirtyJobIds?.add(job.jobId);
+      this.stateFile.dirtyJobIds.add(job.jobId);
       if (!this._saveState({ verifyRunningJob }) && this._handleOwnershipLost(job, key)) {
         return 'ownership_lost';
       }
@@ -621,7 +621,7 @@ export class FleetWorker {
       at: new Date().toISOString(),
     });
     job.updatedAt = new Date().toISOString();
-    this._dirtyJobIds?.add(job.jobId);
+    this.stateFile.dirtyJobIds.add(job.jobId);
 
     if (result.ok) {
       // A failed network check after this step must never repeat a successful input.
@@ -662,7 +662,7 @@ export class FleetWorker {
       job.error = { code, message, stepId: step.id };
       job.finishedAt = new Date().toISOString();
       job.updatedAt = job.finishedAt;
-      this._dirtyJobIds?.add(job.jobId);
+      this.stateFile.dirtyJobIds.add(job.jobId);
       this._log(job.udid, 'job_failed', { jobId: job.jobId, code, message });
     }
     return false;
@@ -684,7 +684,7 @@ export class FleetWorker {
     const error = runnerError(res, 'step_failed', retry ? 'Script retry failed after vision recovery' : 'Script step failed');
     if (error.code === 'paused_for_human') {
       try {
-        this._checkDiskState?.();
+        this.stateFile.check();
       } catch {
         // Corrupt state already sets an in-memory global pause.
       }
@@ -886,7 +886,7 @@ export class FleetWorker {
           const error = runnerError(res, 'step_failed', 'Verification recipe returned an uncertain or guarded outcome');
           if (error.code === 'paused_for_human') {
             try {
-              this._checkDiskState?.();
+              this.stateFile.check();
             } catch {
               // Corrupt state already sets an in-memory global pause.
             }
