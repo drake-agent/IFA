@@ -132,7 +132,7 @@ pub(crate) async fn fresh(ctx: &mut Ctx, full: bool) -> Res<Reading> {
 /// On a phone with several displays, points from a reading that could not
 /// tell its display are not sent (media.md §3.5).
 pub(crate) fn check_display(ctx: &Ctx, screen: &Screen) -> Res<()> {
-    use crate::device::phone::input::display_unknown;
+    use crate::device::phone::aim::display_unknown;
 
     if ctx.session.several_displays() && screen.display.is_none() {
         let why = screen.display_unknown.as_deref().unwrap_or("the reading did not say");
