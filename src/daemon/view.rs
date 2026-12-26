@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{Back, Daemon, ctx_of, final_reply, ms, take_turn};
+use super::request::take_turn;
+use super::response::{Back, final_reply};
+use super::{Daemon, ctx_of, ms};
 use crate::client::Conn;
 use crate::i18n::t;
 use crate::reply::{Fail, envelope};

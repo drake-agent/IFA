@@ -9,12 +9,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use tokio::io::AsyncBufReadExt;
 
 use super::*;
 use crate::client::{Opts, request_at, request_line};
 use crate::device::fake::{Fake, keyframe, screen};
 use crate::device::session::Session;
-use crate::reply::Outcome;
+use crate::reply::{Fail, Outcome};
 
 fn short_dir() -> tempfile::TempDir {
     tempfile::Builder::new().prefix("iphq").tempdir_in("/tmp").unwrap()
