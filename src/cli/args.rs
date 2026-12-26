@@ -302,6 +302,8 @@ commands! {
             arg: Vec<String> => (long = "arg", value_name = "K=V"),
             /// Check the phone is ready first; nothing is sent if a check fails
             check_ready: bool => (long),
+            /// Run on several phones at once: all, or UDIDs separated by commas
+            phones: Option<String> => (long, value_name = "all|UDID,..."),
         },
 
         /// List saved scripts

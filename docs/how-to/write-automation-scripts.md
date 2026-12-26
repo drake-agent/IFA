@@ -102,6 +102,14 @@ ifa scripts --human
 ifa run settings-version --human
 ```
 
+5. Run it on several phones at the same time. Use `all` for every connected phone, or list UDIDs separated by commas:
+
+```bash
+ifa run settings-version --phones all --human
+```
+
+The JSON result has one row per phone in `phones`. If `ok` is `false`, read each row's `result` before you run the script again: a phone that passed may already have received input.
+
 Personal scripts override built-in examples (`settings-version`, `calculator-multiply`, `clock-world-list`, `settings-list`) of the same name.
 
 ### Sandbox and safety rules for scripts

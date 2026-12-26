@@ -2,6 +2,7 @@
 //! it to the phone's daemon (or answer locally), print one result.
 
 pub mod args;
+mod phones;
 pub mod request;
 mod setup;
 pub mod wire;
@@ -115,6 +116,7 @@ async fn run(cli: Cli) -> i32 {
             Err(f) => fail_json(&f),
         },
         Command::Daemon => unreachable!("handled before the runtime runs"),
+        run @ Command::Run { phones: Some(list), .. } => phones::run(flag, list, run).await,
         other => send(flag, other).await,
     };
     print_result(name, &v, human)

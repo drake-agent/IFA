@@ -29,6 +29,8 @@ Quick lookup for CLI commands, MCP tools, selectors, configuration keys, environ
 3. `udid` in `config.toml`
 4. Sole iPhone reported by `usbmuxd` (0 phones → `no_device`; ≥ 2 phones → `multiple_devices`, except `ifa mcp` which starts with no default)
 
+`ifa run --phones` names its phones itself: it reads none of these and refuses `--udid`.
+
 ## CLI Commands
 
 Commands appear in canonical `ifa --help` order.
@@ -58,7 +60,7 @@ Commands appear in canonical `ifa --help` order.
 | `record-script` | `<start\|stop\|status>` | `--name <NAME>` | daemon |
 | `batch` | `<FILE>` (path or `-`) | `--check-ready` | daemon |
 | `script` | `<FILE>` (path or `-`) | `--arg <K=V>` (repeatable), `--check-ready` | daemon |
-| `run` | `<NAME>` | `--arg <K=V>` (repeatable), `--check-ready` | daemon |
+| `run` | `<NAME>` | `--arg <K=V>` (repeatable), `--check-ready`, `--phones <all\|UDID,...>` (several phones at once; one result with a row per phone) | daemon |
 | `scripts` | — | — | CLI (no phone) |
 | `mcp` | — | `--tools <LIST>` | CLI (stdio server) |
 | `dnd` | `<on\|off\|status>` | — | daemon |

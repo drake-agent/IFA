@@ -374,6 +374,28 @@ pub async fn select_phone(flag: Option<&str>) -> Res<String> {
 /// Step 4 of the selection alone: the one phone usbmuxd lists, or why
 /// there is not exactly one. Never reads the flag, env or config.
 pub async fn only_phone() -> Res<String> {
+    let listed = listed_phones(|n| n == 1).await?;
+    match listed.as_slice() {
+        [(udid, _)] => Ok(udid.clone()),
+        several => Err(Fail::not_sent(codes::MULTIPLE_DEVICES, format!("{} iPhones are connected", several.len()))
+            .hint(multiple_devices_hint())
+            .with("devices", devices_json(several))),
+    }
+}
+
+/// Every phone usbmuxd lists, one UDID each, in listing order; none is
+/// `no_device`. Never reads the flag, env or config.
+pub async fn all_phones() -> Res<Vec<String>> {
+    Ok(listed_phones(|n| n > 0).await?.into_iter().map(|(udid, _)| udid).collect())
+}
+
+fn devices_json(listed: &[(String, &'static str)]) -> Value {
+    listed.iter().map(|(u, c)| json!({"udid": u, "connection": c})).collect()
+}
+
+/// The phones usbmuxd lists, at least one, with the `device_selection` event
+/// noted; `fits` says whether that many phones answer the caller.
+async fn listed_phones(fits: fn(usize) -> bool) -> Res<Vec<(String, &'static str)>> {
     let started = Instant::now();
     let listing = match list_devices().await {
         Ok(l) => l,
@@ -388,17 +410,13 @@ pub async fn only_phone() -> Res<String> {
         }
     };
     let summary = listing.summary();
-    let devices: Vec<Value> = summary.iter().map(|(u, c)| json!({"udid": u, "connection": c})).collect();
     let ms = started.elapsed().as_millis() as u64;
-    let status = if summary.len() == 1 { "ok" } else { "error" };
-    events::record("device_selection", status, ms, json!({"devices": devices, "count": summary.len()}));
-    match summary.len() {
-        0 => Err(Fail::not_sent(codes::NO_DEVICE, "no iPhone is connected").hint(no_device_hint())),
-        1 => Ok(summary[0].0.clone()),
-        n => Err(Fail::not_sent(codes::MULTIPLE_DEVICES, format!("{n} iPhones are connected"))
-            .hint(multiple_devices_hint())
-            .with("devices", Value::Array(devices))),
+    let status = if fits(summary.len()) { "ok" } else { "error" };
+    events::record("device_selection", status, ms, json!({"devices": devices_json(&summary), "count": summary.len()}));
+    if summary.is_empty() {
+        return Err(Fail::not_sent(codes::NO_DEVICE, "no iPhone is connected").hint(no_device_hint()));
     }
+    Ok(summary)
 }
 
 #[cfg(test)]
