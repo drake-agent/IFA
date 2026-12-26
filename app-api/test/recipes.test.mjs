@@ -901,6 +901,16 @@ test('500 toss-accounts lists keep distinct rows and count pinned top and bottom
   }
 });
 
+test('kakao-chats keeps same-name rooms on the same date and skips a repeated row after scrolling', () => {
+  const first = '모임, 공지, 어제, 읽지 않은 메시지 1';
+  const second = '모임, 일정, 어제, 읽지 않은 메시지 2';
+  const { chats } = readList('kakao-chats', [
+    [listElement(first, 500)],
+    [listElement(first, 180), listElement(second, 260)],
+  ]);
+  assert.deepEqual(chats.map((chat) => chat.rawLabel), [first, second]);
+});
+
 test('kakao-send-prepare and kakao-send-confirm enforce exact room matching (never partial match)', () => {
   const wrongRoomScreen = makeReading([
     { id: 'h1', role: 'header', label: '엄마 모임 4', frame: { x: 120, y: 54, w: 150, h: 28 } },

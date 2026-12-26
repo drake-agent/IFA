@@ -586,12 +586,28 @@ test('standalone tap consumes the persisted mark across CLI invocations', (t) =>
   assert.equal(inputs().length, 1);
 });
 
-test('standalone type and scroll send no input without a snapshot to claim', (t) => {
-  const { som, inputs } = standalone(t);
-  for (const args of [['type', '@e1', 'hello'], ['scroll', 'down']]) {
+test('standalone inputs preserve named snapshots without a usable default snapshot', (t) => {
+  const { som, inputs, snapshots } = standalone(t);
+  const phones = ['phone-a', 'phone-b'];
+  for (const udid of phones) assert.equal(som('observe', '--udid', udid).status, 0);
+  const readNamed = () => phones.map((udid) => readFileSync(join(snapshots, `${udid}.json`), 'utf8'));
+  const before = readNamed();
+  for (const args of [['type', '@e1', 'hello'], ['tap', '@e1'], ['scroll', 'down']]) {
     const result = som(...args);
     assert.equal(result.error?.code, 'no_active_snapshot');
     assert.equal(result.status, 1);
+  }
+  assert.deepEqual(readNamed(), before);
+  const snapshot = { ...JSON.parse(before[0]), udid: null };
+  for (const [invalid, code] of [
+    ['{', 'no_active_snapshot'],
+    [before[0], 'no_active_snapshot'],
+    [JSON.stringify({ ...snapshot, expiresAtMs: Date.now() - 1_000 }), 'stale_snapshot'],
+    [JSON.stringify({ ...snapshot, expiresAtMs: null }), 'no_active_snapshot'],
+  ]) {
+    writeFileSync(join(snapshots, 'default.json'), invalid);
+    assert.equal(som('tap', '@e1').error?.code, code);
+    assert.deepEqual(readNamed(), before);
   }
   assert.deepEqual(inputs(), []);
 });

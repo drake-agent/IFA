@@ -6,7 +6,8 @@ exit codes are in `cli.md`; screen readings and element fields are in `accessibi
 key, type and submit passes is in `guard.md`.
 
 A script or a batch runs on one phone: the one the call addresses (`--udid` or the MCP `udid` argument). No step,
-global or argument names another phone; to drive two phones at once, send two calls (`mcp.md` "Several phones").
+global or argument names another phone; to drive two phones at once, send two calls (`mcp.md` "Several phones"), or run
+one saved script on several phones with `ifa run <name> --phones <all|UDID,...>` (`cli.md` §3.10).
 
 Terms used below:
 
@@ -163,6 +164,8 @@ when no such frame exists. A syntax error reports the line it was found on.
   `ifa script <file>`. Non-ASCII names (`토스-지출`) are fine.
 - Not found → `not_sent` `script_not_found`, `no script named "<name>"` (exact), hint: list with `ifa scripts`;
   personal scripts live in `~/.config/ifa/scripts/<name>.js`.
+- `ifa run <name> --phones <all|UDID,...>` runs the script on each phone separately, with the same `--arg` values: each
+  phone has its own run, limits and result (`cli.md` §3.10). `ifa_run` runs on one phone.
 - `ifa scripts` / `ifa_scripts` → `{count, scripts: [{name, description, source}]}`: personal `*.js` files first,
   sorted by file name (name = file stem), then built-ins not shadowed by a personal file of the same name.
   `description` = the first non-blank line with `//` stripped and trimmed, if that line starts with `//`; else `""`.

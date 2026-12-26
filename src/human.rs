@@ -5,6 +5,10 @@ use serde_json::Value;
 /// Render a command's result. No trailing newline.
 pub fn render(cmd: &str, v: &Value) -> String {
     let mut out = Vec::new();
+    if let ("run", Some(rows)) = (cmd, v.get("phones").and_then(Value::as_array)) {
+        phones(v, rows, &mut out);
+        return out.join("\n");
+    }
     if v.get("ok") != Some(&Value::Bool(true)) {
         failure(v, &mut out);
         recovered(v, &mut out);
@@ -26,6 +30,27 @@ pub fn render(cmd: &str, v: &Value) -> String {
     }
     recovered(v, &mut out);
     out.join("\n")
+}
+
+/// `run --phones`: one line per phone, then the counts. A message of several
+/// lines is joined so a phone keeps its one line.
+fn phones(v: &Value, rows: &[Value], out: &mut Vec<String>) {
+    for row in rows {
+        let (udid, result) = (s(row, "udid").unwrap_or("?"), &row["result"]);
+        if result["ok"] == true {
+            out.push(format!("✓ {udid}"));
+            continue;
+        }
+        let error = |k: &str| s(&result["error"], k).unwrap_or("");
+        let message = error("message").split_whitespace().collect::<Vec<_>>().join(" ");
+        let outcome = s(result, "outcome").unwrap_or("unknown");
+        out.push(format!("✗ {udid}  {} ({outcome}): {message}", error("code")));
+    }
+    let mut counts = format!("{} passed, {} failed", v["passed"], v["failed"]);
+    if let Some(e) = elapsed(v) {
+        counts.push_str(&format!("  {e}"));
+    }
+    out.push(counts);
 }
 
 /// Script recordings a daemon left behind (`record_script`'s `recovered`):

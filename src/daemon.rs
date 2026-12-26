@@ -268,18 +268,23 @@ fn watchdog(daemon: std::sync::Weak<Daemon>) {
         let Some(d) = daemon.upgrade() else { return };
         let Some(r) = d.overdue() else { continue };
         let secs = (r.budget + d.extra).as_secs();
+        let mut daemon_paused = false;
         if r.may_send_input && !r.pause_files.is_empty() {
             let reason = format!("daemon_timeout after {secs} s: inspect the screen before resuming");
             let _ = crate::device::pause::UnknownHold::snapshot(&d.udid, &r.pause_files, reason, r.default_scope)
                 .save(&unknown_hold_path(&d.ep));
+            daemon_paused = true;
         }
         d.cleanup_files();
         if let Some(back) = r.back.as_ref().filter(|b| b.claim()) {
-            let f = Fail::unknown(
+            let mut f = Fail::unknown(
                 crate::codes::DAEMON_TIMEOUT,
                 format!("the daemon did not answer within {secs} s and was stopped"),
             )
             .hint(d.timeout_hint.clone());
+            if daemon_paused {
+                f = f.with("daemon_paused", json!(true));
+            }
             back.say(&f.to_json(ms(r.started)));
         }
         d.log_unwaited(format!("hung for {secs} s, stopping"));
@@ -603,8 +608,10 @@ async fn serve(daemon: Arc<Daemon>, conn: Conn, back: Option<Arc<Back>>) {
         || matches!(command.run, Run::Batch | Run::Script)
         || command.name == "dnd"
         || command.name == "doctor";
+    let allow_default_resume =
+        req.default_scope && state.unknown_hold.as_ref().is_none_or(|h| h.allows_default_resume());
     state.request_pause = req.pause_file;
-    state.request_default_scope = req.default_scope;
+    state.request_default_scope = allow_default_resume;
     state.in_flight_hold = may_send.then(|| hold_path.clone());
     let active_pause = pause_watch(
         &daemon,
@@ -621,12 +628,12 @@ async fn serve(daemon: Arc<Daemon>, conn: Conn, back: Option<Arc<Back>>) {
     if let Some(watch) = &active_pause
         && !watch.files().is_empty()
     {
-        state.note_pause(watch.files().to_vec(), may_send, req.default_scope);
+        state.note_pause(watch.files().to_vec(), may_send, allow_default_resume);
         if may_send && state.unknown_hold.is_none() {
             let reason =
                 format!("previous `{cmd}` ended abruptly before finishing: inspect the screen before resuming");
             let mut hold =
-                crate::device::pause::UnknownHold::snapshot(&daemon.udid, watch.files(), reason, req.default_scope);
+                crate::device::pause::UnknownHold::snapshot(&daemon.udid, watch.files(), reason, allow_default_resume);
             if let Err(err) = hold.save(&hold_path) {
                 state.request_pause = None;
                 state.request_default_scope = false;
@@ -714,7 +721,8 @@ async fn serve(daemon: Arc<Daemon>, conn: Conn, back: Option<Arc<Back>>) {
         || sends_input
         || command.name == "dnd"
         || command.name == "doctor";
-    if let Err(f) = &result
+    let mut result = result;
+    if let Err(f) = &mut result
         && f.outcome == crate::reply::Outcome::Unknown
         && let Some(watch) = &active_pause
         && !watch.files().is_empty()
@@ -724,10 +732,11 @@ async fn serve(daemon: Arc<Daemon>, conn: Conn, back: Option<Arc<Back>>) {
             let reason =
                 format!("previous `{cmd}` ended with unknown outcome ({}): inspect the screen before resuming", f.code);
             let mut hold =
-                crate::device::pause::UnknownHold::snapshot(&daemon.udid, watch.files(), reason, req.default_scope);
+                crate::device::pause::UnknownHold::snapshot(&daemon.udid, watch.files(), reason, allow_default_resume);
             let _ = hold.save(&hold_path);
             state.unknown_hold = Some(hold);
             keep_hold = true;
+            f.extra.insert("daemon_paused".into(), json!(true));
         }
     }
     state.request_pause = None;
@@ -769,8 +778,12 @@ async fn serve(daemon: Arc<Daemon>, conn: Conn, back: Option<Arc<Back>>) {
                 let reason = format!(
                     "previous `{cmd}` lost its client reply before finishing: inspect the screen before resuming"
                 );
-                let mut hold =
-                    crate::device::pause::UnknownHold::snapshot(&daemon.udid, watch.files(), reason, req.default_scope);
+                let mut hold = crate::device::pause::UnknownHold::snapshot(
+                    &daemon.udid,
+                    watch.files(),
+                    reason,
+                    allow_default_resume,
+                );
                 let _ = hold.save(&hold_path);
                 state.unknown_hold = Some(hold);
             } else {

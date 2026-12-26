@@ -203,7 +203,7 @@ pub fn build(command: &Command, now: std::time::Duration) -> Option<Res<Request>
             read_source(file)
                 .map(|code| gated(("script".to_string(), json!({"code": code, "args": args})), *check_ready))
         }),
-        Command::Run { name, arg, check_ready } => {
+        Command::Run { name, arg, check_ready, .. } => {
             arg_pairs(arg).and_then(|args| crate::scripts::run_request(name, args)).map(|r| gated(r, *check_ready))
         }
         Command::Debug { command } => Ok((command.clone(), Value::Null)),

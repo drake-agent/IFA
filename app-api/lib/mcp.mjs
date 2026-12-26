@@ -544,8 +544,12 @@ export function createAppApiMcpHandler(options = {}) {
       const res = await queue.enqueue({ app: spec.app, action: name, udid }, async () => {
         const raw = await runner.runRecipe(spec.recipe, spec.map(args), { udid });
         const call = recipeCall(raw);
-        if (call.state !== 'succeeded' && call.error?.outcome === 'unknown' &&
-            (call.error?.code === 'paused_for_human' || mayHaveSentInput(raw))) {
+        if (
+          call.state !== 'succeeded' &&
+          (raw?.daemon_paused === true ||
+            (call.error?.outcome === 'unknown' &&
+              (call.error?.code === 'paused_for_human' || mayHaveSentInput(raw))))
+        ) {
           pauseController.pinUnknownOutcome(
             udid,
             'Recipe input could not be verified. Check the phone before resuming.',

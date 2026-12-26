@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createAppServices } from '../lib/app-services.mjs';
@@ -3828,4 +3828,122 @@ test('Fleet merges external disk pauses, rejects invalid UTF-8 / mismatched udid
   const j38C = m38C.enqueue({ device: 'PHONE-38', workflow: steps('third') });
   await m38C.waitForJob(j38C.jobId, { timeoutMs: 2000 });
   assert.deepEqual(r38Calls, ['step1', 'verify-check', 'verify-check', 'second', 'third']);
+});
+
+test('explicit default resume writes resumed.default without clearing per-phone pauses, and daemon_paused syncs HTTP and MCP control state', async (t) => {
+  // R1: default resume writes resumed.default even when no default pause was stored, preserving named pauses & tokens.
+  const dirR1 = mkdtempSync(join(tmpdir(), 'ifa-fl-r1-'));
+  t.after(() => rmSync(dirR1, { recursive: true, force: true }));
+  const mR1 = new FleetManager({ stateDir: dirR1, captureScreenshotOnStuck: false, runner: {} });
+  t.after(() => mR1.close());
+  mR1.pauseAndPersist('PHONE-A', { reason: 'OTP' });
+  mR1.handleExternalResume('PHONE-B');
+  const beforeDisk = JSON.parse(readFileSync(join(dirR1, 'state.json'), 'utf8'));
+  const prevPhoneBToken = beforeDisk.resumed?.['phone-b'];
+  assert.equal(typeof prevPhoneBToken, 'string');
+  assert.equal(beforeDisk.resumed?.default, undefined);
+  const resDefault = mR1.handleExternalResume(null);
+  assert.equal(resDefault.wasPaused, false);
+  const afterDisk = JSON.parse(readFileSync(join(dirR1, 'state.json'), 'utf8'));
+  assert.equal(typeof afterDisk.resumed?.default, 'string', 'explicit default resume must persist resumed.default');
+  assert.equal(afterDisk.resumed?.['phone-b'], prevPhoneBToken, 'existing per-phone resume token must be preserved');
+  assert.equal(afterDisk.paused?.['phone-a']?.paused, true, 'existing per-phone pause must be preserved');
+
+  // R2 + R4 (HTTP): daemon_paused=true syncs control state even when failed_call is wait_for/not_sent or inputs_sent===1.
+  for (const [label, path, body, runnerResult] of [
+    [
+      'toss-accounts-wait-timeout',
+      'apps/toss/accounts',
+      { udid: 'PHONE-R2', unlockTimeoutMs: 2000 },
+      {
+        ok: false,
+        exitCode: 2,
+        outcome: 'unknown',
+        inputs_sent: 1,
+        daemon_paused: true,
+        failed_call: { cmd: 'wait_for', outcome: 'not_sent' },
+        error: { code: 'script_failed', message: 'auth wait timed out' },
+      },
+    ],
+    [
+      'coupang-product-no-failed-call',
+      'apps/coupang/product-details',
+      { udid: 'PHONE-R4', query: 'water' },
+      {
+        ok: false,
+        exitCode: 2,
+        outcome: 'unknown',
+        inputs_sent: 1,
+        daemon_paused: true,
+        error: { code: 'script_failed', message: 'search input not found' },
+      },
+    ],
+  ]) {
+    const dirHttp = mkdtempSync(join(tmpdir(), `ifa-fl-${label}-`));
+    t.after(() => rmSync(dirHttp, { recursive: true, force: true }));
+    let aiCalls = 0;
+    const srv = createAppApiServer({
+      host: '127.0.0.1',
+      apiToken: 'tok-fl',
+      confirmToken: 'confirm-fl',
+      fleetOptions: { stateDir: dirHttp },
+      runner: { async runRecipe() { return runnerResult; } },
+      aiFallback: async () => { aiCalls += 1; return { ok: true, answer: {} }; },
+    });
+    await new Promise((resolve) => srv.server.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise((resolve) => srv.server.close(resolve)));
+    const base = `http://127.0.0.1:${srv.server.address().port}`;
+    const headers = { authorization: 'Bearer tok-fl', 'content-type': 'application/json', connection: 'close' };
+    const resp = await fetch(`${base}/v1/${path}`, { method: 'POST', headers, body: JSON.stringify(body) }).then((r) => r.json());
+    assert.equal(resp.path, 'recipe', `${label}: daemon_paused must skip AI fallback`);
+    assert.equal(aiCalls, 0);
+    const ctrl = await fetch(`${base}/v1/devices/${body.udid}/control`, { headers }).then((r) => r.json());
+    assert.equal(ctrl.paused, true, `${label}: HTTP /control must report paused=true when daemon_paused=true`);
+  }
+
+  // R3 + R4 (MCP): daemon_paused=true syncs device_control_status for toss_accounts, toss_transactions, and coupang_product.
+  for (const [tool, toolArgs, runnerResult] of [
+    [
+      'toss_transactions',
+      { udid: 'PHONE-R3A', limit: 5 },
+      {
+        ok: false,
+        exitCode: 2,
+        outcome: 'unknown',
+        inputs_sent: 1,
+        daemon_paused: true,
+        failed_call: { cmd: 'wait_for', outcome: 'not_sent' },
+        error: { code: 'script_failed', message: 'auth wait timed out' },
+      },
+    ],
+    [
+      'coupang_product',
+      { udid: 'PHONE-R3B', query: 'water' },
+      {
+        ok: false,
+        exitCode: 2,
+        outcome: 'unknown',
+        inputs_sent: 1,
+        daemon_paused: true,
+        error: { code: 'script_failed', message: 'search input not found' },
+      },
+    ],
+  ]) {
+    const dirMcp = mkdtempSync(join(tmpdir(), `ifa-fl-mcp-${tool}-`));
+    t.after(() => rmSync(dirMcp, { recursive: true, force: true }));
+    const mcp = createAppApiMcpHandler({
+      fleetOptions: { stateDir: dirMcp },
+      runner: { async runRecipe() { return runnerResult; } },
+    });
+    t.after(() => mcp.fleet.close());
+    await mcp.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: tool, arguments: toolArgs } });
+    const statusRpc = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'device_control_status', arguments: { udid: toolArgs.udid } },
+    });
+    const parsed = JSON.parse(statusRpc.result.content[0].text);
+    assert.equal(parsed.control.paused, true, `${tool}: MCP device_control_status must report paused=true when daemon_paused=true`);
+  }
 });

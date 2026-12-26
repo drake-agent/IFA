@@ -98,6 +98,7 @@ export function recipeCall(result) {
 }
 
 export function mayHaveSentInput(result) {
+  if (result?.daemon_paused === true || result?.error?.daemon_paused === true) return true;
   const call = result.failed_call;
   // An unknown call stops the script, so every earlier call already settled.
   if (call) {

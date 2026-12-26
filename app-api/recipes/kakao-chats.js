@@ -95,7 +95,7 @@ for (;;) {
       el.label.includes(',');
     if (!isRow) continue;
     const parsed = parseChatRow(el.label);
-    const key = `${parsed.room}|${parsed.time || ''}`;
+    const key = parsed.rawLabel;
     if (seen.has(key)) continue;
     seen.add(key);
     chats.push(parsed);
