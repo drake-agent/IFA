@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
-use super::input::{self, Attempt, Host};
+use super::aim;
+use super::input::{Attempt, Host};
 use super::util::{is_transport_error, within};
 use super::{Phone, cdx, input_unavailable, save_count, streams};
 use crate::model::gesture::Gesture;
@@ -86,7 +87,7 @@ impl Phone {
     }
 
     fn several(&self) -> bool {
-        input::several(self.input_session.as_ref().and_then(|s| s.listed), self.touchscreens)
+        aim::several(self.input_session.as_ref().and_then(|s| s.listed), self.touchscreens)
     }
 }
 
@@ -116,9 +117,9 @@ impl Host for Phone {
             | Gesture::Pinch { on, .. } => {
                 if several {
                     let active = cdx::display_info(&mut self.info, t).await;
-                    input::aim(&s.screens, active, on).map_err(Attempt::Refused)?
+                    aim::aim(&s.screens, active, on).map_err(Attempt::Refused)?
                 } else {
-                    input::MAIN_TOUCHSCREEN
+                    aim::MAIN_TOUCHSCREEN
                 }
             }
         };
