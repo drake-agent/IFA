@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, MutexGuard, watch};
 
-use super::{Back, State};
+use super::State;
+use super::response::Back;
 
 /// What holds the session: its budget, when it started, and for a request,
 /// a second handle on its client's connection for the watchdog's last line.

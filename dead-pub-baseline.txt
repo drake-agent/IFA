@@ -68,7 +68,6 @@ src/connect.rs DirectProbe
 src/connect.rs identity_hint
 src/connect.rs success_hint
 src/daemon.rs IDLE_REASON
-src/daemon.rs STOPPED_REASON
 src/daemon.rs idle_exit_due
 src/daemon.rs known_command
 src/ddi.rs ALREADY

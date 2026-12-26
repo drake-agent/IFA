@@ -7,6 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
+use super::dispatch::scenario;
 use super::*;
 use crate::codes;
 use crate::config::ScriptConfig;
@@ -14,6 +15,8 @@ use crate::device::fake::{Fake, el, screen};
 use crate::device::session::Session;
 use crate::model::link::Battery;
 use crate::model::tree::Screen;
+use crate::registry::Run;
+use crate::reply::{Fields, Res, envelope};
 use crate::script::Calls;
 
 /// The daemon's calls over one fake phone.

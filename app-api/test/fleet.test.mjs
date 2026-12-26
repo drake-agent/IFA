@@ -988,7 +988,7 @@ test('fleet job lifecycle: every state is reachable from queued and TERMINAL is 
 });
 
 test('fleet job state is only written by setJobState and no cancelled state remains', () => {
-  for (const name of ['fleet.mjs', 'fleet-job-state.mjs']) {
+  for (const name of ['fleet.mjs', 'fleet-state.mjs', 'fleet-status.mjs', 'fleet-job-state.mjs']) {
     const src = readFileSync(resolve(__dirname, '..', 'lib', name), 'utf8');
     assert.doesNotMatch(src, /cancelled/, `${name} mentions cancelled`);
     const writes = src.split('\n').filter((line) => /\.state\s*=[^=]/.test(line));
