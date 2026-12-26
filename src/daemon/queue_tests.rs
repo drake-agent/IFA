@@ -997,10 +997,11 @@ async fn default_scoped_unknown_hold_clears_on_default_resume_without_weakening_
     let state_wd = dir_wd.path().join("state.json");
     let fake_wd = recordable();
     fake_wd.with(|s| s.fail_gesture = Some(Fail::unknown(crate::codes::INPUT_FAILED, "named-wd")));
+    // Long enough for a loaded machine to reach the setup tap and the read.
+    let budget_wd = Duration::from_secs(2);
     let d_wd = daemon_with(dir_wd.path(), &fake_wd, |d| {
         d.pause_file = Some(state_wd.clone());
-        d.budgets.insert("script", Duration::from_millis(80));
-        d.extra = Duration::from_millis(40);
+        d.budgets.insert("script", budget_wd);
     });
     let named_wd = Opts { pause_file: Some(state_wd.clone()), default_scope: false, ..opts() };
     let default_wd = Opts { pause_file: Some(state_wd.clone()), default_scope: true, ..opts() };
@@ -1008,8 +1009,9 @@ async fn default_scoped_unknown_hold_clears_on_default_resume_without_weakening_
     assert_eq!(err_wd["outcome"], "unknown", "{err_wd}");
     assert_eq!(err_wd["daemon_paused"], true, "{err_wd}");
 
-    // Hang a read-only unnamed script so watchdog fires while the named hold is active.
-    fake_wd.with(|s| s.read_blocks = Duration::from_secs(2));
+    // Hang a read-only unnamed script so watchdog fires while the named hold is active. The block
+    // outlasts budget + extra, so the budget timer cannot answer before the watchdog.
+    fake_wd.with(|s| s.read_blocks = budget_wd + EXTRA + Duration::from_secs(3));
     let wd_reply = request_at(&d_wd.ep, cmd_script, json!({"code": "read()"}), &default_wd).await.unwrap();
     assert_eq!(wd_reply["error"]["code"], crate::codes::DAEMON_TIMEOUT, "{wd_reply}");
     assert_eq!(wd_reply["daemon_paused"], true, "{wd_reply}");
@@ -1021,4 +1023,39 @@ async fn default_scoped_unknown_hold_clears_on_default_resume_without_weakening_
     let after_wd = request_at(&d_wd2.ep, cmd_key, key_a, &named_wd).await.unwrap();
     assert_eq!(after_wd["error"]["code"], crate::codes::PAUSED_FOR_HUMAN, "{after_wd}");
     assert_eq!(fake_wd.with(|s| s.key_presses.len()), 0);
+}
+
+// Real case: a slow tap or long press is still going out when the script
+// budget ends. Whether it reached the phone is unknown, so the daemon holds
+// the phone until a human resumes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tap_in_flight_when_the_script_budget_ends_holds_the_phone() {
+    let dir = short_dir();
+    let state = dir.path().join("state.json");
+    let fake = recordable();
+    let d = daemon_with(dir.path(), &fake, |d| {
+        d.pause_file = Some(state.clone());
+        d.budgets.insert("script", Duration::from_secs(2));
+    });
+
+    let ep = d.ep.clone();
+    let code = json!({"code": "tap({x:100,y:200}, {long_ms:30000})"});
+    let script = tokio::spawn(async move { request_at(&ep, "script", code, &opts()).await.unwrap() });
+    let until = Instant::now() + Duration::from_secs(5);
+    while fake.with(|s| s.gesture_log.is_empty()) {
+        assert!(Instant::now() < until, "the tap never started");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    let cut = script.await.unwrap();
+    assert_eq!(cut["error"]["code"], crate::codes::TIMEOUT, "{cut}");
+    assert_eq!(cut["outcome"], "unknown", "{cut}");
+    assert_eq!(cut["daemon_paused"], true, "{cut}");
+    assert!(fake.gestures().is_empty(), "the tap finished before the budget ended");
+
+    let key_a = json!({"key": "a"});
+    let blocked = request_at(&d.ep, "key", key_a, &opts()).await.unwrap();
+    assert_eq!(blocked["error"]["code"], crate::codes::PAUSED_FOR_HUMAN, "{blocked}");
+    assert_eq!(fake.with(|s| s.gesture_log.len()), 1);
+    assert_eq!(fake.with(|s| s.key_presses.len()), 0);
 }
