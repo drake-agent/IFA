@@ -2,12 +2,14 @@
 //! It connects lazily on first need and checks the tunnel before every use
 //! (device-protocol.md §5, §15). Its parts live in `phone/`.
 
+pub(crate) mod aim;
 mod apps;
 mod axwire;
 mod cdx;
 mod clip;
 mod host;
 pub mod input;
+mod keyboard;
 mod logs;
 mod streams;
 pub mod tunnel;
@@ -468,7 +470,7 @@ impl Link for Phone {
     }
 
     async fn keyboard_press(&mut self, combos: &[KeyCombo]) -> Res<()> {
-        let steps = input::key_steps(combos).map_err(|e| Fail::not_sent(codes::INPUT_FAILED, e))?;
+        let steps = keyboard::key_steps(combos).map_err(|e| Fail::not_sent(codes::INPUT_FAILED, e))?;
         self.check_pause()?;
         let pause_check = self.pause_check.clone();
         let Some(s) = self.input_session.as_mut() else {
@@ -497,7 +499,7 @@ impl Link for Phone {
     async fn active_display(&mut self) -> Res<ActiveDisplay> {
         self.ensure_tunnel().await?;
         let t = self.tunnel.as_ref().expect("tunnel");
-        cdx::display_info(&mut self.info, t).await.map_err(|why| input::display_unknown(&why))
+        cdx::display_info(&mut self.info, t).await.map_err(|why| aim::display_unknown(&why))
     }
 
     async fn clipboard_peek(&mut self) -> Clip {

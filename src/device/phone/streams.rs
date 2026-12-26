@@ -18,8 +18,10 @@ use idevice::tcp::handle::UdpSocketHandle;
 use idevice::xpc::Dictionary;
 use tokio::task::JoinHandle;
 
+use super::aim;
 use super::cdx::{self, Cdx, MediaCtl, Slot};
-use super::input::{self, Attempt, KeyStep, Toucher, Wire};
+use super::input::{self, Attempt, Toucher, Wire};
+use super::keyboard::{self, KeyStep};
 use super::tunnel::{ServiceError, Tunnel, client};
 use super::util::within;
 use crate::config::Config;
@@ -104,7 +106,7 @@ impl Drop for InputSession {
 fn screens_of(surfaces: &[HidSurface]) -> Vec<(String, u64)> {
     surfaces
         .iter()
-        .filter_map(|s| s.product.as_deref().and_then(input::touchscreen_of).map(|u| (u, s.service_id)))
+        .filter_map(|s| s.product.as_deref().and_then(aim::touchscreen_of).map(|u| (u, s.service_id)))
         .collect()
 }
 
@@ -190,7 +192,7 @@ pub async fn open(
     let surfaces = devices(&mut touch).await.map_err(|e| format!("hid service: {e}"))?;
     let screens = screens_of(&surfaces);
     let listed = Some(screens.len());
-    let several = input::several(listed, saved_screens);
+    let several = aim::several(listed, saved_screens);
     let prime = if !crate::env::input_prime() {
         None
     } else if several {
@@ -200,7 +202,7 @@ pub async fn open(
             .ok()
             .and_then(|d| screens.iter().find(|(u, _)| *u == d.unique_id).map(|(_, s)| *s))
     } else {
-        Some(input::MAIN_TOUCHSCREEN)
+        Some(aim::MAIN_TOUCHSCREEN)
     };
     let mut session = InputSession {
         id: id.to_string(),
@@ -338,7 +340,7 @@ impl InputSession {
             service: &'a mut MainKeyboardService,
         }
         #[async_trait]
-        impl input::KeyWire for HidKeyWire<'_> {
+        impl keyboard::KeyWire for HidKeyWire<'_> {
             async fn key_down(&mut self, usage: u8) -> Result<(), String> {
                 let usage = KeyboardUsage::new(u16::from(usage)).map_err(|e| e.to_string())?;
                 within(DEVICES_LIMIT, self.hid.main_keyboard_key_down(self.service, usage)).await
@@ -348,7 +350,7 @@ impl InputSession {
             }
         }
         let mut wire = HidKeyWire { hid, service };
-        input::press_steps(&mut wire, steps, check).await?;
+        keyboard::press_steps(&mut wire, steps, check).await?;
         self.last_input = Instant::now();
         Ok(())
     }
