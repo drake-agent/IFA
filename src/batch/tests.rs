@@ -126,7 +126,7 @@ async fn scripting_t25_step_failure_shape() {
     assert_eq!(e.code, "step_failed");
     assert_eq!(e.message, "step 2 (tap) failed: label=\"x\" did not appear within 5000 ms");
     assert_eq!(e.outcome, Outcome::Unknown, "the first step already sent input");
-    assert_eq!(e.hint.as_deref(), Some("look at the phone"));
+    assert_eq!(e.hint, Some(format!("look at the phone {}", crate::reply::may_have_gone_out())));
     assert_eq!(e.extra["failed_step"]["step"], json!({"tap": "{{today.year}}", "hint": "look at the phone"}));
     assert_eq!(e.extra["failed_step"]["index"], 2);
     assert_eq!(e.extra["reason"]["code"], "wait_timeout");
@@ -142,6 +142,20 @@ async fn scripting_t25_step_failure_shape() {
 
     let e = go(&mut Fake::default(), json!({"tap": "a"})).await.unwrap_err();
     assert_eq!(e.message, "batch needs a JSON array of steps");
+}
+
+#[tokio::test]
+async fn missing_tap_after_input_keeps_selector_hint_and_warns_once() {
+    let selector = "Scroll until Settings is visible.";
+    let combined = format!("{selector} {}", crate::reply::may_have_gone_out());
+    for hint in [selector, &combined] {
+        let missing = Fail::not_sent("not_found", "no element matches Settings").hint(hint);
+        let mut fake = Fake::default().answer("tap", missing.to_json(0));
+        let e = go(&mut fake, json!([{"key": "return"}, {"tap": "Settings"}])).await.unwrap_err();
+        assert_eq!(e.outcome, Outcome::Unknown);
+        assert_eq!(e.extra["inputs_sent"], 1);
+        assert_eq!(e.hint.as_deref(), Some(combined.as_str()));
+    }
 }
 
 #[tokio::test]

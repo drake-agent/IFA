@@ -14,13 +14,21 @@ globalThis.createListReader = function (topY, stableKey) {
     return a.rawLabel === b.rawLabel && (b.date === null || a.date === b.date);
   }
 
+  function sameKey({ item: a }, { item: b }) {
+    return stableKey && a[stableKey] != null && a[stableKey] === b[stableKey];
+  }
+
+  function uniqueKey(entry, rows) {
+    return [previous, rows].every((page) => page.filter((o) => sameKey(entry, o)).length === 1);
+  }
+
   function candidateShifts(rows, maxShift) {
     const shifts = [0];
     for (const prev of previous) {
       for (const row of rows) {
         const dy = prev.y - row.y;
-        if (Math.abs(dy) > maxShift || !sameItem(prev, row)) continue;
-        if (!shifts.some((shift) => Math.abs(dy - shift) < 4)) shifts.push(dy);
+        if (Math.abs(dy) > maxShift || !(sameItem(prev, row) || (sameKey(prev, row) && uniqueKey(row, rows)))) continue;
+        if (!shifts.includes(dy)) shifts.push(dy);
       }
     }
     return shifts;
@@ -30,6 +38,7 @@ globalThis.createListReader = function (topY, stableKey) {
     const matches = new Map();
     const used = new Set();
     let flexed = 0;
+    let gapFlexed = 0;
     function pair(distance, tolerance, same) {
       for (const row of rows) {
         if (matches.has(row)) continue;
@@ -42,8 +51,7 @@ globalThis.createListReader = function (topY, stableKey) {
       }
     }
 
-    // One exact pair anchors the displacement for unmatched balance updates.
-    pair(shift, 4, sameItem);
+    pair(shift, 4, (p, row) => sameItem(p, row) && Math.abs(p.y - row.y) <= maxShift);
     // A resized row moves the rows below it together. Extend that block upward
     // only through consecutive, identical items on both pages.
     if (shift > 0 && matches.size >= 1) {
@@ -63,13 +71,20 @@ globalThis.createListReader = function (topY, stableKey) {
         matches.set(row, prev);
         used.add(prev);
         flexed++;
+        if (!fitsHeight) gapFlexed++;
       }
     }
-    // A single row moving down, even beside a fixed bar, cannot establish a rebound.
-    if (shift < 0 && used.size < 2) return null;
-    if (stableKey && used.size >= 1) {
-      pair(shift, 4, (p, row) => p.item[stableKey] != null && p.item[stableKey] === row.item[stableKey]);
+    // One exact pair anchors a forward scroll. A rebound needs two.
+    let anchored = used.size >= (shift < 0 ? 2 : 1);
+    if (stableKey) {
+      const uniqueUnmatched = (entry) =>
+        previous.filter((o) => !used.has(o) && sameKey(entry, o)).length === 1 &&
+        rows.filter((o) => !matches.has(o) && sameKey(entry, o)).length === 1;
+      pair(shift, 4, (p, row) => sameKey(p, row) && Math.abs(p.y - row.y) <= maxShift && uniqueUnmatched(p));
+      // Two distinct account names unique on both pages can also establish the shift when balances change.
+      anchored ||= Array.from(used).filter((p) => uniqueKey(p, rows)).length >= 2;
     }
+    if (!anchored) return null;
     if (shift !== 0) {
       // A fixed bar may overlap an edge, but cannot cross the entire moving block.
       const moving = Array.from(matches);
@@ -78,7 +93,7 @@ globalThis.createListReader = function (topY, stableKey) {
         !moving.every(([curr, prev]) => p.y < prev.y && row.y > curr.y) &&
         !moving.every(([curr, prev]) => p.y > prev.y && row.y < curr.y));
     }
-    return { matches, used, flexed };
+    return { matches, used, flexed, gapFlexed };
   }
 
   function lexLess(a, b) {
@@ -86,24 +101,33 @@ globalThis.createListReader = function (topY, stableKey) {
     return false;
   }
 
-  function matchPage(rows, height) {
+  function matchPage(rows, height, lastHeaderDate) {
     if (!previous.length || !rows.length) return { matches: new Map(), shift: 0, explained: false };
     const step = steps * 0.36 * height; // geometry::scroll_step, with 1% of the screen for rounding per step
     const slack = steps * 0.01 * height;
     const maxShift = step + slack;
-    const stationary = align(rows, 0, maxShift);
+    const stationary = align(rows, 0, maxShift) ?? { matches: new Map(), used: new Set(), flexed: 0, gapFlexed: 0 };
     const repeated = stationary.matches.size === previous.length;
     // Across a blank reading, an unchanged page gives no evidence of how far either scroll went.
     const expectedShift = steps > 1 && repeated && rows.length === previous.length ? 0 : step;
     // With no known top edge, the first row marks where the list becomes visible.
     const visibleTop = topY || rows[0].y;
+    const last = rows[rows.length - 1];
+    let maxGap = 0;
+    for (const page of [previous, rows.slice(1)]) {
+      for (let i = 1; i < page.length; i++) maxGap = Math.max(maxGap, page[i].y - page[i - 1].y);
+    }
+    const roomBelow = maxGap > 0 &&
+      last.y + maxGap <= previous[previous.length - 1].y &&
+      last.y + (last.h ?? 0) + maxGap <= height + slack &&
+      (lastHeaderDate === null || last.item.date === lastHeaderDate);
     let best;
     let bestScore;
     let explained = false;
     for (const shift of candidateShifts(rows, maxShift)) {
       const aligned = shift === 0 ? stationary : align(rows, shift, maxShift);
       if (!aligned) continue;
-      const { matches, used, flexed } = aligned;
+      const { matches, used, flexed, gapFlexed } = aligned;
       // Equal rows can fit both new repeats and a movement, forward or zero,
       // that explains the whole page as already read.
       explained ||= !flexed && shift >= 0 &&
@@ -117,7 +141,7 @@ globalThis.createListReader = function (topY, stableKey) {
       for (const prev of previous) {
         if (used.has(prev)) continue;
         const y = prev.y - shift;
-        if (shift < 0 && y > rows[rows.length - 1].y) continue;
+        if (shift < 0 && y > last.y) continue;
         if (y >= rows[0].y) gaps++;
         intrusion = Math.max(intrusion, y - topY);
       }
@@ -128,7 +152,10 @@ globalThis.createListReader = function (topY, stableKey) {
       // explain the same pattern with the outgoing rows hidden above the list.
       const distance = Math.abs(expectedShift - shift);
       if (repeated && !gaps && !premature && distance <= slack) intrusion = 0;
-      const score = [gaps, Number(shift < 0), intrusion, Number(premature), flexed, distance];
+      // With blank space where another row previously fit and a single height-resized row
+      // (not a gap-only flex match), prefer a scroll that accounts for every visible row.
+      const atEnd = roomBelow && !gapFlexed && flexed === 1 && shift > 0 && matches.size === rows.length;
+      const score = [gaps, Number(shift < 0), intrusion, Number(premature), Number(!atEnd), flexed, distance];
       if (!bestScore || lexLess(score, bestScore)) {
         bestScore = score;
         best = { matches, shift };
@@ -138,7 +165,7 @@ globalThis.createListReader = function (topY, stableKey) {
   }
 
   function newItems(rows, height, lastHeaderDate = null) {
-    const { matches, shift, explained } = matchPage(rows, height);
+    const { matches, shift, explained } = matchPage(rows, height, lastHeaderDate);
     steps = rows.length ? 1 : previous.length ? steps + 1 : 1;
     // A rebound reveals no new rows. Keep the furthest page and its date.
     if (shift < 0) return [];

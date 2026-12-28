@@ -100,8 +100,12 @@ struct Counted {
     hard_cap: usize,
 }
 
-/// Allocations this big are refused when they would cross the limit.
+/// Allocations this big are refused once the run crosses the memory limit.
 const LARGE: usize = 64 << 10;
+/// Allocations below this size still succeed inside the unwind reserve past `hard_cap`
+/// so QuickJS can build its out-of-memory error/backtrace instead of dereferencing null.
+const UNWIND_SMALL: usize = 2 << 10;
+const UNWIND_RESERVE: usize = 1 << 20;
 
 impl Counted {
     /// Whether `more` bytes may be taken now.
@@ -109,7 +113,10 @@ impl Counted {
         let after = self.used.load(Ordering::Relaxed).saturating_add(more);
         if after > self.limit {
             self.over.store(true, Ordering::SeqCst);
-            if more >= LARGE || after > self.hard_cap {
+            if more >= LARGE
+                || (after > self.hard_cap
+                    && (more >= UNWIND_SMALL || after > self.hard_cap.saturating_add(UNWIND_RESERVE)))
+            {
                 return false;
             }
         }

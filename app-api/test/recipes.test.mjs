@@ -575,6 +575,75 @@ const listRecipes = [
   ['coupang-orders', 'orders'],
 ];
 
+test('toss-transactions does not mistake a mid-list card gap or trailing date header for list end', () => {
+  const spaced = Array.from({ length: 14 }, (_, i) => listElement('카페, 1,000원', 140 + (76 + 16) * i, 76));
+  const spacedPages = [0, 304, 568].map((offset) => visibleList(spaced, offset));
+  assert.equal(readList('toss-transactions', spacedPages).count, 14);
+
+  const header = (label, y) => ({ label, value: null, type: 'StaticText', frame: { x: 20, y, w: 350, h: 24 } });
+  const dated = [
+    header('오늘', 219),
+    ...Array.from({ length: 9 }, (_, i) => listElement('카페, 1,000원', 219 + 24 + 96 * i, 96)),
+    header('어제', 219 + 24 + 96 * 9),
+    ...Array.from({ length: 2 }, (_, i) => listElement('카페, 1,000원', 219 + 24 + 96 * 9 + 24 + 96 * i, 96)),
+  ];
+  const datedPages = [0, 303, 511].map((offset) => visibleList(dated, offset));
+  assert.equal(readList('toss-transactions', datedPages).count, 11);
+
+  // When a date header scrolls off above the viewport, its 24pt gap must not trigger an end-of-list match.
+  const busShort = [
+    header('오늘', 200),
+    ...Array.from({ length: 3 }, (_, i) => listElement(bus, 224 + 62 * i, 62)),
+    header('어제', 410),
+    ...Array.from({ length: 8 }, (_, i) => listElement(bus, 434 + 62 * i, 62)),
+  ];
+  assert.equal(readList('toss-transactions', [0, 304].map((o) => visibleList(busShort, o))).count, 11);
+
+  const busLong = [
+    header('오늘', 234),
+    ...Array.from({ length: 6 }, (_, i) => listElement(bus, 274 + 65 * i, 65)),
+    header('어제', 664),
+    ...Array.from({ length: 10 }, (_, i) => listElement(bus, 688 + 65 * i, 65)),
+  ];
+  assert.equal(readList('toss-transactions', [0, 305, 605, 705].map((o) => visibleList(busLong, o))).count, 16);
+
+  // Uneven spacing (status + price rows per order) must not mistake mid-list gaps for list end.
+  const coupangUneven = [
+    listElement('2025. 12. 3', 126, 24, 'text'),
+    ...Array.from({ length: 7 }, (_, i) => [
+      listElement('배송완료', 156 + 212 * i, 40),
+      listElement('생수 2L, 8,900원', 156 + 212 * i + 40, 110),
+    ]).flat(),
+  ];
+  const coupangPages = [0, 304, 608].map((o) => visibleList(coupangUneven, o));
+  let coupangPage = 0;
+  const { outputs: coupangDefault } = runRecipeMock('coupang-orders', {}, {
+    currentScreen: () => makeReading(coupangPages[coupangPage]),
+    onScroll() { return ++coupangPage < coupangPages.length; },
+  });
+  assert.equal(plain(coupangDefault).count, 10);
+
+  // Mid-list 16pt card gap on 16 identical rows must keep all 16 across all three recipes.
+  const gapped = Array.from({ length: 16 }, (_, i) => listElement('카페, 1,000원', 152 + 76 * i + (i >= 13 ? 16 : 0), 76));
+  const gappedPages = [0, 304, 556].map((o) => visibleList(gapped, o));
+  for (const [recipe] of listRecipes) assert.equal(readList(recipe, gappedPages).count, 16);
+
+  // Mid-list 16pt card gap with a 6pt resized first row (both unclipped and viewport-clipped) must keep all 16.
+  const gappedResized = Array.from({ length: 16 }, (_, i) => listElement('카페, 1,000원', 120 + 72 * i + (i >= 14 ? 16 : 0), 72));
+  for (const clip of [false, true]) {
+    const gappedResizedPages = [0, 304, 404].map((o, idx) => {
+      let p = visibleList(gappedResized, o);
+      if (idx >= 1) {
+        p[0].frame.h += 6;
+        for (const row of p.slice(1)) row.frame.y += 6;
+        if (clip) p = p.filter((row) => row.frame.y < 844);
+      }
+      return p;
+    });
+    for (const [recipe] of listRecipes) assert.equal(readList(recipe, gappedResizedPages).count, 16);
+  }
+});
+
 for (const [recipe, key] of listRecipes) {
   test(`${recipe} counts the overlap once when its first row grows by 6pt`, () => {
     const rows = [...'ABCDEFGHIJ'].map((name, i) => listElement(`${name}, 1,000원`, 200 + 100 * i, 100));
@@ -699,6 +768,29 @@ test('toss-accounts adds nothing when only a balance changes on a stationary pag
   assert.deepEqual(accounts.map((a) => a.rawLabel), rows.map((row) => row.label));
 });
 
+test('toss-accounts keeps both accounts once when a transfer changes both balances', () => {
+  const before = [listElement('통장 A, 3,000원', 350), listElement('통장 B, 1,000원', 422)];
+  for (const [a, b] of [[100, 100], [100, 102], [0, 0], [-30, -30]]) {
+    const after = [listElement('통장 A, 2,500원', 350 - a), listElement('통장 B, 1,500원', 422 - b)];
+    const { accounts } = readList('toss-accounts', [before, after]);
+    assert.deepEqual(accounts.map((a) => a.rawLabel), before.map((row) => row.label));
+  }
+});
+
+test('toss-accounts needs distinct names moving together to match without an unchanged balance', () => {
+  for (const [names, shifts] of [
+    [['A'], [0]],
+    [['A'], [100]],
+    [['A', 'A'], [100, 100]],
+    [['A', 'B'], [100, 80]],
+    [['A', 'B'], [311, 314]], // Only the first shift is within one step plus rounding.
+  ]) {
+    const pages = [0, 1].map((page) => names.map((name, i) =>
+      listElement(`통장 ${name}, ${1000 + page}원`, 350 + 72 * i - page * shifts[i])));
+    assert.equal(readList('toss-accounts', pages).count, 2 * names.length);
+  }
+});
+
 for (const shift of [100, 0]) {
   for (const [description, names] of [
     ['with one exact match', ['통장 A', '통장 B']],
@@ -713,6 +805,41 @@ for (const shift of [100, 0]) {
     });
   }
 }
+
+test('toss-accounts keeps distinct same-name accounts separate when balances stay unchanged', () => {
+  for (const [letters, startY, stride, h, offsets] of [
+    ['ABABAB', 276, 89, 86, [0, 63, 33]],
+    ['ABABABABBA', 244, 100, 93, [0, 311, 493]],
+  ]) {
+    const rows = Array.from(letters, (ch, i) => listElement(`통장 ${ch}, ${(i + 1) * 1000}원`, startY + stride * i, h));
+    const pages = offsets.map((offset) => visibleList(rows, offset));
+    const { accounts } = readList('toss-accounts', pages);
+    assert.deepEqual(accounts.map((a) => a.rawLabel), rows.map((row) => row.label));
+  }
+  // Two unique accounts updating together must not pair duplicate-name accounts that also changed balances,
+  // even when an unrelated exact-match account D is present.
+  const beforeDup = [
+    listElement('통장 A, 3,000원', 148), listElement('통장 B, 1,000원', 220),
+    listElement('통장 D, 4,000원', 370),
+    listElement('통장 C, 5,000원', 544), listElement('통장 C, 6,000원', 696),
+  ];
+  const afterDup = [
+    listElement('통장 A, 2,500원', 148), listElement('통장 B, 1,500원', 220),
+    listElement('통장 D, 4,000원', 370),
+    listElement('통장 C, 7,000원', 544), listElement('통장 C, 8,000원', 696),
+  ];
+  assert.equal(readList('toss-accounts', [beforeDup, afterDup]).count, 7);
+
+  // A 300pt balance-changed candidate must not suppress the 302pt candidate that aligns all three rows.
+  const shiftBefore = [listElement('통장 A, 3,000원', 440), listElement('통장 B, 1,000원', 512), listElement('통장 C, 2,000원', 584)];
+  const shiftAfter = [listElement('통장 A, 2,500원', 140), listElement('통장 B, 1,000원', 210), listElement('통장 C, 2,000원', 280)];
+  assert.equal(readList('toss-accounts', [shiftBefore, shiftAfter]).count, 3);
+
+  // An exact match whose actual displacement exceeds maxShift (314 > 312.28 on 844pt screen) cannot anchor a 311pt shift.
+  const overBefore = [listElement('통장 A, 3,000원', 480), listElement('통장 B, 1,000원', 552)];
+  const overAfter = [listElement('통장 A, 2,500원', 169), listElement('통장 B, 1,000원', 238)];
+  assert.equal(readList('toss-accounts', [overBefore, overAfter]).count, 4);
+});
 
 test('toss-accounts keeps the last nonempty page across a blank reading', () => {
   const rows = accountRows(8);
@@ -803,6 +930,20 @@ for (const [recipe, key] of listRecipes) {
     const rows = Array.from({ length: 16 }, (_, i) => listElement('카페, 1,000원', 240 + 76 * i, 76));
     const pages = [0, 304, 608].map((offset) => visibleList(rows, offset));
     assert.equal(readList(recipe, pages).count, 12);
+  });
+
+  test(`${recipe} reads 12 identical rows once after a 304pt scroll and a short final scroll`, () => {
+    const rows = Array.from({ length: 12 }, (_, i) => listElement('카페, 1,000원', 240 + 76 * i, 76));
+    for (const finalOffset of [404, 388]) {
+      const pages = [0, 304, finalOffset].map((offset) => visibleList(rows, offset));
+      assert.equal(readList(recipe, pages).count, 12);
+
+      // The first visible row grows, but nothing enters the space below the last row.
+      const last = pages[2];
+      last[0].frame.h += 6;
+      for (const row of last.slice(1)) row.frame.y += 6;
+      assert.equal(readList(recipe, pages).count, 12);
+    }
   });
 
   test(`${recipe} counts an unchanged page of identical rows once across a blank reading`, () => {
