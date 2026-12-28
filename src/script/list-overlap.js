@@ -114,10 +114,12 @@ globalThis.createListReader = function (topY, stableKey) {
     const visibleTop = topY || rows[0].y;
     const last = rows[rows.length - 1];
     let maxGap = 0;
-    for (const page of [previous, rows]) {
+    for (const page of [previous, rows.slice(1)]) {
       for (let i = 1; i < page.length; i++) maxGap = Math.max(maxGap, page[i].y - page[i - 1].y);
     }
-    const roomBelow = maxGap > 0 && last.y + maxGap <= previous[previous.length - 1].y &&
+    const roomBelow = maxGap > 0 &&
+      last.y + maxGap <= previous[previous.length - 1].y &&
+      last.y + (last.h ?? 0) + maxGap <= height + slack &&
       (lastHeaderDate === null || last.item.date === lastHeaderDate);
     let best;
     let bestScore;
@@ -151,11 +153,9 @@ globalThis.createListReader = function (topY, stableKey) {
       const distance = Math.abs(expectedShift - shift);
       if (repeated && !gaps && !premature && distance <= slack) intrusion = 0;
       // With blank space where another row previously fit and a single height-resized row
-      // (not a gap-only flex match), prefer a scroll that accounts for every visible row,
-      // unless a resized full-step scroll already lands within expectedShift slack.
+      // (not a gap-only flex match), prefer a scroll that accounts for every visible row.
       const atEnd = roomBelow && !gapFlexed && flexed === 1 && shift > 0 && matches.size === rows.length;
-      const resizedStep = !gapFlexed && flexed === 1 && distance <= slack;
-      const score = [gaps, Number(shift < 0), intrusion, Number(premature), Number(!(atEnd || resizedStep)), flexed, distance];
+      const score = [gaps, Number(shift < 0), intrusion, Number(premature), Number(!atEnd), flexed, distance];
       if (!bestScore || lexLess(score, bestScore)) {
         bestScore = score;
         best = { matches, shift };

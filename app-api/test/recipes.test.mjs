@@ -628,17 +628,20 @@ test('toss-transactions does not mistake a mid-list card gap or trailing date he
   const gappedPages = [0, 304, 556].map((o) => visibleList(gapped, o));
   for (const [recipe] of listRecipes) assert.equal(readList(recipe, gappedPages).count, 16);
 
-  // Mid-list 16pt card gap with a 6pt resized first row on a normal 304pt step must keep all 16.
+  // Mid-list 16pt card gap with a 6pt resized first row (both unclipped and viewport-clipped) must keep all 16.
   const gappedResized = Array.from({ length: 16 }, (_, i) => listElement('카페, 1,000원', 120 + 72 * i + (i >= 14 ? 16 : 0), 72));
-  const gappedResizedPages = [0, 304, 404].map((o, idx) => {
-    const p = visibleList(gappedResized, o);
-    if (idx >= 1) {
-      p[0].frame.h += 6;
-      for (const row of p.slice(1)) row.frame.y += 6;
-    }
-    return p;
-  });
-  for (const [recipe] of listRecipes) assert.equal(readList(recipe, gappedResizedPages).count, 16);
+  for (const clip of [false, true]) {
+    const gappedResizedPages = [0, 304, 404].map((o, idx) => {
+      let p = visibleList(gappedResized, o);
+      if (idx >= 1) {
+        p[0].frame.h += 6;
+        for (const row of p.slice(1)) row.frame.y += 6;
+        if (clip) p = p.filter((row) => row.frame.y < 844);
+      }
+      return p;
+    });
+    for (const [recipe] of listRecipes) assert.equal(readList(recipe, gappedResizedPages).count, 16);
+  }
 });
 
 for (const [recipe, key] of listRecipes) {
@@ -929,16 +932,18 @@ for (const [recipe, key] of listRecipes) {
     assert.equal(readList(recipe, pages).count, 12);
   });
 
-  test(`${recipe} reads 12 identical rows once after a 304pt scroll and a final 100pt scroll`, () => {
+  test(`${recipe} reads 12 identical rows once after a 304pt scroll and a short final scroll`, () => {
     const rows = Array.from({ length: 12 }, (_, i) => listElement('카페, 1,000원', 240 + 76 * i, 76));
-    const pages = [0, 304, 404].map((offset) => visibleList(rows, offset));
-    assert.equal(readList(recipe, pages).count, 12);
+    for (const finalOffset of [404, 388]) {
+      const pages = [0, 304, finalOffset].map((offset) => visibleList(rows, offset));
+      assert.equal(readList(recipe, pages).count, 12);
 
-    // The first visible row grows, but nothing enters the space below the last row.
-    const last = pages[2];
-    last[0].frame.h += 6;
-    for (const row of last.slice(1)) row.frame.y += 6;
-    assert.equal(readList(recipe, pages).count, 12);
+      // The first visible row grows, but nothing enters the space below the last row.
+      const last = pages[2];
+      last[0].frame.h += 6;
+      for (const row of last.slice(1)) row.frame.y += 6;
+      assert.equal(readList(recipe, pages).count, 12);
+    }
   });
 
   test(`${recipe} counts an unchanged page of identical rows once across a blank reading`, () => {
