@@ -113,7 +113,10 @@ impl Counted {
         let after = self.used.load(Ordering::Relaxed).saturating_add(more);
         if after > self.limit {
             self.over.store(true, Ordering::SeqCst);
-            if more >= LARGE || (after > self.hard_cap && (more >= UNWIND_SMALL || after > self.hard_cap.saturating_add(UNWIND_RESERVE))) {
+            if more >= LARGE
+                || (after > self.hard_cap
+                    && (more >= UNWIND_SMALL || after > self.hard_cap.saturating_add(UNWIND_RESERVE)))
+            {
                 return false;
             }
         }
