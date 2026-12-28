@@ -82,8 +82,8 @@ pub enum Intent<'a> {
     Typing { reading: &'a Reading, submit: bool },
     /// Return after text, judged on the screen the text left.
     Submit { reading: &'a Reading },
-    /// An app brought to the front.
-    Launch,
+    /// An app brought to the front, with a link for it to open or without.
+    Launch(&'a LaunchRequest),
 }
 
 fn check_watch(watch: &PauseWatch, latched: &Mutex<Option<Fail>>) -> Res<()> {
@@ -585,7 +585,7 @@ impl Session {
 
     /// Bring an app to the front; its pid. A failure is the link's own.
     pub async fn launch_app(&mut self, req: &LaunchRequest) -> Res<i64> {
-        self.check(Intent::Launch).await?;
+        self.check(Intent::Launch(req)).await?;
         self.check_pause()?;
         self.inputs += 1;
         let launched = self.link.launch(req).await;

@@ -9,7 +9,7 @@ use super::{LAUNCH_ARGS, flag, fresh, get, strict, text};
 use crate::ctx::Ctx;
 use crate::i18n::t;
 use crate::model::link::{DisplayName, LaunchRequest, apps_named, looks_like_bundle_id};
-use crate::reply::{Fail, Fields, Res};
+use crate::reply::{Fail, Fields, Outcome, Res};
 
 /// What `launch` was asked, checked before anything is sent.
 struct Ask {
@@ -17,6 +17,7 @@ struct Ask {
     restart: bool,
     arguments: Vec<String>,
     environment: Vec<(String, String)>,
+    url: Option<String>,
 }
 
 fn parse(args: &Value) -> Res<Ask> {
@@ -39,7 +40,22 @@ fn parse(args: &Value) -> Res<Ask> {
         Some(Value::Object(env)) => environment(env)?,
         Some(_) => return Err(Fail::invalid("`environment` takes a map of names to text")),
     };
-    Ok(Ask { app: app.to_string(), restart, arguments, environment })
+    let url = text(&m, "url")?.map(link).transpose()?;
+    Ok(Ask { app: app.to_string(), restart, arguments, environment, url })
+}
+
+/// `url` as a link an app can open: a scheme, `:` and the rest, no spaces.
+fn link(url: &str) -> Res<String> {
+    let scheme = url.split_once(':').filter(|(_, rest)| !rest.is_empty()).map(|(s, _)| s);
+    let named = scheme.is_some_and(|s| {
+        s.starts_with(|c: char| c.is_ascii_alphabetic())
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    });
+    // The phone parses it as a URL, which holds ASCII only.
+    if !named || !url.chars().all(|c| c.is_ascii_graphic()) {
+        return Err(Fail::invalid("`url` takes a full link such as https://example.com, percent-encoded"));
+    }
+    Ok(url.to_string())
 }
 
 fn environment(env: &Map<String, Value>) -> Res<Vec<(String, String)>> {
@@ -97,11 +113,14 @@ pub async fn launch(ctx: &mut Ctx, args: Value) -> Res<Fields> {
         restart: ask.restart || options,
         arguments: ask.arguments.clone(),
         environment: ask.environment.clone(),
+        url: ask.url.clone(),
     };
     let began = Instant::now();
     let pid = match tokio::time::timeout(Duration::from_secs(30), ctx.session.launch_app(&req)).await {
         Err(_) => return Err(launch_failed("no answer within 30 s".into())),
         Ok(Err(f)) if f.code == crate::codes::PAUSED_FOR_HUMAN => return Err(f),
+        // Refused by the gate: nothing was sent.
+        Ok(Err(f)) if f.outcome == Outcome::NotSent && ask.url.is_some() => return Err(f),
         Ok(Err(f)) => return Err(launch_failed(f.message)),
         Ok(Ok(pid)) => pid,
     };
@@ -136,6 +155,9 @@ pub async fn launch(ctx: &mut Ctx, args: Value) -> Res<Fields> {
     f.insert("bundle_id".into(), json!(bundle_id));
     f.insert("pid".into(), json!(pid));
     f.insert("restart".into(), json!(req.restart));
+    if let Some(url) = &ask.url {
+        f.insert("url".into(), json!(url));
+    }
     if options {
         f.insert("restart_implied".into(), json!(!ask.restart));
         f.insert("arguments".into(), json!(ask.arguments));

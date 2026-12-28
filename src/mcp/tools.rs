@@ -171,6 +171,7 @@ pub fn tool(name: &str) -> Option<(&'static str, Value)> {
                 vec![
                     ("app", str_p("Bundle id, or the name shown under the icon.")),
                     ("restart", bool_p("Quit the running app first.")),
+                    ("url", str_p("A link for the app to open, such as https://... or the app's own scheme.")),
                     ("arguments", str_list_p("Launch arguments (imply a restart).")),
                     (
                         "environment",

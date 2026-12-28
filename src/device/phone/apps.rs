@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use idevice::ReadWrite;
-use idevice::core_device::{AppListEntry, AppServiceClient};
+use idevice::core_device::{AppListEntry, AppServiceClient, CoreDeviceServiceClient};
 
 use super::tunnel::{ServiceError, Tunnel, client};
 use super::util::within;
@@ -82,6 +82,68 @@ fn launch_failed(message: String) -> Fail {
     Fail::unknown(crate::codes::LAUNCH_FAILED, message).hint(hint)
 }
 
+/// The launch request with a link. `idevice`'s own launch has no place for
+/// one; the rest is what it sends.
+fn link_request(
+    bundle: &str,
+    restart: bool,
+    arguments: &[&str],
+    env: plist::Dictionary,
+    url: &str,
+) -> plist::Dictionary {
+    let dict = |entries: Vec<(&str, plist::Value)>| -> plist::Dictionary {
+        entries.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+    };
+    let mut no_options = Vec::new();
+    // Writing an empty dictionary to memory cannot fail.
+    let _ = plist::Value::Dictionary(plist::Dictionary::new()).to_writer_xml(&mut no_options);
+    let options = dict(vec![
+        ("arguments", plist::Value::Array(arguments.iter().map(|a| (*a).into()).collect())),
+        ("environmentVariables", env.into()),
+        ("standardIOUsesPseudoterminals", true.into()),
+        ("startStopped", false.into()),
+        ("terminateExisting", restart.into()),
+        ("user", dict(vec![("active", true.into())]).into()),
+        ("platformSpecificOptions", plist::Value::Data(no_options)),
+        // URLs travel as Foundation encodes them, like the `executableURL` of the reply.
+        ("payloadURL", dict(vec![("relative", url.into())]).into()),
+    ]);
+    let app = dict(vec![("bundleIdentifier", dict(vec![("_0", bundle.into())]).into())]);
+    dict(vec![
+        ("applicationSpecifier", app.into()),
+        ("options", options.into()),
+        ("standardIOIdentifiers", plist::Dictionary::new().into()),
+    ])
+}
+
+/// Launch with a link for the app to open; the pid. `check` runs once
+/// connected, right before the request is sent.
+async fn launch_link(
+    tunnel: &Tunnel,
+    request: plist::Dictionary,
+    check: &(dyn Fn() -> crate::reply::Res<()> + Sync),
+) -> Result<i64, Fail> {
+    let started = std::time::Instant::now();
+    let limit = Duration::from_secs(30);
+    let connecting = async {
+        let stream = tunnel.stream(APP_SERVICE).await.map_err(|e| match e {
+            ServiceError::Missing(n) => format!("{n} is not on offer"),
+            ServiceError::Connect(e) => format!("{APP_SERVICE}: {e}"),
+        })?;
+        within(limit, CoreDeviceServiceClient::new(stream)).await
+    };
+    let mut service = connecting.await.map_err(|e| Fail::not_sent(crate::codes::LAUNCH_FAILED, e))?;
+    check()?;
+    let left = limit.saturating_sub(started.elapsed());
+    let reply = within(left, service.invoke_with_plist("com.apple.coredevice.feature.launchapplication", request))
+        .await
+        .map_err(launch_failed)?;
+    reply
+        .as_dictionary()
+        .and_then(|r| r.get("processToken")?.as_dictionary()?.get("processIdentifier")?.as_signed_integer())
+        .ok_or_else(|| launch_failed("the launch reply names no process".into()))
+}
+
 /// Launch; the pid. Any failure after `launch_application` starts may have reached the phone.
 pub async fn launch(
     tunnel: &Tunnel,
@@ -89,15 +151,18 @@ pub async fn launch(
     check: &(dyn Fn() -> crate::reply::Res<()> + Sync),
 ) -> Result<i64, Fail> {
     let started = std::time::Instant::now();
-    let mut apps = connect(tunnel).await.map_err(|e| Fail::not_sent(crate::codes::LAUNCH_FAILED, e))?;
-    check()?;
-    let left = Duration::from_secs(30).saturating_sub(started.elapsed());
     let args: Vec<&str> = req.arguments.iter().map(String::as_str).collect();
     let mut env = plist::Dictionary::new();
     for (k, v) in &req.environment {
         env.insert(k.clone(), plist::Value::String(v.clone()));
     }
     let restart = req.restart;
+    if let Some(url) = &req.url {
+        return launch_link(tunnel, link_request(&req.bundle_id, restart, &args, env, url), check).await;
+    }
+    let mut apps = connect(tunnel).await.map_err(|e| Fail::not_sent(crate::codes::LAUNCH_FAILED, e))?;
+    check()?;
+    let left = Duration::from_secs(30).saturating_sub(started.elapsed());
     let fut = apps.launch_application(req.bundle_id.clone(), &args, restart, false, Some(env), None, None);
     match tokio::time::timeout(left, fut).await {
         Ok(Ok(r)) => Ok(i64::from(r.pid)),
@@ -137,5 +202,21 @@ mod tests {
         // The locked hint, not the bundle id one.
         assert_ne!(f.hint, launch_failed("unknown bundle".into()).hint);
         assert_eq!(launch_failed("no answer within 30 s".into()).message, "no answer within 30 s");
+    }
+
+    #[test]
+    fn a_link_rides_in_the_launch_options() {
+        let r = link_request("a.b", true, &["-x"], plist::Dictionary::new(), "https://example.com/a");
+        let at = |path: &[&str]| {
+            let mut v = plist::Value::Dictionary(r.clone());
+            for k in path {
+                v = v.as_dictionary().and_then(|d| d.get(k)).unwrap_or_else(|| panic!("{path:?}")).clone();
+            }
+            v
+        };
+        assert_eq!(at(&["applicationSpecifier", "bundleIdentifier", "_0"]), "a.b".into());
+        assert_eq!(at(&["options", "payloadURL", "relative"]), "https://example.com/a".into());
+        assert_eq!(at(&["options", "terminateExisting"]), true.into());
+        assert_eq!(at(&["options", "arguments"]), plist::Value::Array(vec!["-x".into()]));
     }
 }

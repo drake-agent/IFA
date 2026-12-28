@@ -94,6 +94,28 @@ async fn mcp_launch_names_options_and_front_check_timing() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_launch_link_is_checked_and_reaches_the_phone() {
+    let front = screen("Maps", 400.0, 800.0, vec![]);
+    let fake = Fake::showing(front);
+    let app = |id: &str, name: &str| AppEntry { bundle_identifier: id.into(), name: name.into(), ..Default::default() };
+    fake.with(|s| s.apps = vec![app("com.apple.Maps", "Maps"), app("test.fixture.bank", "우리 지갑")]);
+    let mut c = ctx(&fake);
+    for bad in ["", "example.com", "https:", "1a:b", "https://a b", "https://예시.com", ":x"] {
+        let e = actions::launch(&mut c, json!({"app": "com.apple.Maps", "url": bad})).await.unwrap_err();
+        assert_eq!((e.code.as_str(), e.outcome), ("invalid_argument", Outcome::NotSent), "{bad}");
+    }
+    // A finance app, by bundle id or by its installed name, opens no link.
+    for bank in ["viva.republica.toss", "test.fixture.bank"] {
+        let e = actions::launch(&mut c, json!({"app": bank, "url": "https://example.com"})).await.unwrap_err();
+        assert_eq!((e.code.as_str(), e.outcome), ("guarded_action", Outcome::NotSent));
+    }
+    assert_eq!(fake.with(|s| s.launches.len()), 0);
+    let f = actions::launch(&mut c, json!({"app": "Maps", "url": "maps://?q=Seoul"})).await.unwrap();
+    assert_eq!((f["url"].as_str(), f["restart"].as_bool()), (Some("maps://?q=Seoul"), Some(false)));
+    assert_eq!(fake.with(|s| s.launches[0].url.clone()).as_deref(), Some("maps://?q=Seoul"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn launch_trims_display_names_where_syslog_keeps_them() {
     let apps = vec![
         AppEntry { bundle_identifier: "com.example.notes".into(), name: " Notes ".into(), ..Default::default() },

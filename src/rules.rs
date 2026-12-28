@@ -6,8 +6,8 @@
 //! A `deny` word matches a control's names (label, value, hint), whitespace
 //! squashed and lowercased, as a substring; a selector matches as `find`
 //! does. `allow`, when set, is the only thing that may be pressed or typed
-//! into. `mode = "read-only"` refuses every touch, key and text. Launching
-//! and hardware buttons are never judged here.
+//! into. `mode = "read-only"` refuses every touch, key and text. Hardware
+//! buttons and launching without a link are never judged here.
 
 use serde_json::{Value, json};
 use unicode_normalization::UnicodeNormalization;
@@ -190,6 +190,14 @@ impl Applied<'_> {
         self.check_read_only()?;
         match self.rules.first() {
             Some(r) => Err(self.refuse(r, "a double tap (its second touch cannot be checked)".into(), None)),
+            None => Ok(()),
+        }
+    }
+
+    /// A link: what it does in the app cannot be judged.
+    pub(crate) fn check_link(&self) -> Result<(), Fail> {
+        match self.rules.first() {
+            Some(r) => Err(self.refuse(r, "a link (what it does cannot be checked)".into(), None)),
             None => Ok(()),
         }
     }

@@ -492,3 +492,16 @@ async fn rules_none_or_empty_gate_as_before() {
         assert_eq!(fake.with(|s| s.phone_reads), 3);
     }
 }
+
+/// What a link does cannot be judged, so an app with any rule opens none.
+#[tokio::test(start_paused = true)]
+async fn a_launch_link_is_refused_for_an_app_with_rules() {
+    let fake = Fake::showing(notes(Some(NOTES)));
+    let mut c = ctx_with(&fake, rules(&format!("[[rules]]\napp = \"{NOTES}\"\ndeny = [\"Delete\"]")));
+    let e = actions::launch(&mut c, json!({"app": NOTES, "url": "notes://x"})).await.unwrap_err();
+    assert_eq!((e.code.as_str(), e.outcome), ("app_rule_refused", Outcome::NotSent));
+    assert_eq!(fake.with(|s| s.launches.len()), 0);
+    actions::launch(&mut c, json!({"app": NOTES})).await.unwrap();
+    actions::launch(&mut c, json!({"app": OTHER, "url": "other://x"})).await.unwrap();
+    assert_eq!(fake.with(|s| s.launches.len()), 2);
+}
