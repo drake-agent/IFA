@@ -189,7 +189,12 @@ impl Batch {
         if self.inputs_sent > 0 {
             // A step's `done` says how that step ended, not the batch.
             f.outcome = Outcome::Unknown;
-            f.hint = f.hint.or_else(|| Some(crate::reply::may_have_gone_out()));
+            let warning = crate::reply::may_have_gone_out();
+            f.hint = Some(match f.hint {
+                Some(hint) if hint.contains(&warning) => hint,
+                Some(hint) if !hint.is_empty() => format!("{hint} {warning}"),
+                _ => warning,
+            });
         }
         f.extra.insert(
             "failed_step".into(),

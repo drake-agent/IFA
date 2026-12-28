@@ -351,7 +351,15 @@ async fn scripting_t12_limits_clamp() {
 async fn scripting_t13_memory_limit() {
     let mut fake = Fake::default();
     let code = "const a = []; while (true) { a.push(new Array(1000).fill('xxxxxxxx')); }";
-    let r = run_with(json!({"code": code}), Duration::from_secs(20), 8, &mut fake).await;
+    for mb in [8, 12, 16] {
+        let r = run_with(json!({"code": code}), Duration::from_secs(20), mb, &mut fake).await;
+        let v = fail_json(r);
+        assert_eq!(v["error"]["code"], "script_error", "mb={mb}");
+        assert!(v["error"]["message"].as_str().unwrap().contains("memory"), "mb={mb}: {v}");
+    }
+    // Near-64KiB loop allocations hit hard_cap before an interrupt tick; unwind must stay safe.
+    let near_large = "const a = []; while (true) { a.push(new Array(3900).fill('x')); }";
+    let r = run_with(json!({"code": near_large}), Duration::from_secs(20), 8, &mut fake).await;
     let v = fail_json(r);
     assert_eq!(v["error"]["code"], "script_error");
     assert!(v["error"]["message"].as_str().unwrap().contains("memory"), "{v}");
