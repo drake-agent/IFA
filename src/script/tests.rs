@@ -80,6 +80,22 @@ async fn kakao_read_uses_the_embedded_room_helpers() {
 }
 
 #[tokio::test]
+async fn toss_stops_on_a_silent_accessibility_read() {
+    for code in [
+        include_str!("../../app-api/recipes/toss-accounts.js"),
+        include_str!("../../app-api/recipes/toss-transactions.js"),
+    ] {
+        let mut fake = Fake::default()
+            .answer("launch", json!({"ok": true, "outcome": "done", "foreground": true, "pid": 73}))
+            .answer("read", Fail::not_sent(crate::codes::AX_TIMEOUT, "no accessibility tree").to_json(0));
+        let err = fail_json(go(&mut fake, code, json!({})).await);
+        assert_eq!(err["reason"]["code"], "ax_timeout");
+        assert_eq!(err["failed_call"]["cmd"], "read");
+        assert_eq!(fake.names(), ["launch", "read"]);
+    }
+}
+
+#[tokio::test]
 async fn toss_accounts_uses_the_embedded_list_reader() {
     let mut fake = Fake::default()
         .answer("launch", json!({"ok": true, "outcome": "done", "foreground": true, "pid": 73}))

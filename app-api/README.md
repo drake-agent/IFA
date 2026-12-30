@@ -1,12 +1,11 @@
-# IFA App API — 쿠팡 · 토스 · 네이버페이 · 카카오톡
+# IFA App API — 쿠팡 · 토스 · 카카오톡
 
 PhoneUse 스타일의 **실제 아이폰 기반 App API**입니다.
 IFA의 QuickJS 레시피(빠른 경로) + 선택적 AI fallback + 머니 가드를 조합해, 봇 차단 없이 **쿠팡 / 토스 / 카카오톡**을 구조화된 JSON API로 다룹니다.
 
 ## 구성
 
-- **`recipes/`** — `ifa script` / `ifa run` / MCP `ifa_run`에서 바로 실행되는 QuickJS 레시피 11종
-  - 네이버페이(읽기 전용): `naverpay-spending.js`
+- **`recipes/`** — `ifa script` / `ifa run` / MCP `ifa_run`에서 바로 실행되는 QuickJS 레시피 10종
   - 쿠팡(읽기 전용): `coupang-search.js`, `coupang-product.js`, `coupang-orders.js`
   - 토스(읽기 전용): `toss-accounts.js`, `toss-transactions.js`
   - 카카오톡(읽기 + 2단계 확인 전송): `kakao-chats.js`, `kakao-read.js`, `kakao-send-prepare.js`, `kakao-send-confirm.js`, `kakao-send-cancel.js`
@@ -35,41 +34,6 @@ ifa run toss-accounts
 ifa run kakao-chats --arg limit=10
 ifa run kakao-read --arg room="엄마" --arg limit=10
 ```
-
-### 네이버페이 읽기
-
-네이버페이를 로그인한 상태로 두고 `IFA_UDID`로 기기를 지정합니다. 비밀번호와 Face ID는 소유자가 폰에서 직접 처리합니다.
-한 번에 읽을 때는 `ifa script app-api/recipes/naverpay-spending.js --arg months=1`을 씁니다.
-결과에는 개인 금융 정보가 있으므로 공개 로그에 남기지 마세요.
-
-여러 달은 전용 실행기로 읽습니다. 시작 월과 종료 월을 모두 포함합니다.
-
-```bash
-node app-api/naverpay.mjs "$HOME/private/naverpay" 2025-01 2025-12
-```
-
-실행기는 카드별·계좌별로 매달 JSON 파일 한 개를 원자적으로 저장합니다. 폴더 권한은 0700, 파일 권한은 0600입니다.
-마지막 인수로 `cards`, `banks`, `balances`, `bills`를 지정하면 카드 거래, 은행 거래, 잔액, 결제 예정 내역 중 하나만 읽습니다.
-생략하면 차례로 모두 읽습니다. 전체 목록은 오래 걸릴 수 있으므로 장시간 실행에는 월별로 저장하는 실행기를 사용하세요.
-이번 달과 지난달은 매번 읽습니다. 이전 달은 월말 이후 10일이 지난 뒤 읽은 완료 파일만 재사용합니다.
-`readAt`은 서울 시간입니다. 없는 경우 파일 수정 시각을 씁니다. 기기나 사용자가 바뀌면 새 폴더를 쓰세요.
-각 파일에 목록의 순번 `id`, 해지 여부 `closed`, 표시된 끝 네 자리 `last4`를 기록합니다. 순번은 목록을 읽은 시점의 값입니다.
-목록 순서가 달라질 수 있으므로 다른 시점의 파일을 순번만으로 연결하지 마세요.
-잠금 또는 인증 화면에서는 최대 10분 동안 읽기만 합니다. 실행 결과가 `unknown`이면 화면을 직접 점검하고 Fleet을 재개한 뒤 다시 실행하세요.
-
-자산홈 미리보기에는 일부 카드와 계좌만 나옵니다. 실행기는 홈에서 카드 상세로 이동한 뒤 월 사용금액에서
-해지 카드를 포함한 전체 목록을 읽습니다. 카드 수와 금액 합계가 맞지 않으면 중단합니다.
-은행과 증권도 홈에서 각 목록 끝까지 읽고 해지 계좌를 뺀 합계를 확인합니다.
-첫 카드 화면의 월을 서울 시간 기준 이번 달과 대조합니다. 이전 월로 갈 때마다 한 달씩 이동했는지 확인합니다.
-`coverage`의 `complete`는 끝까지 읽은 내역, `empty`는 앱이 명시한 빈 내역, `partial`은 누락 가능성 또는 합계 차이,
-`not_available`은 도달할 수 없었던 월입니다. `totalKRW`는 표시 금액이고 `sumKRW`는 원화 행만 합산한 값입니다.
-전액 취소는 합산에서 제외하고 환불은 차감합니다. 부분 취소는 화면에 남은 이용액을 구매로 합산해
-`partialCancellation: true`로 표시합니다. 외화는 환산하지 않습니다.
-
-은행 거래는 입금이 양수, 출금이 음수입니다. 본인 계좌 간 이체와 카드대금도 그대로 남깁니다.
-계좌번호는 끝 네 자리까지만 저장합니다. 최근 거래부터 이전 거래로 내려가며 거래 후 잔액에서 거래금액을 뺀 값이
-직전 잔액과 같은지 확인합니다. 월 경계를 포함해 연결되지 않은 곳은 `breaks`로 집계합니다.
-화면에서 이전 기간이 열리지 않으면 표시된 조회 기간 밖은 `not_available`로 남깁니다.
 
 ---
 
@@ -119,7 +83,6 @@ node app-api/server.mjs
 | `APP_API_SERVER` | 없음 | `fleet-cli.mjs`가 폰을 직접 다루지 않고 부를 실행 중인 서버 주소 |
 | `APP_API_AI_FALLBACK_CMD` | 없음 | 레시피 실패 또는 `/ask`에 쓰는 AI fallback 셸 명령 |
 | `IFA_BIN` | `ifa` | `ifa` 실행 파일 경로 |
-| `IFA_UDID` | 미설정 | 네이버페이를 읽을 기기 |
 | `IFA_FLEET_STATE_DIR` | `~/.local/state/ifa/fleet` | 플릿 작업과 폰별 로그 폴더 |
 | `IFA_FLEET_ALLOW_INLINE_CODE` | 없음 | `1`이면 플릿 작업에 인라인 스크립트 코드 허용 |
 | `IFA_FLEET_GATEWAY_HOSTS` | 없음 | 플릿 게이트웨이 URL이 가리킬 수 있는 호스트 (쉼표 구분) |
@@ -167,6 +130,7 @@ curl -sS -X POST http://127.0.0.1:8787/v1/apps/coupang/orders \
 휴대폰 잠금을 직접 풀고 실행하세요. Face ID가 나타나면 본인이 인증합니다.
 `unlockTimeoutMs`의 기본값은 60초이며 전체 스크립트 제한 시간이 우선합니다.
 두 레시피 모두 홈 탭 선택을 확인한 뒤 위로 스크롤해 처음부터 읽습니다.
+화면 읽기에서 `ax_timeout`이 발생하면 레시피가 중단됩니다. 기기 상태를 확인한 뒤 다시 실행하세요.
 
 - `accounts`는 계좌 행의 마지막 원화 금액을 `balance`에 담습니다. 이자와 수익률은 계좌 이름에서 뺍니다.
 - `transactions`에서 `account`를 생략하거나 `소비`로 지정하면 이번 달 소비 행을 엽니다.
@@ -382,7 +346,7 @@ node --test app-api/test/*.test.mjs
 
 | 층 | 모듈 |
 | --- | --- |
-| 실행 스크립트 | `server.mjs`, `mcp-server.mjs`, `fleet-cli.mjs`, `som-cli.mjs`, `kakao-send.mjs`, `naverpay.mjs` |
+| 실행 스크립트 | `server.mjs`, `mcp-server.mjs`, `fleet-cli.mjs`, `som-cli.mjs`, `kakao-send.mjs` |
 | 표면 | `lib/http.mjs`, `lib/app-services.mjs`, `lib/mcp.mjs`, `lib/http-fleet.mjs`, `lib/http-auth.mjs`, `lib/http-som.mjs` |
 | 서비스 | `lib/fleet.mjs`, `lib/fleet-registry.mjs`, `lib/fleet-state.mjs`, `lib/fleet-status.mjs`, `lib/fleet-worker.mjs`, `lib/fleet-rollout.mjs`, `lib/fleet-workflow.mjs`, `lib/fleet-store.mjs`, `lib/fleet-job-state.mjs`, `lib/queue.mjs`, `lib/confirmations.mjs`, `lib/pause.mjs`, `lib/fallback.mjs`, `lib/som-controller.mjs`, `lib/som.mjs`, `lib/som-render.mjs`, `lib/som-vision.mjs` |
 | 바닥 | `lib/ifa-runner.mjs`, `lib/settings.mjs` |

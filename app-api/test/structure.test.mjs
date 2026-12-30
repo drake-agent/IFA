@@ -17,7 +17,7 @@ const APP_API = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 /** Top to bottom. Every .mjs file in app-api/ and app-api/lib/ sits in exactly one layer. */
 const LAYERS = [
-  ['entry scripts', ['server.mjs', 'mcp-server.mjs', 'fleet-cli.mjs', 'som-cli.mjs', 'kakao-send.mjs', 'naverpay.mjs']],
+  ['entry scripts', ['server.mjs', 'mcp-server.mjs', 'fleet-cli.mjs', 'som-cli.mjs', 'kakao-send.mjs']],
   ['surfaces', ['lib/http.mjs', 'lib/app-services.mjs', 'lib/mcp.mjs', 'lib/http-fleet.mjs', 'lib/http-auth.mjs', 'lib/http-som.mjs']],
   [
     'services',

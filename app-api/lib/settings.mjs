@@ -17,7 +17,6 @@ export const ENV = Object.freeze({
   APP_API_SERVER: { default: null, about: 'running server fleet-cli talks to instead of driving phones itself' },
   APP_API_AI_FALLBACK_CMD: { default: null, about: 'shell command run when a recipe fails or for /ask' },
   IFA_BIN: { default: 'ifa', about: 'path of the ifa binary' },
-  IFA_UDID: { default: null, about: 'device selected for the Naver Pay reader' },
   IFA_FLEET_STATE_DIR: {
     default: join(homedir(), '.local', 'state', 'ifa', 'fleet'),
     about: 'folder for fleet jobs and per-phone logs',
