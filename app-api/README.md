@@ -1,11 +1,12 @@
-# IFA App API — 쿠팡 · 토스 · 카카오톡
+# IFA App API — 쿠팡 · 토스 · 네이버페이 · 카카오톡
 
 PhoneUse 스타일의 **실제 아이폰 기반 App API**입니다.
 IFA의 QuickJS 레시피(빠른 경로) + 선택적 AI fallback + 머니 가드를 조합해, 봇 차단 없이 **쿠팡 / 토스 / 카카오톡**을 구조화된 JSON API로 다룹니다.
 
 ## 구성
 
-- **`recipes/`** — `ifa script` / `ifa run` / MCP `ifa_run`에서 바로 실행되는 QuickJS 레시피 10종
+- **`recipes/`** — `ifa script` / `ifa run` / MCP `ifa_run`에서 바로 실행되는 QuickJS 레시피 11종
+  - 네이버페이(읽기 전용): `naverpay-spending.js`
   - 쿠팡(읽기 전용): `coupang-search.js`, `coupang-product.js`, `coupang-orders.js`
   - 토스(읽기 전용): `toss-accounts.js`, `toss-transactions.js`
   - 카카오톡(읽기 + 2단계 확인 전송): `kakao-chats.js`, `kakao-read.js`, `kakao-send-prepare.js`, `kakao-send-confirm.js`, `kakao-send-cancel.js`
@@ -34,6 +35,27 @@ ifa run toss-accounts
 ifa run kakao-chats --arg limit=10
 ifa run kakao-read --arg room="엄마" --arg limit=10
 ```
+
+### 네이버페이 읽기
+
+네이버페이를 로그인한 상태로 두고 `IFA_UDID`로 기기를 지정합니다. 비밀번호와 Face ID는 소유자가 폰에서 직접 처리합니다.
+한 번에 읽을 때는 `ifa script app-api/recipes/naverpay-spending.js --arg months=1`을 씁니다.
+결과에는 개인 금융 정보가 있으므로 공개 로그에 남기지 마세요.
+
+여러 달은 전용 실행기로 읽습니다. 시작 월과 종료 월을 모두 포함합니다.
+
+```bash
+node app-api/naverpay.mjs "$HOME/private/naverpay" 2025-01 2025-12
+```
+
+실행기는 비공개 폴더에 카드와 월마다 JSON 파일 한 개를 원자적으로 저장합니다. 폴더 권한은 0700, 파일 권한은 0600입니다.
+같은 폴더로 다시 시작하면 완료한 지난달은 건너뛰고 이번 달과 미완료 월을 다시 읽습니다. 기기나 사용자가 바뀌면 새 폴더를 쓰세요.
+잠금 또는 인증 화면에서는 최대 10분 동안 읽기만 합니다. 실행 결과가 `unknown`이면 화면을 직접 점검하고 Fleet을 재개한 뒤 다시 실행하세요.
+
+첫 카드 화면의 월을 서울 시간 기준 이번 달과 대조합니다. 이전 월로 갈 때마다 한 달씩 이동했는지 확인합니다.
+`coverage`의 `complete`는 끝까지 읽은 내역, `empty`는 앱이 명시한 빈 내역, `partial`은 누락 가능성 또는 합계 차이,
+`not_available`은 도달할 수 없었던 월입니다. `totalKRW`는 표시 금액이고 `sumKRW`는 원화 행만 합산한 값입니다.
+취소는 합산에서 제외하고 환불은 차감합니다. 외화는 환산하지 않습니다.
 
 ---
 
@@ -83,6 +105,7 @@ node app-api/server.mjs
 | `APP_API_SERVER` | 없음 | `fleet-cli.mjs`가 폰을 직접 다루지 않고 부를 실행 중인 서버 주소 |
 | `APP_API_AI_FALLBACK_CMD` | 없음 | 레시피 실패 또는 `/ask`에 쓰는 AI fallback 셸 명령 |
 | `IFA_BIN` | `ifa` | `ifa` 실행 파일 경로 |
+| `IFA_UDID` | 미설정 | 네이버페이를 읽을 기기 |
 | `IFA_FLEET_STATE_DIR` | `~/.local/state/ifa/fleet` | 플릿 작업과 폰별 로그 폴더 |
 | `IFA_FLEET_ALLOW_INLINE_CODE` | 없음 | `1`이면 플릿 작업에 인라인 스크립트 코드 허용 |
 | `IFA_FLEET_GATEWAY_HOSTS` | 없음 | 플릿 게이트웨이 URL이 가리킬 수 있는 호스트 (쉼표 구분) |
@@ -345,7 +368,7 @@ node --test app-api/test/*.test.mjs
 
 | 층 | 모듈 |
 | --- | --- |
-| 실행 스크립트 | `server.mjs`, `mcp-server.mjs`, `fleet-cli.mjs`, `som-cli.mjs`, `kakao-send.mjs` |
+| 실행 스크립트 | `server.mjs`, `mcp-server.mjs`, `fleet-cli.mjs`, `som-cli.mjs`, `kakao-send.mjs`, `naverpay.mjs` |
 | 표면 | `lib/http.mjs`, `lib/app-services.mjs`, `lib/mcp.mjs`, `lib/http-fleet.mjs`, `lib/http-auth.mjs`, `lib/http-som.mjs` |
 | 서비스 | `lib/fleet.mjs`, `lib/fleet-registry.mjs`, `lib/fleet-state.mjs`, `lib/fleet-status.mjs`, `lib/fleet-worker.mjs`, `lib/fleet-rollout.mjs`, `lib/fleet-workflow.mjs`, `lib/fleet-store.mjs`, `lib/fleet-job-state.mjs`, `lib/queue.mjs`, `lib/confirmations.mjs`, `lib/pause.mjs`, `lib/fallback.mjs`, `lib/som-controller.mjs`, `lib/som.mjs`, `lib/som-render.mjs`, `lib/som-vision.mjs` |
 | 바닥 | `lib/ifa-runner.mjs`, `lib/settings.mjs` |
