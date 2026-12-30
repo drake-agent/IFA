@@ -14,6 +14,7 @@ const PRELUDE: &str = concat!(
     include_str!("coupang.js"),
     include_str!("kakao-rooms.js"),
     include_str!("list-overlap.js"),
+    include_str!("toss.js"),
     include_str!("prelude.js"),
 );
 /// The file name the user's code is compiled under; stack frames carrying it

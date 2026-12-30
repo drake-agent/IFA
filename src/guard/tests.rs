@@ -83,6 +83,44 @@ fn confirming_and_keypads_are_refused_only_in_a_finance_app() {
 }
 
 #[test]
+fn only_the_selection_value_of_a_named_tab_is_exempt_from_keypad_checks() {
+    let control = |role, label, value: &str, hint: Option<&str>| {
+        let mut e = el("item", role, label, (0.0, 100.0, 100.0, 44.0));
+        e.value = Some(value.into());
+        e.hint = hint.map(str::to_string);
+        e
+    };
+    let press = |cfg: &GuardConfig, elements| check_point(cfg, &screen("Toss", elements), true, 50.0, 120.0);
+    for bit in ["0", "1"] {
+        let tab = control("tab", Some("홈"), bit, None);
+        press(&cfg(), vec![tab.clone()]).unwrap();
+        let custom = GuardConfig { extra_words: vec![bit.into()], ..cfg() };
+        assert!(press(&custom, vec![tab.clone()]).is_err());
+        for denied in [
+            control("key", Some("Digit"), bit, None),
+            control("button", Some("홈"), bit, None),
+            control("tab", Some(bit), bit, None),
+            control("tab", Some("1234"), bit, None),
+            control("tab", None, bit, None),
+            control("tab", Some(" "), bit, Some("홈")),
+            control("tab", Some("홈"), "00", None),
+            control("tab", Some("홈"), "2", None),
+            control("tab", Some("확인"), bit, None),
+            control("tab", Some("송금"), bit, None),
+            control("tab", Some("홈"), "결제", None),
+            control("tab", Some("홈"), bit, Some(bit)),
+            control("tab", Some("홈"), bit, Some("승인")),
+        ] {
+            assert!(press(&cfg(), vec![denied]).is_err());
+        }
+        let slider = control("adjustable", Some("Amount"), bit, None);
+        let s = screen("Toss", vec![tab, slider]);
+        assert!(check_drag(&cfg(), &s, true, (50.0, 120.0), (50.0, 400.0)).is_err());
+        assert!(check_typing(&cfg(), true).is_err());
+    }
+}
+
+#[test]
 fn finance_apps_are_known_by_bundle_or_by_name() {
     let c = cfg();
     assert!(c.is_finance_app(Some("viva.republica.toss"), None));

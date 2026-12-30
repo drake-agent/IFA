@@ -30,12 +30,12 @@ function runRecipeMock(recipeName, args, phone) {
     launch(app, opts = {}) {
       record('launch', { app, opts });
       if (phone.onLaunch) phone.onLaunch(app, opts);
-      return { ok: true, outcome: 'done', foreground: true, app };
+      return { ok: true, outcome: 'done', foreground: true, app, pid: 73 };
     },
     read(opts = {}) {
       record('read', opts);
       const reading = phone.currentScreen();
-      return { ok: true, outcome: 'done', ...reading };
+      return { ok: true, outcome: 'done', apps: [{ pid: 73 }], ...reading };
     },
     tap(target, opts = {}) {
       record('tap', { target, opts });
@@ -86,7 +86,7 @@ function runRecipeMock(recipeName, args, phone) {
   };
 
   const context = vm.createContext(sandbox);
-  for (const name of ['coupang.js', 'kakao-rooms.js', 'list-overlap.js', 'prelude.js']) {
+  for (const name of ['coupang.js', 'kakao-rooms.js', 'list-overlap.js', 'toss.js', 'prelude.js']) {
     const source = fs.readFileSync(path.resolve(RECIPES_DIR, '../../src/script', name), 'utf8');
     vm.runInContext(source, context, { filename: name });
   }
@@ -240,8 +240,87 @@ test('coupang-orders reads order history without touching purchase buttons', () 
   assert.equal(outputs.orders[0].price, 8900);
 });
 
+function tossHome(rows, selected = true) {
+  return makeReading([...rows, { ...listElement('홈', 780, 54, 'tab'), value: selected ? '1' : '0', selected }]);
+}
+
+test('Toss waits for authentication, selects Home, and reads the final balance only', () => {
+  const rows = [
+    listElement('예시금고, 별통장 +이자 123원, 45,600원', 180, 56, 'button'),
+    listElement('예시금고, 달통장 -1.2%, 7,890원', 280, 56, 'button'),
+    listElement('채우기', 300, 56, 'button'),
+    listElement('8,900,원, 카드값, 내역', 400, 56, 'button'),
+    listElement('4,500,원, 5월에 쓴 돈, 내역', 490, 56, 'button'),
+  ];
+  let selected = false;
+  const { outputs, calls } = runRecipeMock('toss-accounts', { unlockTimeoutMs: 45000 }, {
+    currentScreen: () => tossHome(selected ? rows : [], selected),
+    onTap(target) {
+      assert.deepEqual(plain(target), { role: 'tab', label: '홈' });
+      selected = true;
+    },
+  });
+  assert.equal(calls[0].payload.opts.foreground_timeout_ms, 45000);
+  assert.deepEqual(plain(outputs.accounts.map((a) => [a.name, a.balance, a.balanceText])), [
+    ['예시금고, 별통장', 45600, '45,600원'], ['예시금고, 달통장', 7890, '7,890원'],
+  ]);
+  assert.deepEqual(calls.filter((c) => ['type', 'key', 'tap'].includes(c.cmd)).map((c) => c.cmd), ['tap']);
+});
+
+test('Toss never reads the unchanged home as spending or presses a different history row', () => {
+  const bill = listElement('9,000,원, 카드값, 내역', 170, 56, 'button');
+  const summary = listElement('4,500,원, 5월에 쓴 돈, 내역', 460, 56, 'button');
+  for (const hasSummary of [false, true]) {
+    const calls = [];
+    const home = tossHome([bill, listElement('송금 내역', 250), listElement('확인', 320), ...(hasSummary ? [summary] : [])]);
+    assert.throws(() => runRecipeMock('toss-transactions', {}, {
+      calls, currentScreen: () => home, onTap: () => ({ screen_changed: false }),
+    }), hasSummary ? /전환되지/ : /찾을 수 없습니다/);
+    assert.deepEqual(plain(calls.filter((c) => c.cmd === 'tap').map((c) => c.payload.target)),
+      hasSummary ? [{ role: 'button', label: summary.label }] : []);
+  }
+});
+
+test('Toss keeps repeated purchases separate from cancellations, refunds and deposits', () => {
+  const rows = ['5월 4일', '별가게, 1,200,원', '별가게, 1,200,원', '달가게, 결제 취소, 700원',
+    '예시상점, 환불, +300원', '예시입금처, +900원'];
+  const readTwice = () => readList('toss-transactions', [rows.map((text, i) => listElement(text, 160 + i * 75))]);
+  const a = readTwice();
+  assert.deepEqual(a, readTwice());
+  assert.equal(a.count, 5);
+  assert.ok(a.transactions.every((t) => t.date === '5월 4일'));
+  assert.deepEqual(a.transactions.map((t) => [t.merchant, t.amount, t.kind]), [
+    ['별가게', -1200, 'purchase'], ['별가게', -1200, 'purchase'], ['달가게', 0, 'cancelled'],
+    ['예시상점', 300, 'refund'], ['예시입금처', 900, 'incoming'],
+  ]);
+});
+
+test('Toss leaves a covered or unselected Home screen alone after a failed navigation', () => {
+  for (const covered of [true, false]) {
+    const calls = [];
+    const screen = tossHome([listElement('확인', 200, 44, 'button')], false);
+    if (covered) screen.apps = [{ pid: 98 }];
+    assert.throws(() => runRecipeMock('toss-accounts', {}, {
+      calls, currentScreen: () => screen, onTap: () => ({ screen_changed: false }),
+    }), covered ? /맨 앞/ : /선택되지/);
+    assert.deepEqual(plain(calls.filter((c) => c.cmd === 'tap').map((c) => c.payload.target)),
+      covered ? [] : [{ role: 'tab', label: '홈' }]);
+    assert.ok(!calls.some((c) => ['type', 'key', 'scroll'].includes(c.cmd)));
+  }
+});
+
+test('Toss day headers with totals do not create purchases', () => {
+  const result = readList('toss-transactions', [[
+    listElement('7일 월요일, 3,400원', 154, 40, 'header'),
+    listElement('예시상점, 3,400원', 230, 60, 'button'),
+  ]]);
+  assert.equal(result.count, 1);
+  assert.equal(result.transactions[0].date, '7일');
+  assert.equal(result.transactions[0].amount, -3400);
+});
+
 test('toss-accounts is strictly read-only and toss-transactions fails cleanly if target row missing', () => {
-  const home = makeReading([
+  const home = tossHome([
     { id: 'a1', role: 'cell', label: '토스뱅크 통장, 1,234,500원', frame: { x: 16, y: 200, w: 358, h: 64 } },
     { id: 'a2', role: 'button', label: '송금', frame: { x: 310, y: 210, w: 60, h: 36 } },
     { id: 'a3', role: 'cell', label: 'KB국민 주거래 통장, 450,000원', frame: { x: 16, y: 280, w: 358, h: 64 } },
@@ -264,7 +343,7 @@ test('toss-accounts is strictly read-only and toss-transactions fails cleanly if
 
   let state = 'home';
   const screens = {
-    home: makeReading([
+    home: tossHome([
       { id: 'c1', role: 'cell', label: '이번 달 쓴 금액 320,000원', frame: { x: 16, y: 400, w: 358, h: 64 } },
     ]),
     spending: makeReading([
@@ -302,7 +381,7 @@ function tossScrollFixture({ page2Same = false } = {}) {
     { id: 't5', role: 'cell', label: 'GS25, -3,200원', frame: { x: 16, y: 520, w: 358, h: 56 } },
     { id: 't6', role: 'cell', label: 'GS25, -3,200원', frame: { x: 16, y: 600, w: 358, h: 56 } },
   ]);
-  const home = makeReading([
+  const home = tossHome([
     { id: 'c1', role: 'cell', label: '이번 달 쓴 금액 320,000원', frame: { x: 16, y: 400, w: 358, h: 64 } },
   ]);
   let state = 'home';
@@ -312,7 +391,8 @@ function tossScrollFixture({ page2Same = false } = {}) {
     onTap() {
       state = 'page1';
     },
-    onScroll() {
+    onScroll(direction) {
+      if (direction === 'up') return false;
       scrollCalls += 1;
       if (page2Same) return true; // screen reported changed but nothing moved
       if (state === 'page1') {
@@ -367,7 +447,7 @@ test('toss-transactions adds nothing when a scroll reports a change but shows th
 });
 
 test('toss-transactions keeps a new identical purchase that lands next to the overlap (scroll distance breaks the tie)', () => {
-  const home = makeReading([
+  const home = tossHome([
     { id: 'c1', role: 'cell', label: '이번 달 쓴 금액 320,000원', frame: { x: 16, y: 400, w: 358, h: 64 } },
   ]);
   const page1 = makeReading([
@@ -403,7 +483,7 @@ test('toss-transactions keeps a new identical purchase that lands next to the ov
 
 // Page 1 ends with two GS25 charges; the final scroll hits the end of the list and moves only 220px.
 function tossShortFinalScrollFixture({ page2KeepsKimbap = false, width = 390, height = 844 } = {}) {
-  const home = makeReading([
+  const home = tossHome([
     { id: 'c1', role: 'cell', label: '이번 달 쓴 금액 320,000원', frame: { x: 16, y: 400, w: 358, h: 64 } },
   ]);
   const page1 = makeReading([
@@ -477,11 +557,11 @@ function listElement(label, y, h = 56, role = 'cell') {
 
 function readList(recipe, pages) {
   let page = recipe === 'toss-transactions' ? -1 : 0;
-  const home = makeReading([listElement('소비', 200)]);
+  const home = tossHome([listElement('9,900,원, 5월에 쓴 돈, 내역', 200)]);
   const { outputs } = runRecipeMock(recipe, { limit: 40, maxScrolls: 6 }, {
-    currentScreen: () => page < 0 ? home : makeReading(pages[page]),
+    currentScreen: () => page < 0 ? home : recipe === 'toss-accounts' ? tossHome(pages[page]) : makeReading(pages[page]),
     onTap() { page = 0; },
-    onScroll() { return ++page < pages.length; },
+    onScroll(direction) { return direction === 'down' && ++page < pages.length; },
   });
   return plain(outputs);
 }
@@ -998,6 +1078,7 @@ test('500 dated transaction lists preserve repeated fares with sticky and scroll
     assert.deepEqual(readList('toss-transactions', pages).transactions, expected.map((row) => ({
       ...row,
       merchant: row.rawLabel === bus ? '버스' : '카페',
+      kind: 'purchase',
       amount: row.rawLabel === bus ? -1500 : -4500,
       amountText: row.rawLabel === bus ? '-1,500원' : '-4,500원',
     })), description);

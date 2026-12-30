@@ -161,7 +161,7 @@ launch and dnd. The argument parsing of syslog, record, record_script and doctor
 | `ifa_type` | `text` | `text` string (may be `""` with `clear`); `clear` bool; `submit` bool | Paste text into the focused field through the clipboard (see `scripting.md` "Typing"). | `sent`, `verified`, `value_before`, `value`, `value_changed`, `field`, `submit_sent`, `clipboard_restored`, `screen_changed`, `warning`?, `clipboard_note`? |
 | `ifa_key` | `key` | key name or combo (`scripting.md` "Keys") | One key press. | `sent`, `verified`, `screen_changed`, `key` (as given) |
 | `ifa_button` | `button` | enum home/lock/volume_up/volume_down | One hardware button press. | `sent`, `verified`, `screen_changed`, `button` (as given), `note`? |
-| `ifa_launch` | `app` | `app` bundle id or display name; `restart` bool; `arguments` string array; `environment` object of strings | Launch and check it came to the front (see below). | `sent`, `verified`, `foreground`, `bundle_id`, `pid`, `restart`; with arguments/environment also `restart_implied`, `arguments`, `environment_keys` |
+| `ifa_launch` | `app` | `app` bundle id or display name; `restart` bool; `arguments` string array; `environment` object of strings; `foreground_timeout_ms` non-negative integer | Launch and check it came to the front (see below). | `sent`, `verified`, `foreground`, `bundle_id`, `pid`, `restart`; with arguments/environment also `restart_implied`, `arguments`, `environment_keys` |
 | `ifa_apps` | — | none | Installed apps. | `count`, `apps: [{bundle_id, name, version, first_party, removable}]` |
 | `ifa_dnd` | `action` | `action` on/off/status | Do Not Disturb through Control Center (see below). | see below |
 | `ifa_syslog` | `action` | `action` start/read/stop/status; start: `app` [string], `process` [string], `pid` int, `level` debug/info/notice/error/fault, `buffer_entries` 1..1000000 default 100000, `buffer_mb` 1..1024 default 64, `output` absolute path, `max_mb` 1..4096 default 64 (with `output`); read: `after` int (cursor), `grep` regex, `max` default 50, at most 1000; stop: `grep`, `max` | Background log capture. | `syslog.md` |
@@ -202,6 +202,8 @@ The tool name minus `ifa_` is the daemon command name (`ifa_tap` → `tap`); bud
 - Front check: read the screen 600 ms after the launch began, then up to three more times 300 ms apart; the app is in
   front once a reading lists its pid among the applications. `foreground` and `verified` report that. The plain command
   succeeds even when `foreground` is false; batches and scripts turn that into a failure (`scripting.md`).
+  Optional `foreground_timeout_ms` extends the same PID check beyond four reads for manual authentication,
+  up to 600000 ms from launch, subject to the enclosing request timeout. No relaunch or dismissal is sent.
 
 ### `ifa_dnd` details
 

@@ -83,19 +83,22 @@ async fn kakao_read_uses_the_embedded_room_helpers() {
 async fn toss_accounts_uses_the_embedded_list_reader() {
     let mut fake = Fake::default()
         .answer("launch", json!({"ok": true, "outcome": "done", "foreground": true, "pid": 73}))
-        .answer("scroll", json!({"ok": true, "screen_changed": true}))
+        .answer("scroll", json!({"ok": true, "verified": true, "screen_changed": false}))
         .answer(
             "read",
-            json!({"ok": true, "elements": [
-                {"label": "통장 A, 1,000원", "frame": {"y": 200}},
-                {"label": "통장 A, 1,000원", "frame": {"y": 280}}
+            json!({"ok": true, "apps": [{"pid": 73}], "elements": [
+                {"role": "tab", "label": "홈", "value": "1", "frame": {"y": 750}},
+                {"role": "button", "label": "통장 A +이자 10원, 1,000원", "frame": {"y": 200}},
+                {"role": "button", "label": "통장 A, 1,000원", "frame": {"y": 280}}
             ]}),
         );
     fake.front = Some((vec![73], vec!["Toss".into()]));
     let code = include_str!("../../app-api/recipes/toss-accounts.js");
     let r = go(&mut fake, code, json!({"maxScrolls": 1})).await.unwrap();
     assert_eq!(r["outputs"]["count"], 2);
-    assert_eq!(fake.names(), ["launch", "wait_for", "read", "scroll", "read"]);
+    assert_eq!(r["outputs"]["accounts"][0]["balance"], 1000);
+    assert_eq!(fake.sent[0].1["foreground_timeout_ms"], 60000);
+    assert_eq!(fake.names(), ["launch", "read", "wait_for", "read", "scroll", "scroll"]);
 }
 
 #[tokio::test]

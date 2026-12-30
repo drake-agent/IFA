@@ -171,6 +171,10 @@ pub fn tool(name: &str) -> Option<(&'static str, Value)> {
                 vec![
                     ("app", str_p("Bundle id, or the name shown under the icon.")),
                     ("restart", bool_p("Quit the running app first.")),
+                    (
+                        "foreground_timeout_ms",
+                        int_p("Extend foreground verification for manual authentication (max 600000 ms)."),
+                    ),
                     ("arguments", str_list_p("Launch arguments (imply a restart).")),
                     (
                         "environment",

@@ -147,6 +147,7 @@ async fn the_gate_refuses_before_any_launch() {
 #[tokio::test]
 async fn the_gate_lets_ready_and_unasked_runs_go() {
     let fake = locked_and_low();
+    fake.with(|s| s.locked = Some(false));
     let mut p = phone(&fake);
     scenario(Run::Script, script(json!({"check_ready": false})).1, &gate_on(), far(), &mut p).await.unwrap();
     assert_eq!((p.checks, sent(&fake).0), (0, 1));
@@ -162,15 +163,17 @@ async fn the_gate_lets_ready_and_unasked_runs_go() {
     assert_eq!((p.checks, sent(&fake)), (1, (1, 1)));
 }
 
-/// A7: with the gate off nothing is probed.
+/// A7: no readiness snapshot. The independent touch check still sees a lock.
 #[tokio::test]
-async fn no_gate_no_probe() {
+async fn no_gate_only_checks_the_lock_at_touch_time() {
     for (run, args) in [script(json!({})), batch(json!({})), script(json!({"check_ready": null}))] {
         let fake = locked_and_low();
         let mut p = phone(&fake);
-        let _ = scenario(run, args, &ScriptConfig::default(), far(), &mut p).await;
+        let f = scenario(run, args, &ScriptConfig::default(), far(), &mut p).await.unwrap_err();
         assert_eq!(p.checks, 0);
-        assert_eq!(fake.with(|s| s.probes.clone()), Vec::<&str>::new());
+        assert_eq!(f.extra["reason"]["code"], codes::PHONE_NOT_READY);
+        assert_eq!(fake.with(|s| s.probes.clone()), ["lock"]);
+        assert_eq!(sent(&fake), (1, 0));
     }
 }
 

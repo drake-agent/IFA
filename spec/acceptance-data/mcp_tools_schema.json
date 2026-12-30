@@ -296,6 +296,9 @@
         "restart": {
           "type": "boolean"
         },
+        "foreground_timeout_ms": {
+          "type": "integer"
+        },
         "arguments": {
           "type": "array",
           "items": {

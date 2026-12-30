@@ -19,7 +19,7 @@ IFA의 QuickJS 레시피(빠른 경로) + 선택적 AI fallback + 머니 가드�
 
 ## 1. 레시피 설치 (`ifa run` / MCP `ifa_run`에서 바로 쓰기)
 
-카카오톡 읽기·전송 레시피는 `ifa`에 내장된 `kakaoRooms`를 사용합니다. 레시피를 설치하기 전에 같은 소스 버전으로 빌드한 `ifa`를 사용하세요.
+카카오톡과 토스 레시피는 `ifa`에 내장된 함수를 사용합니다. 레시피를 설치하기 전에 같은 소스 버전으로 빌드한 `ifa`를 사용하세요.
 
 ```bash
 ./app-api/install-recipes.sh
@@ -126,6 +126,18 @@ curl -sS -X POST http://127.0.0.1:8787/v1/apps/coupang/orders \
 ```
 
 ### 토스 (읽기 전용)
+
+휴대폰 잠금을 직접 풀고 실행하세요. Face ID가 나타나면 본인이 인증합니다.
+`unlockTimeoutMs`의 기본값은 60초이며 전체 스크립트 제한 시간이 우선합니다.
+두 레시피 모두 홈 탭 선택을 확인한 뒤 위로 스크롤해 처음부터 읽습니다.
+
+- `accounts`는 계좌 행의 마지막 원화 금액을 `balance`에 담습니다. 이자와 수익률은 계좌 이름에서 뺍니다.
+- `transactions`에서 `account`를 생략하거나 `소비`로 지정하면 이번 달 소비 행을 엽니다.
+  계좌를 지정할 때는 홈 행의 전체 이름 또는 쉼표로 구분된 이름을 사용하세요.
+  `amount`는 지출인 `purchase`는 음수, 환불인 `refund`와 입금인 `incoming`은 양수, 취소된 원거래인 `cancelled`는 0입니다.
+  원래 표시 금액은 `amountText`에 남습니다. 날짜를 찾지 못한 행의 `date`는 `null`입니다.
+  한 번에 최대 100회 스크롤하거나 2,000건까지 읽으며 `maxScrolls`와 `limit`으로 줄일 수 있습니다.
+- `rawLabel`과 결과에는 금융 정보가 포함됩니다. 출력은 비공개로 보관하세요.
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8787/v1/apps/toss/accounts \

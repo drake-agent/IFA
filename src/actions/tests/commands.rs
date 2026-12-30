@@ -18,6 +18,44 @@ use crate::reply::{Outcome, Res};
 // ---- mcp.md ----
 
 #[tokio::test(start_paused = true)]
+async fn locked_phone_with_a_readable_app_never_accepts_touch() {
+    let fake = Fake::showing(screen("Settings", 400.0, 800.0, vec![]));
+    fake.with(|s| s.locked = Some(true));
+    let mut c = ctx(&fake);
+    for failure in [
+        actions::tap(&mut c, json!({"target": "50,120", "no_wait": true})).await.unwrap_err(),
+        actions::scroll(&mut c, json!({"direction": "down"})).await.unwrap_err(),
+    ] {
+        assert_eq!(failure.code, "phone_not_ready");
+        assert_eq!(failure.extra["phone_locked"], true);
+        assert_eq!(failure.outcome, Outcome::NotSent);
+    }
+    assert!(fake.gestures().is_empty());
+    fake.with(|s| s.locked = Some(false));
+    actions::scroll(&mut c, json!({"direction": "down"})).await.unwrap();
+    assert_eq!(fake.gestures().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn launch_can_wait_for_the_same_pid_through_authentication() {
+    let prompt = screen("System", 400.0, 800.0, vec![]);
+    let mut front = screen("Example", 400.0, 800.0, vec![]);
+    front.apps[0].pid = 100;
+    let fake = Fake::showing(front.clone());
+    fake.with(|s| {
+        s.reads = vec![Ok(prompt.clone()); 6].into();
+        s.reads.push_back(Ok(front));
+    });
+    let mut c = ctx(&fake);
+    let args = json!({"app": "example.app", "foreground_timeout_ms": 5000});
+    assert_eq!(actions::launch(&mut c, args.clone()).await.unwrap()["foreground"], true);
+    assert_eq!(fake.with(|s| (s.launches.len(), s.read_log.len())), (1, 7));
+    fake.with(|s| s.current = Some(prompt));
+    assert_eq!(actions::launch(&mut c, args).await.unwrap()["foreground"], false);
+    assert!(fake.gestures().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn mcp_t20_launch_environment_names_checked_first() {
     let fake = Fake::new();
     let mut c = ctx(&fake);

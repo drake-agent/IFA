@@ -462,12 +462,21 @@ fn money_in(cfg: &GuardConfig, el: &Element, finance: bool) -> Option<String> {
 /// Same as [`money_in`], except a plain chat-send label (`보내기` / `Send`)
 /// passes when `allow_chat_send` is true.
 fn money_in_ctx(cfg: &GuardConfig, el: &Element, finance: bool, allow_chat_send: bool) -> Option<String> {
-    names(el).find_map(|n| {
-        if allow_chat_send && !finance && is_plain_chat_send(n) {
-            return None;
-        }
-        cfg.refuses_label(n, finance)
-    })
+    // iOS exposes a tab's selection as its value. Only that field loses the
+    // keypad check. Keep custom money words even on the selection bit.
+    let selection = finance
+        && el.role == "tab"
+        && el.label.as_deref().is_some_and(|s| s.chars().any(|c| !c.is_whitespace() && !c.is_ascii_digit()))
+        && matches!(el.value.as_deref(), Some("0" | "1"));
+    [(&el.label, finance), (&el.value, finance && !selection), (&el.hint, finance)].into_iter().find_map(
+        |(name, check_finance)| {
+            let n = name.as_ref()?;
+            if allow_chat_send && !finance && is_plain_chat_send(n) {
+                return None;
+            }
+            cfg.refuses_label(n, check_finance)
+        },
+    )
 }
 
 /// What a touch at (x, y) on `screen` would press, judged at the point and
