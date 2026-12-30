@@ -267,6 +267,60 @@ test('Toss waits for authentication, selects Home, and reads the final balance o
   assert.deepEqual(calls.filter((c) => ['type', 'key', 'tap'].includes(c.cmd)).map((c) => c.cmd), ['tap']);
 });
 
+function readTossAccount(account, rows) {
+  const target = listElement(account + ', 500원', 160);
+  let screen = tossHome([target]);
+  return plain(runRecipeMock('toss-transactions', { account, maxScrolls: 0 }, {
+    currentScreen: () => screen,
+    onTap(hit) {
+      assert.deepEqual(plain(hit), { role: target.role, label: target.label });
+      screen = makeReading(rows.map((text, i) => listElement(text, 160 + i * 70)));
+    },
+  }).outputs.transactions);
+}
+
+test('Toss lists and targets accounts with action words in their names but skips summaries and actions', () => {
+  const names = ['카드값 통장', '급여이체 통장', '생활비 결제통장', '송금 모임', '내역 보관', '보내기 저금통'];
+  const rows = names.map((name, i) => listElement(name + ', 500원', 130 + i * 60));
+  rows.push(listElement('이체', 500), listElement('송금, 500원', 550), listElement('500원, 카드값, 내역', 610),
+    listElement('500원, 5월에 쓴 돈, 내역', 670), listElement('이번 달 쓴 금액 500원', 730));
+  assert.deepEqual(readList('toss-accounts', [rows]).accounts.map((a) => a.name), names);
+  for (const name of names) assert.equal(readTossAccount(name, ['예시상점, -100원']).length, 1);
+});
+
+test('Toss returns from an account detail without a spending title only when it is in front', () => {
+  for (const covered of [false, true]) {
+    const calls = [];
+    let screen = makeReading([listElement('뒤로 가기', 40, 44, 'button'), listElement('별통장', 100, 40, 'header')]);
+    if (covered) screen.apps = [{ pid: 98 }];
+    const run = () => runRecipeMock('toss-accounts', { maxScrolls: 0 }, {
+      calls, currentScreen: () => screen,
+      onTap() { screen = tossHome([listElement('별통장, 500원', 180)]); },
+    });
+    if (covered) assert.throws(run, /맨 앞/);
+    else assert.equal(run().outputs.count, 1);
+    assert.deepEqual(plain(calls.filter((c) => c.cmd === 'tap').map((c) => c.payload.target)),
+      covered ? [] : [{ role: 'button', label: '뒤로 가기' }]);
+  }
+});
+
+test('Toss preserves unsigned account amounts without guessing their kind', () => {
+  const [unknown, debit, credit, refund] = readTossAccount('별통장',
+    ['예시상점, 1,200원', '예시상점, −300원', '예시입금처, +400원', '달가게, 환불, 500원']);
+  assert.equal(unknown.amount, 1200);
+  assert.equal(Object.hasOwn(unknown, 'kind'), false);
+  assert.deepEqual([debit, credit, refund].map((t) => [t.amount, t.kind]),
+    [[-300, 'purchase'], [400, 'incoming'], [500, 'refund']]);
+});
+
+test('Toss reads relative dates as separate words and keeps merchant prefixes intact', () => {
+  const rows = ['어제', '오늘의별가게, 500원', '어제의달가게, 600원', '오늘, 별가게, 700원'];
+  const { transactions } = readList('toss-transactions', [rows.map((s, i) => listElement(s, 160 + i * 75))]);
+  assert.deepEqual(transactions.map((t) => [t.date, t.merchant, t.amount]), [
+    ['어제', '오늘의별가게', -500], ['어제', '어제의달가게', -600], ['오늘', '별가게', -700],
+  ]);
+});
+
 test('Toss never reads the unchanged home as spending or presses a different history row', () => {
   const bill = listElement('9,000,원, 카드값, 내역', 170, 56, 'button');
   const summary = listElement('4,500,원, 5월에 쓴 돈, 내역', 460, 56, 'button');

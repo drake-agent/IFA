@@ -38,8 +38,7 @@ globalThis.openTossHome = function (args) {
   // can leave it. Never press an authentication or dismissal control.
   const first = read({ app: true });
   if (pid && first.apps?.[0]?.pid === pid &&
-      first.elements.some((e) => e.on_screen !== false && /소비|쓴 돈|거래 내역/.test(e.label)) &&
-      !first.elements.some((e) => e.on_screen !== false && e.role === 'tab' && e.label === '홈')) {
+      !first.elements.some((e) => e.on_screen !== false && e.role === 'tab' && e.label?.trim() === '홈')) {
     const back = first.elements.find((e) => e.on_screen !== false && e.role === 'button' && /^(뒤로|뒤로 가기|Back)$/.test(e.label));
     if (back) tap({ role: 'button', label: back.label });
   }
@@ -62,12 +61,13 @@ globalThis.openTossHome = function (args) {
 globalThis.tossAccount = function (el) {
   if (!['button', 'cell'].includes(el.role)) return null;
   const rawLabel = el.label.replace(/\s+/g, ' ').trim();
-  if (/쓴\s*(돈|금액)|카드값|내역|송금|이체|채우기|결제|보내기/.test(rawLabel)) return null;
+  // History links end in 내역. For rows ending in a balance, check the whole name.
   const last = rawLabel.match(/([+−-]?\d+(?:,\d{3})*)\s*,?\s*원$/);
   if (!last) return null;
   const name = rawLabel.slice(0, last.index)
     .replace(/(?:[+−-]?\s*이자\s*[+−-]?\s*[\d,]+\s*원|[+−-]?\d+(?:\.\d+)?%)\s*,?\s*$/, '')
     .replace(/[,\s]+$/, '');
+  if (/^(?:카드값|내역|송금|이체|채우기|결제|보내기|이번\s*달\s*쓴\s*금액)$/.test(name)) return null;
   const balance = Number(last[1].replace(/,/g, '').replace('−', '-'));
   return name && Number.isSafeInteger(balance) ? { name, balance, balanceText: last[1] + '원', rawLabel } : null;
 };

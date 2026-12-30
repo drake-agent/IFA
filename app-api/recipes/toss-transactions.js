@@ -6,7 +6,7 @@ const maxScrolls = Math.max(0, Math.min(100, Number(args.maxScrolls ?? 100) || 0
 const { current, homePage, page, move } = openTossHome(args);
 const SPENDING = /^(?:[\d,]+\s*원\s*,\s*(?:\d{1,2}월에|이번\s*달)\s*쓴\s*돈\s*,\s*내역|이번\s*달\s*쓴\s*금액\s*[\d,]+\s*원)$/;
 const WON = /([+−-]?\s*\d+(?:,\d{3})*)\s*,?\s*원/;
-const DATE = /(\d{1,2}월\s*\d{1,2}일|\d{4}\.\d{1,2}\.\d{1,2}|오늘|어제|^\d{1,2}일(?=\s|,|$))/;
+const DATE = /(\d{1,2}월\s*\d{1,2}일|\d{4}\.\d{1,2}\.\d{1,2}|(?:오늘|어제|^\d{1,2}일)(?=[,\s]|$))/;
 const SUMMARY = /^(이번\s*달\s*쓴\s*금액|총\s*소비|잔액|총\s*잔액|합계)/;
 
 function target(el) {
@@ -48,12 +48,16 @@ function transaction(text, date) {
   const magnitude = Math.abs(Number(amountText.slice(0, -1).replace(/,/g, '')));
   const rest = text.replace(WON, '').replace(DATE, '');
   const status = rest.match(/(?:^|[,\s])((?:결제\s*)?취소|환불|환급|입금|받은 돈)(?=[,\s]|$)/);
-  const kind = status ? (/취소/.test(status[1]) ? 'cancelled' : /환/.test(status[1]) ? 'refund' : 'incoming')
-    : amountText.startsWith('+') ? 'incoming' : 'purchase';
+  let kind;
+  if (status) kind = /취소/.test(status[1]) ? 'cancelled' : /환/.test(status[1]) ? 'refund' : 'incoming';
+  else if (amountText.startsWith('+')) kind = 'incoming';
+  else if (monthly || amountText.startsWith('-')) kind = 'purchase';
   const merchant = (status ? rest.replace(status[0], '') : rest).replace(/^[,\s]+|[,\s]+$/g, '');
   if (!merchant || !Number.isSafeInteger(magnitude)) return null;
   const amount = kind === 'cancelled' ? 0 : kind === 'purchase' ? -magnitude : magnitude;
-  return { date, merchant, amount, amountText, kind, rawLabel: text };
+  const item = { date, merchant, amount, amountText, rawLabel: text };
+  if (kind) item.kind = kind;
+  return item;
 }
 
 const { next, label } = openList();
