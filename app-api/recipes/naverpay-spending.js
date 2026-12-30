@@ -41,19 +41,10 @@ const notice = p => p.rows.find(e => e.role === 'button' && e.label === '창닫�
 const home = p => find(p, 'header', /^내 자산$/);
 const back = p => find(p, 'button', /^뒤로\s*가기$|^뒤로$/);
 const text = s => s.replace(/\s+/g, ' ').trim();
-function observe(options = {}) {
-  for (let attempt = 0; ; attempt++) {
-    try { return read(options); }
-    catch (e) {
-      if (attempt >= 2 || e.code !== 'ax_timeout' || e.outcome !== 'not_sent' || e.result?.phone_locked) throw e;
-      sleep(1200);
-    }
-  }
-}
 function page(initial) {
   let deadline;
   for (;;) {
-    const r = initial?.elements ? initial : observe();
+    const r = initial?.elements ? initial : read();
     initial = null;
     const rows = r.elements.filter(e => e.on_screen !== false && e.frame && e.label?.trim());
     if (rows.some(e => /잠시 후 다시|접근이? 제한|요청이 많|비정상적인 접근|이용이 제한|일시적으로 차단|너무 많은 요청|로그인해 주세요|다시 로그인|로그아웃되었습니다|보안상 제한/.test(e.label))) {
@@ -251,19 +242,11 @@ function advance(p, reuse = false) {
   const x = Math.round(p.width / 2);
   const r = swipe({ from: [x, Math.round(p.height * 0.79)], to: [x, Math.round(p.height * 0.21)],
     duration_ms: 620, drag: true });
-  if (r.verified === false) {
-    // Dense lists can outlast the swipe observer. Read anew, never replay
-    // the gesture. The caller still requires a contiguous overlapping page.
-    const fresh = page();
-    const a = reuse ? bankFields(p) : [];
-    const b = reuse ? bankFields(fresh) : [];
-    if (!overlap(a, b) || (Math.abs(a[0].y - b[0].y) < 2 && a[0].item.rawLabel === b[0].item.rawLabel)) {
-      throw Error('Unverified list movement');
-    }
-    return fresh;
-  }
+  // A silent accessibility read may already have triggered device recovery.
+  // Never queue another full tree or a second drag on that list.
+  if (r.verified === false) throw Error('Unverified list movement');
   sleep(400);
-  return reuse ? page(observe({ max_age_ms: 1250 })) : page();
+  return reuse ? page(read({ max_age_ms: 1250 })) : page();
 }
 function readMonth(p, name, month, resume) {
   let last4, totalKRW;
@@ -338,7 +321,7 @@ function collect(p, name, cursor, member = args.member) {
     cards.push(readout.card);
     return readout.p;
   }
-  let month = cursor || today;
+  let month = cursor || member?.startMonth || today;
   if (!cursor) p = member ? openMember(p, member) : catalog(openAssets(p), name);
   else p = top(p, name, month);
   checkCard(p, name, month);
@@ -691,7 +674,9 @@ function cardGroupRows(p) {
 function openMember(p, member) {
   // The summary preview omits most cards. Navigate the full group from
   // the top, verifying each overlapping page and the selected occurrence.
-  p = monthlyGroup(groupHome(p, '카드'), today);
+  if (member.startMonth && !months.includes(member.startMonth)) throw Error('Invalid starting month');
+  p = monthlyGroup(groupHome(p, '카드'), member.startMonth || today);
+  if (!p) throw Error('Listed month unavailable');
   let seen = 0;
   let before = [];
   for (let i = 0; i < 30; i++) {

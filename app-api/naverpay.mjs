@@ -18,11 +18,7 @@ export async function run(args, call = invoke, pause = delay, onPage = () => {})
   let deadline = 0;
   let resume;
   for (;;) {
-    let ready = call(['ready']);
-    for (let i = 0; i < 2 && !ready.ready && ready.failing?.length === 1 && ready.failing[0] === 'accessibility'; i++) {
-      await pause(2000);
-      ready = call(['ready']);
-    }
+    const ready = call(['ready']);
     if (!ready.ready && ready.failing?.length === 1 && ready.failing[0] === 'accessibility') {
       throw Error('Timed out reading accessibility. Resume from the last saved page.');
     }
@@ -45,7 +41,9 @@ export async function run(args, call = invoke, pause = delay, onPage = () => {})
             const reason = ['Unverified list movement', 'Account list changed during pause', 'Incomplete bank row',
               'Naver Pay requested a pause', 'Card list changed between reads', 'Unknown Naver Pay page',
               'No account detail', 'Account not visible', 'Expected a unique visible navigation target',
-              'Did not return to assets'].find(s => result.error?.message?.includes(s));
+              'Did not return to assets', 'Cannot return to month navigation', 'Card identity or month not verified',
+              'Listed card changed', 'Listed card unavailable', 'Card did not open', 'Unverified navigation',
+              'Unverified scroll', 'Wrong group month'].find(s => result.error?.message?.includes(s));
             throw Error('Unknown outcome. Inspect the screen before resuming. ' +
               (reason ?? result.reason?.code ?? result.error?.code ?? ''));
           }

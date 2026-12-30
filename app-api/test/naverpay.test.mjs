@@ -192,6 +192,15 @@ test('unknown outcomes are never retried', async () => {
   assert.deepEqual(calls, ['ready', 'script']);
 });
 
+test('a silent accessibility service stops before another tree request or any input', async () => {
+  const calls = [];
+  await assert.rejects(run({}, ([op]) => {
+    calls.push(op);
+    return { ready: false, failing: ['accessibility'] };
+  }, async () => {}), /Timed out reading accessibility/);
+  assert.deepEqual(calls, ['ready']);
+});
+
 test('the full list keeps closed and repeated products and refuses a short or unreconciled preview', () => {
   const charge = (y, number, closed = false) => [el('image', 'Logo', y), el('text', 'Test card', y + 4),
     ...(closed ? [el('text', '해지', y + 21)] : []), el('text', number + '원', y + 4),
