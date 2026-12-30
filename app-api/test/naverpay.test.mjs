@@ -299,4 +299,12 @@ test('bank reads keep both directions and hide the account number, without tappi
   assert.equal(result.last4, '4321');
   assert.equal(result.bank, 'Demo');
   assert.doesNotMatch(JSON.stringify(result), /98765|55555/);
+  open = false;
+  sandbox.args = { bankTarget: target, from: '2026-12', to: '2026-12' };
+  detail.push(...record(550, '11.30', 'Earlier', '-10원', '70원'));
+  const december = vm.runInNewContext('(function(args){"use strict";\n' + source + '\n})(args)', sandbox);
+  assert.equal(december.opening, 80);
+  assert.equal(december.bankTransactions.length, 1);
+  assert.equal(december.bankTransactions[0].date, '2026-12-31');
+  assert.equal(december.priorJoined, true);
 });

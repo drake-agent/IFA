@@ -56,7 +56,7 @@ function page(initial) {
     const r = initial?.elements ? initial : observe();
     initial = null;
     const rows = r.elements.filter(e => e.on_screen !== false && e.frame && e.label?.trim());
-    if (rows.some(e => /잠시 후 다시|접근이? 제한|요청이 많|비정상적인 접근|이용이 제한|일시적으로 차단|너무 많은 요청/.test(e.label))) {
+    if (rows.some(e => /잠시 후 다시|접근이? 제한|요청이 많|비정상적인 접근|이용이 제한|일시적으로 차단|너무 많은 요청|로그인해 주세요|다시 로그인|로그아웃되었습니다|보안상 제한/.test(e.label))) {
       throw Error('Naver Pay requested a pause');
     }
     const challenge = rows.some(e => /비밀번호\s*(?:입력|인증)|비밀번호를\s*입력|Face ID|잠금 해제/.test(e.label));
@@ -495,7 +495,9 @@ function readBank(p, target, from, to, resume) {
     bank = number ? maskNumber(number[1]) : null;
     last4 = number?.[2].replace(/-/g, '').match(/\d{4}$/)?.[0] ?? null;
   }
-  const identity = { account, bank, last4 };
+  // The list starts today even for a historical request. Carry the balance
+  // through the newer rows before checking the first row in range.
+  const identity = { account, bank, last4, opening: resume ? resume.opening : target.balance };
   let footer = resume?.footer;
   let olderRequested;
   for (;;) {
@@ -529,7 +531,8 @@ function readBank(p, target, from, to, resume) {
       if (date.slice(0, 7) < from) return { ...identity, bankTransactions, reachedPrior: true,
         priorJoined: expected != null && transaction.balanceAfter === expected };
       expected = transaction.balanceAfter == null ? null : transaction.balanceAfter - transaction.amount;
-      if (date.slice(0, 7) <= to) bankTransactions.push({ ...identity, date, ...transaction });
+      if (date.slice(0, 7) > to) identity.opening = expected;
+      else bankTransactions.push({ account, bank, last4, date, ...transaction });
     }
     before = entries;
     const period = bankPeriod(p);

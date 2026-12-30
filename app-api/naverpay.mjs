@@ -36,6 +36,7 @@ export async function run(args, call = invoke, pause = delay, onPage = () => {})
         if (deadline) {
           delete options.cursor;
           delete options.resume;
+          delete options.bankAnchor;
         }
         const source = 'Object.assign(args, ' + JSON.stringify(options) + ');\n' + readFileSync(recipe, 'utf8');
         const result = call(['script', '-'], source);
@@ -50,7 +51,7 @@ export async function run(args, call = invoke, pause = delay, onPage = () => {})
           }
           throw Error('IFA stopped. Inspect the phone.');
         }
-        if (result.outputs.bankTransactions) onPage(result.outputs, !options.resume);
+        if (result.outputs.bankTransactions) onPage(result.outputs, !options.resume, options.bankAnchor);
         if (result.outputs.resume) {
           resume = result.outputs.resume;
           deadline = 0;
@@ -172,21 +173,23 @@ export async function collectBank({ target, from, to, store, execute = run, bank
   const current = seoulTime(now()).slice(0, 7);
   let rows = [];
   let files;
-  await execute({ bankTarget: target, from, to, bankAnchor }, invoke, delay, (part, first) => {
+  await execute({ bankTarget: target, from, to, bankAnchor }, invoke, delay, (part, first, anchor) => {
     if (first) {
       rows = [];
-      if (bankAnchor) {
+      if (anchor) {
         const key = JSON.stringify([part.account, part.bank, part.last4]);
         for (let m = to; m >= from; m = previous(m)) {
           const saved = store.get(target.group + '-' + m, key);
           if (saved) rows.push(...saved.bankTransactions);
         }
-        if (rows.at(-1)?.rawLabel !== bankAnchor.labels.at(-1)) throw Error('Bank checkpoint changed');
+        if (rows.at(-1)?.rawLabel !== anchor.labels.at(-1)) throw Error('Bank checkpoint changed');
       }
     }
     const { account, bank, last4 } = part;
     rows.push(...part.bankTransactions);
-    files = bankMonths(target, { account, bank, last4 }, rows, from, to, part.reachedPrior, part.priorJoined, part.footer);
+    const balance = part.opening === undefined ? target.balance : part.opening;
+    files = bankMonths({ balance }, { account, bank, last4 }, rows, from, to,
+      part.reachedPrior, part.priorJoined, part.footer);
     for (const file of files) {
       if (part.resume && !file.bankTransactions.length) continue;
       const type = target.group + '-' + file.month;
