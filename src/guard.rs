@@ -462,12 +462,25 @@ fn money_in(cfg: &GuardConfig, el: &Element, finance: bool) -> Option<String> {
 /// Same as [`money_in`], except a plain chat-send label (`보내기` / `Send`)
 /// passes when `allow_chat_send` is true.
 fn money_in_ctx(cfg: &GuardConfig, el: &Element, finance: bool, allow_chat_send: bool) -> Option<String> {
-    names(el).find_map(|n| {
-        if allow_chat_send && !finance && is_plain_chat_send(n) {
-            return None;
-        }
-        cfg.refuses_label(n, finance)
-    })
+    // iOS exposes tab selection and WebKit heading levels as values.
+    // Keep checking custom money words even on these exact metadata values.
+    let heading = el.role == "header" || (el.role == "button" && el.traits.iter().any(|t| t == "header"));
+    let value = el.value.as_deref().unwrap_or_default();
+    let metadata = finance
+        && el.label.as_deref().is_some_and(|s| s.chars().any(|c| !c.is_whitespace() && !c.is_numeric()))
+        && ((el.role == "tab" && matches!(value, "0" | "1")) || (heading && matches!(value.as_bytes(), [b'1'..=b'6'])));
+    if finance && heading && has_currency_amount(&squash(value)) {
+        return Some("a heading with a currency amount as its value in a finance app".into());
+    }
+    [(&el.label, finance), (&el.value, finance && !metadata), (&el.hint, finance)].into_iter().find_map(
+        |(name, check_finance)| {
+            let n = name.as_ref()?;
+            if allow_chat_send && !finance && is_plain_chat_send(n) {
+                return None;
+            }
+            cfg.refuses_label(n, check_finance)
+        },
+    )
 }
 
 /// What a touch at (x, y) on `screen` would press, judged at the point and

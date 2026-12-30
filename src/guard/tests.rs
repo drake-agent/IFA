@@ -83,6 +83,80 @@ fn confirming_and_keypads_are_refused_only_in_a_finance_app() {
 }
 
 #[test]
+fn only_the_selection_value_of_a_named_tab_is_exempt_from_keypad_checks() {
+    let control = |role, label, value: &str, hint: Option<&str>| {
+        let mut e = el("item", role, label, (0.0, 100.0, 100.0, 44.0));
+        e.value = Some(value.into());
+        e.hint = hint.map(str::to_string);
+        e
+    };
+    let press = |cfg: &GuardConfig, elements| check_point(cfg, &screen("Toss", elements), true, 50.0, 120.0);
+    for bit in ["0", "1"] {
+        let tab = control("tab", Some("홈"), bit, None);
+        press(&cfg(), vec![tab.clone()]).unwrap();
+        let custom = GuardConfig { extra_words: vec![bit.into()], ..cfg() };
+        assert!(press(&custom, vec![tab.clone()]).is_err());
+        for denied in [
+            control("key", Some("Digit"), bit, None),
+            control("button", Some("홈"), bit, None),
+            control("tab", Some(bit), bit, None),
+            control("tab", Some("1234"), bit, None),
+            control("tab", None, bit, None),
+            control("tab", Some(" "), bit, Some("홈")),
+            control("tab", Some("홈"), "00", None),
+            control("tab", Some("홈"), "2", None),
+            control("tab", Some("확인"), bit, None),
+            control("tab", Some("송금"), bit, None),
+            control("tab", Some("홈"), "결제", None),
+            control("tab", Some("홈"), bit, Some(bit)),
+            control("tab", Some("홈"), bit, Some("승인")),
+        ] {
+            assert!(press(&cfg(), vec![denied]).is_err());
+        }
+        let slider = control("adjustable", Some("Amount"), bit, None);
+        let s = screen("Toss", vec![tab, slider]);
+        assert!(check_drag(&cfg(), &s, true, (50.0, 120.0), (50.0, 400.0)).is_err());
+        assert!(check_typing(&cfg(), true).is_err());
+    }
+}
+
+#[test]
+fn only_a_named_headings_level_is_metadata() {
+    let heading = |role, label, value: &str| {
+        let mut e = el("h", role, label, (0.0, 100.0, 100.0, 44.0));
+        e.traits.push("header".into());
+        e.value = Some(value.into());
+        e
+    };
+    let press = |c: &GuardConfig, finance, elements| check_point(c, &screen("Wallet", elements), finance, 50.0, 120.0);
+    for role in ["header", "button"] {
+        for level in ["1", "2", "3", "4", "5", "6"] {
+            let h = heading(role, Some("이전 월 조회"), level);
+            press(&cfg(), true, vec![h.clone()]).unwrap();
+            let custom = GuardConfig { extra_words: vec![level.into()], ..cfg() };
+            assert!(press(&custom, true, vec![h]).is_err());
+        }
+        for value in ["0", "7", "12", " 1", "1,000원"] {
+            let h = heading(role, Some("내역"), value);
+            assert!(press(&cfg(), true, vec![h.clone()]).is_err());
+            press(&cfg(), false, vec![h]).unwrap();
+        }
+        for label in [None, Some(" "), Some("1"), Some("12 34"), Some("확인"), Some("결제하기"), Some("송금")] {
+            assert!(press(&cfg(), true, vec![heading(role, label, "3")]).is_err());
+        }
+        let mut h = heading(role, Some("내역"), "4");
+        let key = el("k", "key", Some("1"), (0.0, 100.0, 100.0, 44.0));
+        assert!(press(&cfg(), true, vec![h.clone(), key]).is_err());
+        h.hint = Some("확인".into());
+        assert!(press(&cfg(), true, vec![h]).is_err());
+    }
+    let mut button = heading("button", Some("내역"), "3");
+    button.traits.clear();
+    assert!(press(&cfg(), true, vec![button]).is_err());
+    assert!(press(&cfg(), true, vec![heading("key", Some("내역"), "3")]).is_err());
+}
+
+#[test]
 fn finance_apps_are_known_by_bundle_or_by_name() {
     let c = cfg();
     assert!(c.is_finance_app(Some("viva.republica.toss"), None));

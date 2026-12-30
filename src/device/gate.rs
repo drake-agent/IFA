@@ -58,6 +58,13 @@ impl Session {
         self.check_pause()?;
         match intent {
             Intent::Gesture(gesture) => {
+                // An app can still be readable after auto-lock. A successful
+                // write to the touch stream says nothing about delivery.
+                if !matches!(gesture, Gesture::Button { .. }) && self.password_protected().await == Some(true) {
+                    return Err(crate::reply::Fail::not_sent(crate::codes::PHONE_NOT_READY, "the phone is locked")
+                        .with("phone_locked", true)
+                        .hint(crate::i18n::t("폰의 잠금을 풀고 다시 시도하세요.", "Unlock the phone and try again.")));
+                }
                 let judged = self.guard_gesture(gesture).await?;
                 if let Some(aim) = aim(gesture) {
                     self.rules_gesture(gesture, aim, judged).await?;

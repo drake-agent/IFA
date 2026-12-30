@@ -57,7 +57,7 @@ argument; the positional argument wins on a clash.
 | `type(text, opts)` | `type`, `{...opts, text: String(text)}` (`clear`, `submit`) | result |
 | `key(name, opts)` | `key`, `{...opts, key: name}` | result |
 | `button(name, opts)` | `button`, `{...opts, button: name}` | result |
-| `launch(app, opts)` | `launch`, `{...opts, app}` (`restart`, `arguments`, `environment`) | result |
+| `launch(app, opts)` | `launch`, `{...opts, app}` (`restart`, `arguments`, `environment`, `foreground_timeout_ms`) | result |
 | `apps()` | `apps`, `{}` | result |
 | `waitFor(selector, opts)` | `wait_for`, `{...opts, selector}` (`timeout_ms`, default 8000) | result with `element` (brief) |
 | `readField(spec)` | `read_field`, spec (`selector`, `take`, `regex`, `timeout_ms`) | **the text value only** (a string) |
@@ -109,6 +109,8 @@ made after the run was stopped fails with `{"ok":false,"outcome":"not_sent","err
   `launch` are not checked (so `waitFor` can sit out a Face ID panel that covers the app for a moment).
 - **Launch must land.** In a script a `launch` whose result has `foreground` not `true` fails `unknown`
   `launch_not_verified`, message `the app was launched but is not in front` (which stops the run, §1.3).
+  Use `launch(app, {foreground_timeout_ms: 30000})` to extend the PID check while a person completes Face ID.
+  This only waits for the launched app (up to 600000 ms, within the run limit), without sending any other input.
 - **Inputs.** `inputs_sent` counts calls that sent input or may have: `launch`, `tap`, `swipe`, `pinch`, `scroll`,
   `type`, `key`, `button`, `read_list` — counted when the result is `ok: true` or its outcome is `done` or `unknown`;
   `scroll` and `read_list` are also counted when they fail with any code except `invalid_argument` (they may have
@@ -307,7 +309,8 @@ A person shows a flow once on the phone; ifa saves it as a saved script (§1.6) 
 A script or batch request may first check the phone with the `ready` check (`cli.md` §3.9). The gate is on when the
 request says `check_ready: true` (`--check-ready`, MCP `check_ready: true`), or when it leaves `check_ready` out and
 `[script] check_ready` is on; a request's `check_ready: false` turns it off whatever the config says. The CLI flag can
-only turn it on. With the gate off no probe runs.
+only turn it on. With the gate off no readiness snapshot runs. Each touchscreen gesture still checks
+for a lock before sending, even if the screen was readable at the start of the run (guard.md §1.1).
 
 - The daemon runs the check in the same turn as the run, before any call (a launch included), so nothing another
   client sends lands between the check and the run. A batch is checked once, before its first step; the check is a
@@ -362,7 +365,7 @@ runs once more.
 
 | Kind | Body | Behavior | Record fields |
 |---|---|---|---|
-| `launch` | app string, or `{app, restart, arguments, environment}` (strict) | `launch`; `foreground` not true → `unknown` `launch_not_verified` `<app> was launched but is not in front` | `bundle_id`, `pid` |
+| `launch` | app string, or `{app, restart, arguments, environment, foreground_timeout_ms}` (strict) | `launch`; `foreground` not true → `unknown` `launch_not_verified` `<app> was launched but is not in front` | `bundle_id`, `pid` |
 | `wait_for` | selector, or `{selector, timeout_ms}` (default 8000) | §6.1 | `element` |
 | `assert` | selector or `{selector}` | wait up to 1500 ms (§6.1); failure becomes `assert_failed` `expected <selector description> on screen` (outcome `not_sent`) | `element` |
 | `tap` | selector, or `{selector, timeout_ms (5000), settle (true), long_ms, double, no_wait}` | wait for it (§6.1), settle unless `settle: false` (§6.2), tap (§4.3). A `"x,y"` string here is read as a label, not a point. | `screen_changed`, `element` |

@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
-use super::{LAUNCH_ARGS, flag, fresh, get, strict, text};
+use super::{LAUNCH_ARGS, flag, fresh, get, strict, text, uint};
 use crate::ctx::Ctx;
 use crate::i18n::t;
 use crate::model::link::{DisplayName, LaunchRequest, apps_named, looks_like_bundle_id};
@@ -14,6 +14,7 @@ use crate::reply::{Fail, Fields, Res};
 /// What `launch` was asked, checked before anything is sent.
 struct Ask {
     app: String,
+    foreground_timeout_ms: u64,
     restart: bool,
     arguments: Vec<String>,
     environment: Vec<(String, String)>,
@@ -39,7 +40,8 @@ fn parse(args: &Value) -> Res<Ask> {
         Some(Value::Object(env)) => environment(env)?,
         Some(_) => return Err(Fail::invalid("`environment` takes a map of names to text")),
     };
-    Ok(Ask { app: app.to_string(), restart, arguments, environment })
+    let foreground_timeout_ms = uint(&m, "foreground_timeout_ms")?.unwrap_or(0).min(600_000);
+    Ok(Ask { app: app.to_string(), foreground_timeout_ms, restart, arguments, environment })
 }
 
 fn environment(env: &Map<String, Value>) -> Res<Vec<(String, String)>> {
@@ -111,7 +113,11 @@ pub async fn launch(ctx: &mut Ctx, args: Value) -> Res<Fields> {
         return Err(f.after_input());
     }
     let mut foreground = false;
-    for i in 0..4 {
+    let deadline = began + Duration::from_millis(ask.foreground_timeout_ms);
+    for i in 0.. {
+        if i >= 4 && Instant::now() >= deadline {
+            break;
+        }
         if i > 0 {
             tokio::time::sleep(Duration::from_millis(300)).await;
             if let Err(f) = ctx.session.check_pause() {
