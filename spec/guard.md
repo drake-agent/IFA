@@ -124,8 +124,10 @@ frame**. On a phone without a known display, panel space is the reading's own sp
 3. **Control** = role in {button, link, switch, adjustable, key, tab, cell}, or any trait containing (case-insensitive)
    `button`, `link` or `adjustable`.
 4. Each pressed element's names — `label`, `value`, `hint`, each if non-blank — are judged with `refuses_label`.
-   First refusal wins. Only on a `tab` with a non-blank, non-numeric label, the exact value `0` or `1` represents iOS selection
-   state and skips the keypad test. The label, hint, surrounding controls and custom money words are still checked.
+   First refusal wins. For a label containing a character other than a digit or whitespace, two metadata values skip
+   the keypad test alone. A `tab` may have the exact selection value `0` or `1`. A `header`, or a `button` with the
+   `header` trait, may have a heading level of exactly one ASCII digit from 1 through 6. In a finance app a currency
+   amount in a heading's value is refused. Labels, hints, overlapping controls and custom money words are still checked.
 5. A pressed element with role `key` whose squashed label is a submit key (`SUBMIT_KEYS`: return, go, send, done,
    search, join, next, enter, 완료, 이동, 검색, 보내기, 확인, 다음) runs the submit check (§1.7).
 6. In a finance app, the target (first pressed control, else the smallest element) must have a non-blank `label` or
