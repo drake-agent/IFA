@@ -4,10 +4,11 @@ import vm from 'node:vm';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { bankMonths, collectBank, collectCards, privateStore, run } from '../naverpay.mjs';
+import { bankMonths, collectBank, collectCards, listedCards, privateStore, run } from '../naverpay.mjs';
 
 const source = readFileSync(new URL('../recipes/naverpay-spending.js', import.meta.url), 'utf8');
 const name = 'Test card';
+const inventory = { complete: true, expected: 1, members: [{ name, closed: false, type: 'credit' }] };
 const el = (role, label, y, x = 40) => ({ role, label, frame: { x, y, w: 32, h: 16 } });
 const assets = [el('header', '자산홈', 82), el('tab', '소비', 132)];
 const spending = [...assets, el('button', 'Covered 55원 상세로 이동', 123),
@@ -134,7 +135,7 @@ test('atomic private checkpoints survive interruption and skip only finished pas
     const calls = [];
     let fail = true;
     const execute = async args => {
-      if (args.inventory) return { names: [name] };
+      if (args.inventory) return inventory;
       calls.push(args.from);
       if (fail && calls.length === 2) throw Error('interrupted');
       return { cards: [{ name, month: args.from, status: 'complete', complete: true }] };
@@ -180,6 +181,37 @@ test('unknown outcomes are never retried', async () => {
   assert.deepEqual(calls, ['ready', 'script']);
 });
 
+test('the full list keeps closed and repeated products and refuses a short or unreconciled preview', () => {
+  const charge = (y, number, closed = false) => [el('image', 'Logo', y), el('text', 'Test card', y + 4),
+    ...(closed ? [el('text', '해지', y + 21)] : []), el('text', number + '원', y + 4),
+    el('link', '카드 사용내역 상세페이지로 이동', y + 23)];
+  const read = (count, total) => {
+    const pages = [
+      [el('header', '내 자산', 190), el('button', '카드 상세로 이동', 621)],
+      [el('header', '카드', 82), el('button', '월 사용금액', 130)],
+      [el('header', '카드', 82), el('button', '월 사용금액 선택', 130), el('header', '1월', 190),
+        el('header', total + ' 원', 220), el('text', '신용카드 ' + count, 380),
+        ...charge(460, 120), ...charge(535, 0, true), nav],
+      [...charge(200, 120), ...charge(275, 0, true), ...charge(350, 0, true), nav],
+    ];
+    let i = 0;
+    const sandbox = { args: { inventory: true }, launch: () => ({ pid: 1 }),
+      Date: class extends Date { static now() { return Date.parse('2027-01-04T00:00:00Z'); } },
+      read: () => ({ apps: [{ pid: 1 }], elements: pages[i], screen: { height: 900, width: 400 } }),
+      screenSize: r => r.screen, centerOf: e => ({ y: e.frame.y + 8 }),
+      tap(e) { assert.equal(e.label, ['카드 상세로 이동', '월 사용금액'][i++]); return {}; },
+      scroll() { i = Math.min(i + 1, 3); return { verified: true }; }, sleep() {},
+    };
+    return vm.runInNewContext('(function(args){"use strict";\n' + source + '\n})(args)', sandbox);
+  };
+  const list = read(3, 120);
+  assert.equal(list.complete, true);
+  assert.equal(list.members.filter(r => r.closed).length, 2);
+  assert.equal(new Set(listedCards(list).map(r => r.key)).size, 3);
+  assert.throws(() => listedCards(read(4, 120)), /Incomplete card list/);
+  assert.throws(() => listedCards(read(3, 121)), /Incomplete card list/);
+});
+
 test('long lists resume only from the same visible rows, without counting the overlap twice', () => {
   const options = { checkpoint: true, piece: name };
   const a = detail(1, row(610));
@@ -192,6 +224,48 @@ test('long lists resume only from the same visible rows, without counting the ov
   assert.throws(() => phone({ 1: [a] }, { ...options, resume }, { start: 'card' }), /changed between reads/);
 });
 
+function viewGroup(args, group, detail) {
+  let open = false;
+  const sandbox = { args, launch: () => ({ pid: 1 }),
+    Date: class extends Date { static now() { return Date.parse('2025-12-30T00:00:00Z'); } },
+    read: () => ({ apps: [{ pid: 1 }], screen: { height: 900, width: 400 },
+      elements: open ? [el('header', group, 85), ...detail, nav] :
+        [el('header', '내 자산', 350), el('button', group + ' 상세로 이동', 575)] }),
+    screenSize: r => r.screen, centerOf: e => ({ y: e.frame.y + 8 }),
+    tap(e) { assert.equal(e.label, group + ' 상세로 이동'); open = true; return {}; },
+    scroll() { return { verified: true }; }, sleep() {},
+  };
+  return vm.runInNewContext('(function(args){"use strict";\n' + source + '\n})(args)', sandbox);
+}
+test('expanded bank list includes closed accounts but the displayed balance excludes them', () => {
+  const list = [el('header', '150 원', 224), el('link', '은행 연결', 87),
+    el('image', 'Test icon', 310, 20), el('text', 'Account', 320), el('text', '잔액', 320),
+    el('text', '150원', 320), el('button', '계좌번호 012345678', 359), el('button', '송금', 359),
+    el('link', '상세보기', 305), el('image', 'Test icon', 430, 20), el('text', 'Old', 440),
+    el('text', '잔액', 440), el('text', '24원', 440), el('link', '상세보기', 425),
+    el('text', '해지된 계좌입니다.', 480), el('button', '관리', 480)];
+  const result = viewGroup({ bankInventory: true }, '은행', list);
+  assert.equal(result.complete, true);
+  assert.equal(result.accounts.length, 2);
+  assert.equal(result.accounts[0].last4, '5678');
+  assert.equal(result.accounts[1].closed, true);
+  assert.doesNotMatch(JSON.stringify(result), /012345/);
+  list[0].label = '174 원';
+  assert.equal(viewGroup({ bankInventory: true }, '은행', list).complete, false);
+});
+test('upcoming bills use the weekday at New Year and stop before past statements', () => {
+  const bills = viewGroup({ bills: true }, '카드', [
+    el('header', '결제예정 금액', 190), el('header', '30 원', 221), el('text', '1월 1일 (목)', 310),
+    el('link', 'Test card 확정 20원', 365), el('link', 'Demo 10원', 420),
+    el('header', '이전 명세서', 530), el('link', 'Demo 40원', 610),
+  ]);
+  assert.equal(bills.complete, true);
+  assert.equal(bills.bills.length, 2);
+  assert.equal(bills.bills[0].dueOn, '2026-01-01');
+  assert.equal(bills.bills[0].card, 'Test card');
+  assert.equal(bills.bills[1].status, '예정');
+});
+
 test('a running month is refreshed after year end, with ten full days for late postings and legacy mtime', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'ifa-cache-'));
   try {
@@ -200,7 +274,7 @@ test('a running month is refreshed after year end, with ten full days for late p
     const store = privateStore(dir, now);
     const m = '2025-12';
     let n = 1;
-    const execute = async req => req.inventory ? { names: [name] } :
+    const execute = async req => req.inventory ? inventory :
       { cards: [{ month: m, name, complete: true, count: n }] };
     const read = async () => (await collectCards({ from: m, to: m, store, execute, now, report() {} }))[0].count;
     assert.equal(await read(), 1);

@@ -102,6 +102,9 @@ function returnToAssets(p) {
 }
 function openAssets(p) {
   const list = q => find(q, 'link', SHOP) && find(q, 'link', /^이용금액$/);
+  if (!assets(p) && !home(p) && !notice(p) && back(p) && find(p, 'button', /^홈$/)) {
+    p = wait(press(p, find(p, 'button', /^홈$/)), q => home(q) || notice(q), 'Home not shown');
+  }
   p = wait(p, q => notice(q) || assets(q) || home(q) || cardPage(q) || list(q), 'Unknown Naver Pay page');
   if (notice(p)) p = wait(press(p, notice(p)), q => !notice(q) && (home(q) || assets(q)), 'Notice still visible');
   if (assets(p)) return p;
@@ -206,7 +209,7 @@ function shown(p, m) {
   return match && (!match[1] || match[1] === m.slice(0, 4)) && pad(match[2]) === m.slice(5);
 }
 function checkCard(p, name, month) {
-  if (!cardPage(p) || !shown(p, month) || !p.rows.some(e => e.role === 'link' && e.label === name)) {
+  if (!cardPage(p) || !shown(p, month) || !p.rows.some(e => e.role === 'link' && text(e.label) === text(name))) {
     throw Error('Card identity or month not verified');
   }
 }
@@ -323,7 +326,7 @@ function unavailable(name, month) {
   return { name, month, status: 'not_available', complete: false, count: 0, last4: null,
     totalKRW: null, sumKRW: null, matchesKRW: null, transactions: [] };
 }
-function collect(p, name, cursor) {
+function collect(p, name, cursor, member = args.member) {
   if (args.resume) {
     const readout = readMonth(p, name, months[0], args.resume);
     if (readout.resume) return readout;
@@ -331,7 +334,7 @@ function collect(p, name, cursor) {
     return readout.p;
   }
   let month = cursor || today;
-  if (!cursor) p = catalog(openAssets(p), name);
+  if (!cursor) p = member ? openMember(p, member) : catalog(openAssets(p), name);
   else p = top(p, name, month);
   checkCard(p, name, month);
   for (const target of months) {
@@ -347,6 +350,11 @@ function collect(p, name, cursor) {
     if (readout.resume) return readout;
     cards.push(readout.card);
     p = readout.p;
+  }
+  if (member) {
+    if (args.piece && p) return p;
+    p ||= page();
+    return press(p, back(p));
   }
   if (args.piece && p) return p;
   return returnToAssets(p || page());
@@ -400,7 +408,75 @@ function balances(p) {
   }
   throw Error('Holdings list incomplete');
 }
+function institutionRows(p, group) {
+  const entries = [];
+  for (const [i, e] of p.rows.entries()) {
+    if (e.role !== 'image' || e.frame.x > p.width * 0.1 || e.frame.y < 0 ||
+        e.frame.y + 95 > (back(p)?.frame.y ?? p.height)) continue;
+    const rest = p.rows.slice(i + 1, i + 11);
+    const stop = rest.findIndex(x => x.role === 'image' || x.role === 'link');
+    if (stop < 1 || rest[stop].label !== '상세보기') continue;
+    const fields = rest.slice(0, stop);
+    const element = fields[0];
+    const paid = fields.filter(x => x.role === 'text').map(x => money(x.label)).find(Boolean);
+    const account = fields.find(x => x.role === 'button' && /^계좌\S*\s+[\d-]+$/.test(x.label));
+    const closed = /^해지.*계좌입니다/.test(rest[stop + 1]?.label);
+    if (!paid || element.role !== 'text' || !fields.some(x => x.label === '잔액') || !account && !closed) continue;
+    const name = maskNumber(text(element.label));
+    const last4 = account?.label.replace(/\D/g, '').match(/\d{4}$/)?.[0] ?? null;
+    const item = { name, group, last4, closed, institutionIcon: e.label, balance: paid.amount, currency: paid.currency };
+    entries.push({ y: e.frame.y, element, item: { ...item, rawLabel: JSON.stringify(item) } });
+  }
+  return entries;
+}
+function openRow(p, element) {
+  const same = p.rows.filter(x => x.role === 'text' && x.label === element.label);
+  const index = same.indexOf(element);
+  if (index < 0 || element.enabled === false || /송금|결제|충전|신청|동의|연결|확인|인증|비밀번호/.test(element.label)) {
+    throw Error('Invalid list row');
+  }
+  const result = tap({ role: 'text', label: element.label, index }, { timeout_ms: 0 });
+  if (result.verified === false) throw Error('Unverified navigation');
+  return page(result);
+}
+function institutionGroup(p, group, target) {
+  if (!['bank', 'securities'].includes(group)) throw Error('Invalid account group');
+  p = groupHome(p, group === 'bank' ? '은행' : '증권');
+  const total = p.rows.filter(e => e.role === 'header').map(e => money(e.label)).find(Boolean)?.amount;
+  const accounts = [];
+  let before = [];
+  for (let i = 0; i < 40; i++) {
+    const entries = institutionRows(p, group);
+    const shared = overlap(before, entries);
+    if (!entries.length || before.length && !shared) break;
+    if (shared && entries.length === shared && before.length === shared && Math.abs(entries[0].y - before[0].y) < 2) {
+      if (target) break;
+      const sum = accounts.filter(a => !a.closed && a.currency === 'KRW').reduce((n, a) => n + a.balance, 0);
+      return { accounts, complete: total === sum };
+    }
+    const base = accounts.length - shared;
+    for (const [j, entry] of entries.entries()) {
+      const { rawLabel, ...item } = entry.item;
+      const position = base + j;
+      if (target?.position === position) {
+        if (item.name !== target.name || item.last4 !== target.last4 || item.institutionIcon !== target.institutionIcon) {
+          throw Error('Account list changed during pause');
+        }
+        if (entry.y >= 164 && entry.y + 95 < p.height * 0.91) return openRow(p, entry.element);
+      }
+      if (j >= shared) accounts.push({ ...item, position });
+    }
+    before = entries;
+    p = move();
+  }
+  if (target) throw Error('Account not visible');
+  return { accounts, complete: false };
+}
 function bankPage(p, target) {
+  if (Number.isInteger(target.position)) {
+    const q = institutionGroup(p, 'bank', target);
+    return wait(q, r => bankList(r) || r.rows.some(e => EMPTY.test(e.label)), 'No account detail');
+  }
   p = holdings(p);
   const rows = accountRows(p).filter(r => r.item.group === target.group && r.item.name === target.name);
   if (rows.length !== 1 || rows[0].e.frame.y + rows[0].e.frame.h > p.height * 0.91) throw Error('Account not visible');
@@ -494,6 +570,7 @@ function readBank(p, target, from, to, resume) {
     account = maskNumber(target.name);
     bank = number ? maskNumber(number[1]) : null;
     last4 = number?.[2].replace(/-/g, '').match(/\d{4}$/)?.[0] ?? null;
+    if (target.last4 && target.last4 !== last4) throw Error('Account identity not verified');
   }
   // The list starts today even for a historical request. Carry the balance
   // through the newer rows before checking the first row in range.
@@ -553,15 +630,162 @@ function readBank(p, target, from, to, resume) {
   }
   return { ...identity, bankTransactions, reachedPrior: false, footer };
 }
+
+const usageLink = e => e.role === 'link' && e.label === '카드 사용내역 상세페이지로 이동';
+const groupMonth = p => find(p, 'header', /^\d{1,2}월$/);
+const cardGroup = p => find(p, 'header', /^카드$/) && find(p, 'button', /^월 사용금액/);
+function groupHome(p, group) {
+  if (notice(p)) p = wait(press(p, notice(p)), q => !notice(q), 'Notice still visible');
+  if (!home(p)) p = wait(press(p, find(p, 'button', /^홈$/)), home, 'Home not shown');
+  const row = p.rows.find(e => e.role === 'button' && e.label === group + ' 상세로 이동');
+  if (!row || row.frame.y + row.frame.h >= p.height * 0.91) throw Error('Group not visible');
+  return wait(press(p, row, 124), q => q.rows.some(e => e.role === 'header' && e.label === group),
+    'Group did not open');
+}
+function monthlyGroup(p, target, cursor) {
+  if (cursor) {
+    for (let i = 0; i < 8 && !(groupMonth(p)?.frame.y >= 164); i++) {
+      if (!p.rows.some(usageLink)) throw Error('Left card group');
+      const r = swipe('down', { duration_ms: 210 });
+      if (!r.verified || !r.screen_changed) throw Error('Cannot return to card group');
+      p = page();
+    }
+  } else {
+    if (!cardGroup(p)) p = groupHome(p, '카드');
+    if (!groupMonth(p)) p = wait(press(p, find(p, 'button', /^월 사용금액$/)), groupMonth, 'No monthly list');
+  }
+  for (let m = cursor || today; ; m = prior(m)) {
+    if (!cardGroup(p) || pad(parseInt(groupMonth(p)?.label, 10)) !== m.slice(5)) throw Error('Wrong group month');
+    if (m === target) return p;
+    if (m < target) throw Error('Cannot step forward');
+    const prev = find(p, 'button', PREV);
+    if (!prev || prev.enabled === false || prev.traits?.includes('not_enabled')) return null;
+    p = press(p, prev, 164);
+    sleep(500);
+    p = wait(page(), q => groupMonth(q) && pad(parseInt(groupMonth(q).label, 10)) !== m.slice(5),
+      'Group month did not change');
+  }
+}
+function cardGroupRows(p) {
+  const items = [];
+  for (const [i, e] of p.rows.entries()) {
+    if (e.role !== 'image' || e.frame.y < 0 || e.frame.y + e.frame.h > (back(p)?.frame.y ?? p.height)) continue;
+    const fields = p.rows.slice(i + 1, i + 7);
+    const end = fields.findIndex(x => x.role === 'image' || x.role === 'link');
+    if (end < 0 || !usageLink(fields[end])) continue;
+    const cells = fields.slice(0, end).filter(x => x.role === 'text');
+    const amount = money(cells.at(-1)?.label);
+    if (!amount || amount.currency !== 'KRW' || cells.length < 2) continue;
+    const name = text(cells[0].label);
+    const closed = cells.some(x => x.label === '해지');
+    const item = { name, closed, totalKRW: amount.amount, rawLabel: JSON.stringify([name, closed, amount.amount]) };
+    items.push({ y: e.frame.y, item, element: cells[0] });
+  }
+  return items;
+}
+function openMember(p, member) {
+  // The summary preview omits most cards. Navigate the full group from
+  // the top, verifying each overlapping page and the selected occurrence.
+  p = monthlyGroup(groupHome(p, '카드'), today);
+  let seen = 0;
+  let before = [];
+  for (let i = 0; i < 30; i++) {
+    const rows = cardGroupRows(p);
+    const shared = overlap(before, rows);
+    if (!rows.length || before.length && !shared) break;
+    for (let j = 0; j < rows.length; j++) {
+      const { y, item, element } = rows[j];
+      if (seen - shared + j !== member.position) continue;
+      if (member.name !== item.name || member.closed !== item.closed || member.totalKRW !== item.totalKRW) {
+        throw Error('Listed card changed');
+      }
+      if (y < 165 || y + 55 > p.height * 0.89) continue;
+      return wait(openRow(p, element), cardPage, 'Card did not open');
+    }
+    if (shared && shared === rows.length && shared === before.length && Math.abs(before[0].y - rows[0].y) < 2) break;
+    seen += rows.length - shared;
+    before = rows;
+    p = move();
+  }
+  throw Error('Listed card unavailable');
+}
+function inspectGroup(p, month) {
+  if (!p) return { month, status: 'not_available', members: [] };
+  const total = p.rows.filter(e => e.role === 'header').map(e => money(e.label)).find(Boolean)?.amount;
+  const counts = {};
+  const members = [];
+  let before = [];
+  let end = false;
+  let intact = true;
+  for (let i = 0; i < 30; i++) {
+    for (const e of p.rows) {
+      const m = e.role === 'text' && e.label.match(/^(신용카드|체크카드)\s+(\d+)$/);
+      if (m) counts[m[1]] = Number(m[2]);
+    }
+    const entries = cardGroupRows(p);
+    const shared = overlap(before, entries);
+    if (shared && shared === entries.length && shared === before.length && Math.abs(before[0].y - entries[0].y) < 2) {
+      end = true;
+      break;
+    }
+    if (!entries.length || before.length && !shared) { intact = false; break; }
+    for (const { item } of entries.slice(shared)) {
+      const { name, closed, totalKRW } = item;
+      const type = members.length < (counts['신용카드'] || 0) ? 'credit' : 'debit';
+      members.push({ name, closed, totalKRW, type });
+    }
+    before = entries;
+    p = move();
+  }
+  const expected = Object.values(counts).reduce((sum, n) => sum + n, 0);
+  const sum = members.reduce((s, r) => s + r.totalKRW, 0);
+  const complete = intact && end && expected > 0 && expected === members.length && total === sum;
+  return { month, expected, members, totalKRW: total, sumKRW: sum, complete, status: complete ? 'complete' : 'partial' };
+}
+function upcomingBills(p) {
+  const heading = find(p, 'header', /^결제예정 금액$/);
+  if (!heading) throw Error('Expected upcoming bills');
+  const total = p.rows.filter(e => e.role === 'header' && e.frame.y > heading.frame.y)
+    .map(e => money(e.label)).find(Boolean)?.amount;
+  const bills = [];
+  const now = new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 10);
+  let dueOn;
+  for (const row of p.rows) {
+    if (row.role === 'header' && row.label.startsWith('이전')) break;
+    const day = row.role === 'text' && row.label.match(/^(\d+)월\s*(\d+)일\s*\(([일월화수목금토])\)$/);
+    if (day) {
+      const year = Number(now.slice(0, 4));
+      dueOn = [year, year + 1].map(y => dateOf(day[1] + '.' + day[2], y + '-' + pad(day[1])))
+        .find(date => date && date >= now && '일월화수목금토'[new Date(date).getUTCDay()] === day[3]);
+    }
+    const match = row.role === 'link' && row.label.match(/^(.+?)\s+([\d,]+원)$/);
+    if (!match) continue;
+    if (!dueOn) throw Error('Unverified bill date');
+    const [card, status] = match[1].split(/\s+(?=확정|미확정|예상)/);
+    bills.push({ card: maskNumber(card), dueOn, amount: money(match[2]).amount, status: status ?? '예정' });
+  }
+  const complete = bills.length > 0 && bills.reduce((n, bill) => n + bill.amount, 0) === total;
+  return { app: 'naverpay', readOnly: true, bills, complete };
+}
 const { pid } = launch(BUNDLE, { foreground_timeout_ms: timeout });
 const cards = [];
 const accounts = [];
+let inventoryComplete = false;
 try {
   let current = page();
-  if (args.bankInventory) return { accounts: accountRows(holdings(current)).map(r => r.item), ...waits };
-  if (args.balances) return { app: 'naverpay', readOnly: true, accounts: balances(holdings(current)).result, ...waits };
+  if (args.bills) return upcomingBills(groupHome(current, '카드'));
+  if (args.cardOverview) return inspectGroup(monthlyGroup(current, months[0], args.cursor), months[0]);
+  if (args.bankInventory) return institutionGroup(current, 'bank');
+  if (args.securitiesInventory) return institutionGroup(current, 'securities');
+  if (args.balances) {
+    const banks = institutionGroup(current, 'bank');
+    const securities = institutionGroup(page(), 'securities');
+    const points = balances(holdings(page())).result.filter(a => a.group === 'points');
+    return { app: 'naverpay', readOnly: true, accounts: [...banks.accounts, ...securities.accounts, ...points],
+      complete: banks.complete && securities.complete, ...waits };
+  }
   if (args.bankTarget) return { ...readBank(current, args.bankTarget, months.at(-1), months[0], args.resume), ...waits };
-  if (args.inventory) return { names: catalog(openAssets(current)), ...waits };
+  if (args.inventory) return inspectGroup(monthlyGroup(groupHome(current, '카드'), today), today);
   if (args.piece) {
     const finished = collect(current, args.piece, args.cursor);
     if (finished.resume) return finished;
@@ -569,11 +793,30 @@ try {
     current = openAssets(current);
     if (find(current, 'tab', HOLDINGS)) {
       const snapshot = balances(holdings(current));
-      accounts.push(...snapshot.result);
       current = snapshot.p;
+      if (find(current, 'button', /^홈$/)) {
+        accounts.push(...snapshot.result.filter(a => a.group === 'points'));
+        for (const group of ['bank', 'securities']) {
+          const list = institutionGroup(current, group);
+          accounts.push(...list.accounts);
+          if (!list.complete) return { app: 'naverpay', readOnly: true, accounts, cards, complete: false,
+            inventoryComplete, incompleteGroup: group, ...waits };
+          current = page();
+        }
+      } else accounts.push(...snapshot.result);
     }
-    const names = catalog(current);
-    for (const name of names) current = collect(page(), name);
+    if (find(current, 'button', /^홈$/)) {
+      const list = inspectGroup(monthlyGroup(groupHome(current, '카드'), today), today);
+      if (!list.complete) return { app: 'naverpay', readOnly: true, accounts, cards, inventoryComplete,
+        complete: false, expected: list.expected, observed: list.members.length, ...waits };
+      inventoryComplete = true;
+      for (const [position, row] of list.members.entries()) {
+        current = collect(page(), row.name, null, { ...row, position });
+      }
+    } else {
+      const names = catalog(current);
+      for (const name of names) current = collect(page(), name);
+    }
   }
 } catch (error) {
   // Hand the wait to the caller outside QuickJS's wall-clock budget. Never
@@ -587,4 +830,6 @@ try {
 cards.sort((a, b) => a.month.localeCompare(b.month));
 const coverage = cards.map(({ name, month, status, totalKRW, sumKRW, matchesKRW }) =>
   ({ name, month, status, totalKRW, sumKRW, matchesKRW }));
-return { app: 'naverpay', readOnly: true, accounts, cards, coverage, ...waits };
+return { app: 'naverpay', readOnly: true, accounts, cards, coverage, ...(!args.piece && {
+  inventoryComplete, complete: inventoryComplete && cards.every(c => c.complete),
+}), ...waits };

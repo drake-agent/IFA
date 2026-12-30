@@ -111,36 +111,58 @@ export function privateStore(dir, now = Date.now) {
   };
 }
 
+export function listedCards(list) {
+  if (!list.complete || !list.members?.length || list.members.length !== list.expected) {
+    throw Error('Incomplete card list. Refusing to treat a preview as the inventory.');
+  }
+  return list.members.map((r, position) => {
+    const same = x => x.type === r.type && x.name === r.name && x.closed === r.closed;
+    const occurrence = list.members.slice(0, position).filter(same).length;
+    const key = !r.closed && list.members.filter(x => x.name === r.name && !x.closed).length === 1 ?
+      r.name : JSON.stringify([r.type, r.name, r.closed, occurrence]);
+    return { ...r, position, key };
+  });
+}
 export async function collectCards({ from, to, store, execute = run, report = console.error, now = Date.now }) {
   const today = seoulTime(now()).slice(0, 7);
   if (![from, to].every(m => /^\d{4}-(0[1-9]|1[0-2])$/.test(m)) || from > to || to > today) {
     throw Error('Expected a past or current YYYY-MM range');
   }
-  const { names } = await execute({ inventory: true });
+  const members = listedCards(await execute({ inventory: true }));
   const cards = [];
-  for (const name of names) {
-    let cursor;
-    let unavailable = false;
-    for (let m = to; m >= from; m = previous(m)) {
-      const type = 'card-' + m;
-      const saved = store.get(type, name);
-      let card = saved?.cards[0];
-      if (!reusable(saved, m, today) || !card?.complete || card.month !== m || card.name !== name) {
-        const data = unavailable ? null : await execute({ from: m, to: m, piece: name, cursor });
-        card = data?.cards[0] ?? { name, month: m, last4: null, totalKRW: null, sumKRW: null, matchesKRW: null,
-          count: 0, complete: false, status: 'not_available', transactions: [] };
-        if (card.name !== name || card.month !== m) throw Error('Unexpected card or month');
-        unavailable = card.status === 'not_available';
-        const { month, status, totalKRW, sumKRW, matchesKRW } = card;
-        store.put(type, name, data ?? { app: 'naverpay', readOnly: true, accounts: [], cards: [card],
-          coverage: [{ name, month, status, totalKRW, sumKRW, matchesKRW }] });
-        cursor = m;
-        report(m, card.status, card.count, matchesKRW, data?.prompts ?? 0);
-      }
-      cards.push(card);
-    }
+  for (const member of members) {
+    cards.push(...await collectMember({ from, to, store, execute, report, member, today }));
   }
   return cards.sort((a, b) => a.month.localeCompare(b.month));
+}
+export async function collectMember({ from, to, store, execute = run, report = console.error, member,
+  today = seoulTime(Date.now()).slice(0, 7) }) {
+  const { name, key } = member;
+  const cards = [];
+  let cursor;
+  let unavailable = false;
+  for (let m = to; m >= from; m = previous(m)) {
+    const type = 'card-' + m;
+    const saved = store.get(type, key);
+    let card = saved?.cards[0];
+    if (!reusable(saved, m, today) || !card?.complete || card.month !== m || card.name !== name) {
+      const data = unavailable ? null : await execute({ from: m, to: m, piece: name, member, cursor });
+      card = data?.cards[0] ?? { name, month: m, last4: null, totalKRW: null, sumKRW: null, matchesKRW: null,
+        count: 0, complete: false, status: 'not_available', transactions: [] };
+      if (card.name !== name || card.month !== m) throw Error('Unexpected card or month');
+      unavailable = card.status === 'not_available';
+      const { month, status, totalKRW, sumKRW, matchesKRW } = card;
+      card.closed = member.closed;
+      card.cardType = member.type;
+      card.cardKey = key;
+      store.put(type, key, data ?? { app: 'naverpay', readOnly: true, accounts: [], cards: [card],
+        coverage: [{ name, month, status, totalKRW, sumKRW, matchesKRW }] });
+      cursor = m;
+      report(m, card.status, card.count, matchesKRW, data?.prompts ?? 0);
+    }
+    cards.push(card);
+  }
+  return cards.reverse();
 }
 
 // The phone lists newest first. A missing balance cannot prove a join.
@@ -209,8 +231,9 @@ export async function collectBank({ target, from, to, store, execute = run, bank
 }
 export async function collectBalances(store, execute = run) {
   const result = await execute({ balances: true });
+  if (!result.complete) throw Error('Incomplete balance list');
   for (const item of result.accounts) {
-    const key = JSON.stringify([item.group, item.name]);
+    const key = JSON.stringify([item.group, item.name, item.institutionIcon, item.last4, item.position]);
     store.put('balance', key, { app: 'naverpay', readOnly: true, accounts: [item] });
   }
   return result.accounts;
@@ -220,16 +243,22 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (!env('IFA_UDID') || !dir) throw Error('Set IFA_UDID and supply DIRECTORY FROM TO');
   try {
     const store = privateStore(dir);
-    if (!['all', 'cards', 'banks', 'balances'].includes(scope)) throw Error('Unknown scope');
+    if (!['all', 'cards', 'banks', 'balances', 'bills'].includes(scope)) throw Error('Unknown scope');
     if (scope === 'cards' || scope === 'all') await collectCards({ from, to, store });
     if (scope === 'banks' || scope === 'all') {
-      const { accounts } = await run({ bankInventory: true });
+      const { accounts, complete } = await run({ bankInventory: true });
+      if (!complete) throw Error('Incomplete account directory');
       for (const target of accounts.filter(a => a.group === 'bank')) {
         const files = await collectBank({ target, from, to, store });
         for (const file of files) console.error(file.month, file.status, file.bankTransactions.length, file.breaks);
       }
     }
     if (scope === 'balances' || scope === 'all') await collectBalances(store);
+    if (scope === 'bills' || scope === 'all') {
+      const data = await run({ bills: true });
+      store.put('bills', 'upcoming', data);
+      if (!data.complete) throw Error('Incomplete bill list');
+    }
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;
