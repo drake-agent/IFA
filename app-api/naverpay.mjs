@@ -120,7 +120,7 @@ export function listedCards(list) {
     const occurrence = list.members.slice(0, position).filter(same).length;
     const key = !r.closed && list.members.filter(x => x.name === r.name && !x.closed).length === 1 ?
       r.name : JSON.stringify([r.type, r.name, r.closed, occurrence]);
-    return { ...r, position, key };
+    return { ...r, position, key, id: 'card-' + (position + 1) };
   });
 }
 export async function collectCards({ from, to, store, execute = run, report = console.error, now = Date.now }) {
@@ -152,11 +152,13 @@ export async function collectMember({ from, to, store, execute = run, report = c
       if (card.name !== name || card.month !== m) throw Error('Unexpected card or month');
       unavailable = card.status === 'not_available';
       const { month, status, totalKRW, sumKRW, matchesKRW } = card;
-      card.closed = member.closed;
+      const identity = { id: member.id, closed: member.closed, last4: card.last4 ?? null };
+      Object.assign(card, identity);
       card.cardType = member.type;
       card.cardKey = key;
-      store.put(type, key, data ?? { app: 'naverpay', readOnly: true, accounts: [], cards: [card],
-        coverage: [{ name, month, status, totalKRW, sumKRW, matchesKRW }] });
+      const output = data ?? { app: 'naverpay', readOnly: true, accounts: [], cards: [card],
+        coverage: [{ name, month, status, totalKRW, sumKRW, matchesKRW }] };
+      store.put(type, key, { ...output, ...identity });
       cursor = m;
       report(m, card.status, card.count, matchesKRW, data?.prompts ?? 0);
     }
@@ -210,7 +212,7 @@ export async function collectBank({ target, from, to, store, execute = run, bank
     const { account, bank, last4 } = part;
     rows.push(...part.bankTransactions);
     const balance = part.opening === undefined ? target.balance : part.opening;
-    files = bankMonths({ balance }, { account, bank, last4 }, rows, from, to,
+    files = bankMonths({ balance }, { id: target.id, closed: target.closed ?? false, account, bank, last4: last4 ?? null }, rows, from, to,
       part.reachedPrior, part.priorJoined, part.footer);
     for (const file of files) {
       if (part.resume && !file.bankTransactions.length) continue;
@@ -234,7 +236,8 @@ export async function collectBalances(store, execute = run) {
   if (!result.complete) throw Error('Incomplete balance list');
   for (const item of result.accounts) {
     const key = JSON.stringify([item.group, item.name, item.institutionIcon, item.last4, item.position]);
-    store.put('balance', key, { app: 'naverpay', readOnly: true, accounts: [item] });
+    const { id, closed = false, last4 = null } = item;
+    store.put('balance', key, { app: 'naverpay', readOnly: true, id, closed, last4, accounts: [item] });
   }
   return result.accounts;
 }

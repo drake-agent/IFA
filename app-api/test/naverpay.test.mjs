@@ -126,6 +126,12 @@ test('cancelled rows and refunds stay separate, and rate limits stop input', () 
     ...row(550, { status: '환불' })], '0원')] });
   assert.deepEqual(result.cards[0].transactions.map(t => t.kind), ['purchase', 'cancelled', 'refund']);
   assert.equal(result.cards[0].sumKRW, 0);
+  const retained = phone({ 1: [detail(1, [...row(370, { status: '부분취소' }),
+    ...row(460, { status: '결제취소' })], '106 원')] }).result.cards[0];
+  assert.equal(retained.transactions[0].kind, 'purchase');
+  assert.equal(retained.transactions[0].partialCancellation, true);
+  assert.equal(retained.transactions[1].kind, 'cancelled');
+  assert.equal(retained.complete, true);
   assert.throws(() => phone({}, {}, { start: 'slow' }), /requested a pause/);
 });
 test('atomic private checkpoints survive interruption and skip only finished past months', async () => {
@@ -146,6 +152,11 @@ test('atomic private checkpoints survive interruption and skip only finished pas
     const all = await collectCards(options);
     assert.deepEqual(calls, ['2021-02', '2021-01', '2021-01']);
     assert.deepEqual(all.map(c => c.month), ['2021-01', '2021-02']);
+    const saved = store.get('card-2021-01', name);
+    assert.equal(saved.id, 'card-1');
+    assert.equal(saved.closed, false);
+    assert.equal(saved.last4, null);
+    assert.equal(saved.cards[0].id, saved.id);
     assert.equal(statSync(dir).mode & 0o777, 0o700);
     for (const f of readdirSync(dir)) assert.equal(statSync(join(dir, f)).mode & 0o777, 0o600);
   } finally {
@@ -247,6 +258,7 @@ test('expanded bank list includes closed accounts but the displayed balance excl
   const result = viewGroup({ bankInventory: true }, '은행', list);
   assert.equal(result.complete, true);
   assert.equal(result.accounts.length, 2);
+  assert.equal(result.accounts[1].id, 'bank-2');
   assert.equal(result.accounts[0].last4, '5678');
   assert.equal(result.accounts[1].closed, true);
   assert.doesNotMatch(JSON.stringify(result), /012345/);

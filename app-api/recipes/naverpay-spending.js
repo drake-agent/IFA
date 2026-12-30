@@ -197,10 +197,15 @@ function payments(p, month) {
     const labels = row.map(e => text(e.label));
     const installment = labels.find(s => /^(일시불|(?:무이자\s*)?(?:할부\s*)?\d+\s*개월)$/.test(s)) ?? null;
     const status = labels.filter(s => s !== merchant).join(' ');
-    const kind = /취소/.test(status) ? 'cancelled' : /환불|환급/.test(status) || paid.amount < 0 ? 'refund' : 'purchase';
+    // A partial cancellation shows the retained charge. Only a fully
+    // cancelled payment drops out of the displayed monthly amount.
+    const partialCancellation = /부분\s*취소/.test(status);
+    const kind = !partialCancellation && /취소/.test(status) ? 'cancelled' :
+      /환불|환급/.test(status) || paid.amount < 0 ? 'refund' : 'purchase';
     const rawLabel = labels.join(' | ');
     if (!date) partial = true;
-    entries.push({ y, item: { date, time, merchant, ...paid, installment, kind, rawLabel } });
+    entries.push({ y, item: { date, time, merchant, ...paid, installment, kind,
+      ...(partialCancellation && { partialCancellation }), rawLabel } });
   }
   return { entries, partial };
 }
@@ -464,7 +469,7 @@ function institutionGroup(p, group, target) {
         }
         if (entry.y >= 164 && entry.y + 95 < p.height * 0.91) return openRow(p, entry.element);
       }
-      if (j >= shared) accounts.push({ ...item, position });
+      if (j >= shared) accounts.push({ ...item, position, id: group + '-' + (position + 1) });
     }
     before = entries;
     p = move();
@@ -780,7 +785,8 @@ try {
   if (args.balances) {
     const banks = institutionGroup(current, 'bank');
     const securities = institutionGroup(page(), 'securities');
-    const points = balances(holdings(page())).result.filter(a => a.group === 'points');
+    const points = balances(holdings(page())).result.filter(a => a.group === 'points')
+      .map((item, i) => ({ ...item, id: 'points-' + (i + 1), closed: false, last4: null }));
     return { app: 'naverpay', readOnly: true, accounts: [...banks.accounts, ...securities.accounts, ...points],
       complete: banks.complete && securities.complete, ...waits };
   }
