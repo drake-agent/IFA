@@ -41,10 +41,19 @@ const notice = p => p.rows.find(e => e.role === 'button' && e.label === '창닫�
 const home = p => find(p, 'header', /^내 자산$/);
 const back = p => find(p, 'button', /^뒤로\s*가기$|^뒤로$/);
 const text = s => s.replace(/\s+/g, ' ').trim();
+function observe(options = {}) {
+  for (let attempt = 0; ; attempt++) {
+    try { return read(options); }
+    catch (e) {
+      if (attempt >= 2 || e.code !== 'ax_timeout' || e.outcome !== 'not_sent' || e.result?.phone_locked) throw e;
+      sleep(1200);
+    }
+  }
+}
 function page(initial) {
   let deadline;
   for (;;) {
-    const r = initial?.elements ? initial : read();
+    const r = initial?.elements ? initial : observe();
     initial = null;
     const rows = r.elements.filter(e => e.on_screen !== false && e.frame && e.label?.trim());
     if (rows.some(e => /잠시 후 다시|접근이? 제한|요청이 많|비정상적인 접근|이용이 제한|일시적으로 차단|너무 많은 요청/.test(e.label))) {
@@ -229,14 +238,24 @@ function overlap(before, after) {
   }
   return 0;
 }
-function advance(p) {
+function advance(p, reuse = false) {
   // A vertical drag stops under the finger, leaving several rows in common.
   const x = Math.round(p.width / 2);
   const r = swipe({ from: [x, Math.round(p.height * 0.79)], to: [x, Math.round(p.height * 0.21)],
     duration_ms: 620, drag: true });
-  if (r.verified === false) throw Error('Unverified list movement');
+  if (r.verified === false) {
+    // Dense lists can outlast the swipe observer. Read anew, never replay
+    // the gesture. The caller still requires a contiguous overlapping page.
+    const fresh = page();
+    const a = reuse ? bankFields(p) : [];
+    const b = reuse ? bankFields(fresh) : [];
+    if (!overlap(a, b) || (Math.abs(a[0].y - b[0].y) < 2 && a[0].item.rawLabel === b[0].item.rawLabel)) {
+      throw Error('Unverified list movement');
+    }
+    return fresh;
+  }
   sleep(400);
-  return page();
+  return reuse ? page(observe({ max_age_ms: 1250 })) : page();
 }
 function readMonth(p, name, month, resume) {
   let last4, totalKRW;
@@ -333,17 +352,223 @@ function collect(p, name, cursor) {
   return returnToAssets(p || page());
 }
 
+const HOLDINGS = /^(?:보유|계좌)[∙·]투자$/;
+const ASSET_ROW = /^(.+?)\s+([+−-]?[\d,]+(?:\.\d+)?\s*(?:원|[A-Z]{3}))\s+상세로 이동$/;
+const bankList = p => find(p, 'text', /^거래금액$/) && find(p, 'text', /^통장인자내용$/);
+const maskNumber = s => s.replace(/(?:\d[- ]?){5,}\d/g, v => '****' + v.replace(/\D/g, '').slice(-4));
+function holdings(p) {
+  if (bankList(p)) p = returnToAssets(p);
+  p = openAssets(p);
+  const aligned = q => assets(q) && find(q, 'header', HOLDINGS)?.frame.y >= 164 && find(q, 'link', /^은행\s/);
+  if (!aligned(p)) {
+    press(p, find(p, 'tab', HOLDINGS));
+    sleep(650);
+    p = wait(page(), aligned, 'Holdings section not found');
+  }
+  return p;
+}
+function accountRows(p, group) {
+  const rows = [];
+  for (const e of p.rows) {
+    if (e.role === 'link') {
+      if (/^은행\s/.test(e.label)) group = 'bank';
+      else if (/^증권\s/.test(e.label)) group = 'securities';
+      else if (/^포인트[∙·]머니\s/.test(e.label)) group = 'points';
+    }
+    if (e.role === 'header' && e.label === '소비') break;
+    const match = e.role === 'button' && e.label?.match(ASSET_ROW);
+    if (match && group) {
+      const parsed = money(match[2]);
+      if (parsed) rows.push({ e, item: { name: maskNumber(match[1]), group,
+        balance: parsed.amount, currency: parsed.currency } });
+    }
+  }
+  return rows;
+}
+function balances(p) {
+  const result = [];
+  let group;
+  const fresh = createListReader(0, 'name');
+  for (let i = 0; i < 18 && assets(p); i++) {
+    const rows = accountRows(p, group);
+    const entries = rows.map(({ e, item }) => ({ y: e.frame.y, h: e.frame.h, item: { ...item, rawLabel: e.label } }));
+    result.push(...fresh(entries, p.height).map(({ name, group, currency, balance }) =>
+      ({ name, group, currency, balance })));
+    if (find(p, 'header', /^소비$/)) return { result, p };
+    group = rows.at(-1)?.item.group ?? group;
+    p = move();
+  }
+  throw Error('Holdings list incomplete');
+}
+function bankPage(p, target) {
+  p = holdings(p);
+  const rows = accountRows(p).filter(r => r.item.group === target.group && r.item.name === target.name);
+  if (rows.length !== 1 || rows[0].e.frame.y + rows[0].e.frame.h > p.height * 0.91) throw Error('Account not visible');
+  const q = press(p, rows[0].e, 164);
+  return wait(q, r => bankList(r) || find(r, 'button', /^계좌\S*\s+.+\s+[\d-]+$/) ||
+    r.rows.some(e => EMPTY.test(e.label)), 'No account detail');
+}
+function bankFields(p) {
+  const rows = p.rows.filter(e => e.role === 'text');
+  const entries = [];
+  const edge = back(p)?.frame.y ?? p.height;
+  for (const e of rows.filter(e => e.label === '거래금액')) {
+    const y = e.frame.y;
+    if (y < 8 || y + 51 > edge) continue;
+    const band = rows.filter(x => x.frame.y >= y - 6 && x.frame.y <= y + 45);
+    const fields = band.slice(band.findIndex(x => x.label === '거래일자'));
+    function field(label) {
+      const i = fields.findIndex(x => x.label === label);
+      if (i < 0 || !fields[i + 1]) return null;
+      const { x, y } = fields[i].frame;
+      const value = fields[i + 1];
+      if (Math.abs(value.frame.x - x - 1) > 3 || Math.abs(value.frame.y - y - 1) > 3) return null;
+      return text(value.label);
+    }
+    const day = field('거래일자');
+    const time = field('거래시간');
+    const description = maskNumber(field('통장인자내용') || '');
+    const category = field('거래구분');
+    const paid = money(field('거래금액'));
+    const after = money(field('거래 후 잔액'));
+    if (!day || !description || !paid) throw Error('Incomplete bank row');
+    const rawLabel = fields.map(x => money(x.label) ? text(x.label) : maskNumber(text(x.label))).join(' | ');
+    entries.push({ y, item: { day, time, description, category, ...paid,
+      balanceAfter: after?.currency === paid.currency ? after.amount : null, rawLabel } });
+  }
+  return entries;
+}
+function bankPeriod(p) {
+  const label = find(p, 'text', /^\d{4}\.\d{2}\.\d{2}\.?\s*~\s*\d{4}\.\d{2}\.\d{2}\.?$/)?.label;
+  if (!label) return null;
+  const [start, end] = label.match(/\d{4}\.\d{2}\.\d{2}/g).map(s => s.replace(/\./g, '-'));
+  return { start, end };
+}
+function moreHistory(p, button) {
+  const point = centerOf(button);
+  const layers = p.rows.filter(e => {
+    const f = e.frame;
+    return e.role !== 'application' && f.x <= point.x && f.x + f.w >= point.x &&
+      f.y <= point.y && f.y + f.h >= point.y;
+  });
+  if (layers.length !== 1 || layers[0] !== button || point.y >= (back(p)?.frame.y ?? p.height)) {
+    throw Error('Covered bank pagination control');
+  }
+  const old = bankPeriod(p);
+  let q = press(p, button, 164);
+  for (let i = 0; i < 5; i++) {
+    if (!find(q, 'button', /^이전 내역 더보기$/) || bankPeriod(q)?.start !== old?.start) break;
+    sleep(3000);
+    q = page();
+  }
+  return q;
+}
+function readBank(p, target, from, to, resume) {
+  const bankTransactions = [];
+  let before = [];
+  let account, bank, last4;
+  let expected;
+  let lastDay = today + '-31';
+  if (args.bankAnchor && !resume) {
+    ({ account, bank, last4, lastDay, expected } = args.bankAnchor);
+    const entries = bankFields(p);
+    const labels = args.bankAnchor.labels;
+    if (pid !== args.bankAnchor.pid || account !== maskNumber(target.name) || labels.length < 3 ||
+        entries.length < labels.length || !labels.every((s, i) => entries[i].item.rawLabel === s) ||
+        (entries.length > labels.length && entries[labels.length].item.balanceAfter !== expected)) {
+      throw Error('Bank checkpoint does not join');
+    }
+    before = entries.slice(0, labels.length);
+    if (entries.length === labels.length) p = advance(p, true);
+  } else if (resume) {
+    ({ before, account, bank, last4, lastDay, expected } = resume);
+    const entries = bankFields(p);
+    if (pid !== resume.pid || maskNumber(target.name) !== account || !entries.length || entries.length !== before.length ||
+        overlap(before, entries) !== before.length || Math.abs(before[0].y - entries[0].y) > 2) {
+      throw Error('Account list changed during pause');
+    }
+    p = advance(p, true);
+  } else {
+    p = bankPage(p, target);
+    const number = find(p, 'button', /^계좌\S*\s+.+\s+[\d-]+$/)?.label.match(/^계좌\S*\s+(.+)\s+([\d-]+)$/);
+    account = maskNumber(target.name);
+    bank = number ? maskNumber(number[1]) : null;
+    last4 = number?.[2].replace(/-/g, '').match(/\d{4}$/)?.[0] ?? null;
+  }
+  const identity = { account, bank, last4 };
+  let footer = resume?.footer;
+  let olderRequested;
+  for (;;) {
+    let entries, shared;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt) { sleep(600); p = page(); }
+      if (!bankList(p)) continue;
+      try {
+        entries = bankFields(p);
+      } catch (error) {
+        if (error.message !== 'Incomplete bank row') throw error;
+        entries = [];
+      }
+      shared = overlap(before, entries);
+      if (entries.length && (!before.length || shared)) break;
+    }
+    if (!bankList(p) && p.rows.some(e => EMPTY.test(e.label))) break;
+    if (!entries?.length || before.length && !shared) {
+      return { ...identity, bankTransactions, stopped: entries?.length ? 'overlap' : 'fields' };
+    }
+    const stationary = shared && entries.length === before.length && shared === before.length &&
+      Math.abs(entries[0].y - before[0].y) < 2;
+    for (const { item } of entries.slice(shared)) {
+      const { day, ...transaction } = item;
+      const parts = day.match(/^(?:(\d{4})[.-])?(\d{1,2})[.-](\d{1,2})$/);
+      if (!parts) return { ...identity, bankTransactions, stopped: 'date' };
+      const year = parts[1] ?? (Number(lastDay.slice(0, 4)) - Number(pad(parts[2]) > lastDay.slice(5, 7)));
+      const date = dateOf(day, year + '-' + pad(parts[2]));
+      if (!date || date > lastDay) return { ...identity, bankTransactions, stopped: 'order' };
+      lastDay = date;
+      if (date.slice(0, 7) < from) return { ...identity, bankTransactions, reachedPrior: true,
+        priorJoined: expected != null && transaction.balanceAfter === expected };
+      expected = transaction.balanceAfter == null ? null : transaction.balanceAfter - transaction.amount;
+      if (date.slice(0, 7) <= to) bankTransactions.push({ ...identity, date, ...transaction });
+    }
+    before = entries;
+    const period = bankPeriod(p);
+    const more = find(p, 'button', /^이전 내역 더보기$/);
+    if (period) {
+      footer = { start: period.start, end: footer?.end ?? period.end };
+      if (period.start.slice(0, 7) <= from || !more || olderRequested === period.start) break;
+      olderRequested = period.start;
+      p = moreHistory(p, more);
+      continue;
+    }
+    if (stationary && !olderRequested) break;
+    olderRequested = null;
+    if (args.checkpoint && Date.now() - began > 75000) {
+      return { ...identity, bankTransactions, resume: { pid, before, lastDay, expected, footer, ...identity } };
+    }
+    p = advance(p, true);
+  }
+  return { ...identity, bankTransactions, reachedPrior: false, footer };
+}
 const { pid } = launch(BUNDLE, { foreground_timeout_ms: timeout });
 const cards = [];
 const accounts = [];
 try {
   let current = page();
+  if (args.bankInventory) return { accounts: accountRows(holdings(current)).map(r => r.item), ...waits };
+  if (args.balances) return { app: 'naverpay', readOnly: true, accounts: balances(holdings(current)).result, ...waits };
+  if (args.bankTarget) return { ...readBank(current, args.bankTarget, months.at(-1), months[0], args.resume), ...waits };
   if (args.inventory) return { names: catalog(openAssets(current)), ...waits };
   if (args.piece) {
     const finished = collect(current, args.piece, args.cursor);
     if (finished.resume) return finished;
   } else {
     current = openAssets(current);
+    if (find(current, 'tab', HOLDINGS)) {
+      const snapshot = balances(holdings(current));
+      accounts.push(...snapshot.result);
+      current = snapshot.p;
+    }
     const names = catalog(current);
     for (const name of names) current = collect(page(), name);
   }

@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import vm from 'node:vm';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { collectCards, privateStore, run } from '../naverpay.mjs';
+import { bankMonths, collectBank, collectCards, privateStore, run } from '../naverpay.mjs';
 
 const source = readFileSync(new URL('../recipes/naverpay-spending.js', import.meta.url), 'utf8');
 const name = 'Test card';
@@ -190,4 +190,113 @@ test('long lists resume only from the same visible rows, without counting the ov
   assert.equal(result.cards[0].count, 2);
   assert.equal(result.cards[0].complete, true);
   assert.throws(() => phone({ 1: [a] }, { ...options, resume }, { start: 'card' }), /changed between reads/);
+});
+
+test('a running month is refreshed after year end, with ten full days for late postings and legacy mtime', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ifa-cache-'));
+  try {
+    let clock = '2025-12-10T12:00:00+09:00';
+    const now = () => Date.parse(clock);
+    const store = privateStore(dir, now);
+    const m = '2025-12';
+    let n = 1;
+    const execute = async req => req.inventory ? { names: [name] } :
+      { cards: [{ month: m, name, complete: true, count: n }] };
+    const read = async () => (await collectCards({ from: m, to: m, store, execute, now, report() {} }))[0].count;
+    assert.equal(await read(), 1);
+    assert.equal(store.get('card-' + m, name).readAt, '2025-12-10T12:00:00.000+09:00');
+    n = 5;
+    clock = '2026-01-10T23:59:59+09:00';
+    assert.equal(await read(), 5);
+    clock = '2026-02-02T00:00:00+09:00';
+    n = 6;
+    assert.equal(await read(), 6);
+    n = 7;
+    assert.equal(await read(), 6);
+    const file = join(dir, readdirSync(dir)[0]);
+    writeFileSync(file, JSON.stringify(await execute({})));
+    const legacy = new Date('2026-01-11T00:00:00+09:00');
+    utimesSync(file, legacy, legacy);
+    n = 8;
+    assert.equal(await read(), 7);
+    clock = '2026-01-31T12:00:00+09:00';
+    assert.equal(await read(), 8);
+  } finally { rmSync(dir, { recursive: true }); }
+});
+
+test('the bank cache also refreshes the previous month and retains a settled historical file', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ifa-bank-'));
+  try {
+    let clock = '2025-12-10T00:00:00+09:00';
+    const now = () => Date.parse(clock);
+    const store = privateStore(dir, now);
+    const target = { name, group: 'bank', balance: 20 };
+    let amount = 10;
+    const key = JSON.stringify([name, 'Demo', '4321']);
+    const execute = async (_args, _call, _delay, page) => page({ account: name, bank: 'Demo', last4: '4321',
+      footer: { start: '2025-12-01', end: '2025-12-31' }, bankTransactions: [
+        { date: '2025-12-01', balanceAfter: 20, amount }] }, true);
+    const read = async () => {
+      await collectBank({ from: '2025-12', to: '2025-12', target, store, execute, now });
+      return store.get('bank-2025-12', key).bankTransactions[0].amount;
+    };
+    assert.equal(await read(), 10);
+    clock = '2026-01-22T00:00:00+09:00';
+    amount = 11;
+    assert.equal(await read(), 11);
+    clock = '2026-02-01T00:00:00+09:00';
+    amount = 12;
+    assert.equal(await read(), 11);
+  } finally { rmSync(dir, { recursive: true }); }
+});
+
+test('balance continuity includes cross-month transfers, missing balances and the older boundary', () => {
+  const identity = { account: 'Test', bank: 'Test institution', last4: '9999' };
+  const rows = [
+    { date: '2025-03-01', balanceAfter: 130, amount: 40, category: '입금' },
+    { date: '2025-02-28', balanceAfter: 90, amount: -10, category: '카드대금' },
+    { date: '2025-02-28', balanceAfter: 100, amount: 25, category: '이체' },
+  ];
+  const months = (prior, join) => bankMonths({ balance: 130 }, identity, rows, '2025-01', '2025-03', prior, join);
+  assert.deepEqual(months(false).map(x => x.status), ['not_available', 'partial', 'complete']);
+  assert.deepEqual(months(true, true).map(x => x.status), ['empty', 'complete', 'complete']);
+  assert.equal(months(true, false)[1].complete, false);
+  assert.deepEqual(months(false)[1].bankTransactions.map(t => t.amount), [-10, 25]);
+  rows[0].amount = 10;
+  assert.deepEqual(months(false).map(x => x.breaks), [0, 1, 1]);
+  rows[1].balanceAfter = null;
+  assert.equal(months(true, true)[1].complete, false);
+});
+
+test('bank reads keep both directions and hide the account number, without tapping any switch', () => {
+  const target = { name: 'Test account', group: 'bank', balance: 95, currency: 'KRW' };
+  const holding = [...assets, el('tab', '보유∙투자', 124), el('header', '보유∙투자', 187),
+    el('link', '은행 95원', 230), el('button', 'Test account 95원 상세로 이동', 290)];
+  function record(y, day, description, amount, balance) {
+    return [['거래일자', day], ['통장인자내용', description], ['거래시간', '10:25'],
+      ['거래구분', '이체'], ['거래금액', amount], ['거래 후 잔액', balance]].flatMap(([k, v], i) =>
+      [el('text', k, y, i * 40), el('text', v, y + 1, i * 40 + 1)]);
+  }
+  const detail = [el('button', '계좌번호 Demo 987654321', 140), el('switch', '전체', 230),
+    ...record(310, '01.03', 'Demo 555555555', '-5원', '95원'),
+    ...record(390, '01.01', 'Own account', '+20원', '100원'),
+    ...record(470, '12.31', 'Older', '+10원', '80원')];
+  let open = false;
+  const sandbox = {
+    args: { bankTarget: target, from: '2027-01', to: '2027-01' },
+    Date: class extends Date { static now() { return Date.parse('2027-01-04T00:00:00Z'); } },
+    screenSize: r => r.screen, centerOf: e => ({ y: e.frame.y + 8 }),
+    launch: () => ({ pid: 42 }), read: () => ({ apps: [{ pid: 42 }], elements: open ? detail : holding,
+      screen: { height: 900, width: 400 } }),
+    tap(e) { assert.equal(e.label, 'Test account 95원 상세로 이동'); open = true; return {}; },
+  };
+  const result = vm.runInNewContext('(function(args){"use strict";\n' + source + '\n})(args)', sandbox);
+  assert.equal(result.priorJoined, true);
+  assert.equal(result.bankTransactions.length, 2);
+  assert.equal(result.bankTransactions[0].category, '이체');
+  assert.equal(result.bankTransactions[0].amount, -5);
+  assert.equal(result.bankTransactions[1].amount, 20);
+  assert.equal(result.last4, '4321');
+  assert.equal(result.bank, 'Demo');
+  assert.doesNotMatch(JSON.stringify(result), /98765|55555/);
 });

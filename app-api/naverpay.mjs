@@ -13,12 +13,19 @@ function invoke(command, input) {
   if (result.error || !result.stdout) throw Error('IFA unavailable');
   try { return JSON.parse(result.stdout); } catch { throw Error('Invalid IFA response'); }
 }
-export async function run(args, call = invoke, pause = delay) {
+export async function run(args, call = invoke, pause = delay, onPage = () => {}) {
   let prompts = 0;
   let deadline = 0;
   let resume;
   for (;;) {
-    const ready = call(['ready']);
+    let ready = call(['ready']);
+    for (let i = 0; i < 2 && !ready.ready && ready.failing?.length === 1 && ready.failing[0] === 'accessibility'; i++) {
+      await pause(2000);
+      ready = call(['ready']);
+    }
+    if (!ready.ready && ready.failing?.length === 1 && ready.failing[0] === 'accessibility') {
+      throw Error('Timed out reading accessibility. Resume from the last saved page.');
+    }
     if (!ready.ready && !ready.failing?.includes('unlocked')) throw Error('Phone not ready');
     if (deadline && Date.now() >= deadline) throw Error('Authentication timed out');
     if (ready.ready) {
@@ -33,9 +40,17 @@ export async function run(args, call = invoke, pause = delay) {
         const source = 'Object.assign(args, ' + JSON.stringify(options) + ');\n' + readFileSync(recipe, 'utf8');
         const result = call(['script', '-'], source);
         if (!result.ok || result.outcome === 'unknown') {
-          if (result.outcome === 'unknown') throw Error('Unknown outcome. Inspect the screen before resuming.');
+          if (result.outcome === 'unknown') {
+            const reason = ['Unverified list movement', 'Account list changed during pause', 'Incomplete bank row',
+              'Naver Pay requested a pause', 'Card list changed between reads', 'Unknown Naver Pay page',
+              'No account detail', 'Account not visible', 'Expected a unique visible navigation target',
+              'Did not return to assets'].find(s => result.error?.message?.includes(s));
+            throw Error('Unknown outcome. Inspect the screen before resuming. ' +
+              (reason ?? result.reason?.code ?? result.error?.code ?? ''));
+          }
           throw Error('IFA stopped. Inspect the phone.');
         }
+        if (result.outputs.bankTransactions) onPage(result.outputs, !options.resume);
         if (result.outputs.resume) {
           resume = result.outputs.resume;
           deadline = 0;
@@ -57,7 +72,18 @@ function previous(month) {
   date.setUTCMonth(date.getUTCMonth() - 1);
   return date.toISOString().slice(0, 7);
 }
-export function privateStore(dir) {
+function seoulTime(ms) {
+  return new Date(ms + 9 * 3600000).toISOString().replace('Z', '+09:00');
+}
+function reusable(data, month, current) {
+  if (month >= previous(current) || !data?.readAt) return false;
+  const end = new Date(month + '-01T00:00:00Z');
+  end.setUTCMonth(end.getUTCMonth() + 1);
+  // Ten complete days after the end of the last local calendar day.
+  const cutoff = end.getTime() + (10 * 24 - 9) * 3600000;
+  return Date.parse(data.readAt) >= cutoff;
+}
+export function privateStore(dir, now = Date.now) {
   mkdirSync(dir, { mode: 0o700, recursive: true });
   const info = lstatSync(dir);
   if (!info.isDirectory() || info.mode & 0o077) throw Error('Use a private directory');
@@ -71,18 +97,21 @@ export function privateStore(dir) {
       if (!existsSync(file)) return null;
       const stat = lstatSync(file);
       if (!stat.isFile() || stat.mode & 0o077) throw Error('Unsafe checkpoint');
-      return JSON.parse(readFileSync(file, 'utf8'));
+      const saved = JSON.parse(readFileSync(file, 'utf8'));
+      saved.readAt ??= seoulTime(stat.mtimeMs);
+      return saved;
     },
     put(type, key, value) {
       const temporary = join(dir, '.' + randomUUID());
-      writeFileSync(temporary, JSON.stringify(value) + '\n', { mode: 0o600, flag: 'wx' });
+      const data = { ...value, readAt: seoulTime(now()) };
+      writeFileSync(temporary, JSON.stringify(data) + '\n', { mode: 0o600, flag: 'wx' });
       renameSync(temporary, path(type, key));
     },
   };
 }
 
-export async function collectCards({ from, to, store, execute = run, report = console.error }) {
-  const today = new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 7);
+export async function collectCards({ from, to, store, execute = run, report = console.error, now = Date.now }) {
+  const today = seoulTime(now()).slice(0, 7);
   if (![from, to].every(m => /^\d{4}-(0[1-9]|1[0-2])$/.test(m)) || from > to || to > today) {
     throw Error('Expected a past or current YYYY-MM range');
   }
@@ -95,7 +124,7 @@ export async function collectCards({ from, to, store, execute = run, report = co
       const type = 'card-' + m;
       const saved = store.get(type, name);
       let card = saved?.cards[0];
-      if (m === today || !card?.complete || card.month !== m || card.name !== name) {
+      if (!reusable(saved, m, today) || !card?.complete || card.month !== m || card.name !== name) {
         const data = unavailable ? null : await execute({ from: m, to: m, piece: name, cursor });
         card = data?.cards[0] ?? { name, month: m, last4: null, totalKRW: null, sumKRW: null, matchesKRW: null,
           count: 0, complete: false, status: 'not_available', transactions: [] };
@@ -113,11 +142,91 @@ export async function collectCards({ from, to, store, execute = run, report = co
   return cards.sort((a, b) => a.month.localeCompare(b.month));
 }
 
+// The phone lists newest first. A missing balance cannot prove a join.
+export function bankMonths(target, identity, rows, from, to, reachedPrior, priorJoined, footer) {
+  const result = [];
+  const broken = new Set();
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const newer = rows[i - 1];
+    const expected = newer ? newer.balanceAfter - newer.amount : target.balance;
+    if (r.balanceAfter == null || newer?.balanceAfter === null || r.balanceAfter !== expected) broken.add(i);
+  }
+  const oldest = rows.at(-1)?.date.slice(0, 7);
+  const newest = rows[0]?.date.slice(0, 7);
+  for (let m = to; m >= from; m = previous(m)) {
+    const inMonth = rows.filter(r => r.date.startsWith(m));
+    const breaks = [...broken].filter(i =>
+      rows[i].date.startsWith(m) || rows[i - 1]?.date.startsWith(m)).length +
+      Number(m === oldest && reachedPrior === true && !priorJoined);
+    const inPeriod = footer && footer.start <= m + '-01' && footer.end.slice(0, 7) >= m;
+    const covered = reachedPrior || inPeriod || oldest && m > oldest && m <= newest;
+    const status = breaks ? 'partial' : covered ? (inMonth.length ? 'complete' : 'empty') :
+      inMonth.length ? 'partial' : 'not_available';
+    result.push({ app: 'naverpay', readOnly: true, ...identity, month: m, footer, bankTransactions: inMonth,
+      status, complete: status === 'complete' || status === 'empty', breaks });
+  }
+  return result.reverse();
+}
+export async function collectBank({ target, from, to, store, execute = run, bankAnchor, now = Date.now }) {
+  const current = seoulTime(now()).slice(0, 7);
+  let rows = [];
+  let files;
+  await execute({ bankTarget: target, from, to, bankAnchor }, invoke, delay, (part, first) => {
+    if (first) {
+      rows = [];
+      if (bankAnchor) {
+        const key = JSON.stringify([part.account, part.bank, part.last4]);
+        for (let m = to; m >= from; m = previous(m)) {
+          const saved = store.get(target.group + '-' + m, key);
+          if (saved) rows.push(...saved.bankTransactions);
+        }
+        if (rows.at(-1)?.rawLabel !== bankAnchor.labels.at(-1)) throw Error('Bank checkpoint changed');
+      }
+    }
+    const { account, bank, last4 } = part;
+    rows.push(...part.bankTransactions);
+    files = bankMonths(target, { account, bank, last4 }, rows, from, to, part.reachedPrior, part.priorJoined, part.footer);
+    for (const file of files) {
+      if (part.resume && !file.bankTransactions.length) continue;
+      const type = target.group + '-' + file.month;
+      const key = JSON.stringify([account, bank, last4]);
+      const existing = store.get(type, key);
+      if (existing?.complete && reusable(existing, file.month, current)) {
+        Object.assign(file, existing);
+        continue;
+      }
+      if (existing?.complete && !file.complete && part.resume) continue;
+      if (!file.complete && existing?.bankTransactions.length > file.bankTransactions.length) continue;
+      store.put(type, key, file);
+    }
+    if (part.stopped) throw Error('Bank list stopped at ' + part.stopped);
+  });
+  return files;
+}
+export async function collectBalances(store, execute = run) {
+  const result = await execute({ balances: true });
+  for (const item of result.accounts) {
+    const key = JSON.stringify([item.group, item.name]);
+    store.put('balance', key, { app: 'naverpay', readOnly: true, accounts: [item] });
+  }
+  return result.accounts;
+}
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [dir, from, to] = process.argv.slice(2);
+  const [dir, from, to, scope = 'all'] = process.argv.slice(2);
   if (!env('IFA_UDID') || !dir) throw Error('Set IFA_UDID and supply DIRECTORY FROM TO');
   try {
-    await collectCards({ from, to, store: privateStore(dir) });
+    const store = privateStore(dir);
+    if (!['all', 'cards', 'banks', 'balances'].includes(scope)) throw Error('Unknown scope');
+    if (scope === 'cards' || scope === 'all') await collectCards({ from, to, store });
+    if (scope === 'banks' || scope === 'all') {
+      const { accounts } = await run({ bankInventory: true });
+      for (const target of accounts.filter(a => a.group === 'bank')) {
+        const files = await collectBank({ target, from, to, store });
+        for (const file of files) console.error(file.month, file.status, file.bankTransactions.length, file.breaks);
+      }
+    }
+    if (scope === 'balances' || scope === 'all') await collectBalances(store);
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;
