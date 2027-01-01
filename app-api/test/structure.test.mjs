@@ -27,6 +27,8 @@ const LAYERS = [
       'lib/fleet-state.mjs',
       'lib/fleet-status.mjs',
       'lib/fleet-worker.mjs',
+      'lib/fleet-network.mjs',
+      'lib/fleet-verify.mjs',
       'lib/fleet-rollout.mjs',
       'lib/fleet-workflow.mjs',
       'lib/fleet-store.mjs',
