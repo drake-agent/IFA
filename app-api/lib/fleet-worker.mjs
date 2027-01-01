@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
-import { setTimeout as sleep } from 'node:timers/promises';
-import { fingerprintReading, isAuthOrLockScreen } from './fleet-workflow.mjs';
+import { checkDeviceNetwork, sessionNetworkFailure } from './fleet-network.mjs';
+import { runVerifyStep } from './fleet-verify.mjs';
 import { outcomeOf, phoneKey, runCheckedRecipe, runnerError, runnerSucceeded } from './ifa-runner.mjs';
 import { setJobState } from './fleet-job-state.mjs';
 
@@ -173,88 +173,6 @@ export class FleetWorker {
     }
   }
 
-  async _checkDeviceNetwork(dev, stage) {
-    const netCfg = dev?.network;
-    if (!netCfg) return { ok: true, skipped: true };
-
-    let info = null;
-    if (typeof this.networkChecker === 'function') {
-      info = await this.networkChecker({ udid: dev.udid, alias: dev.alias, network: netCfg, stage });
-    } else if (netCfg.gatewayCheckUrl) {
-      const checkUrl = new URL(netCfg.gatewayCheckUrl);
-      checkUrl.searchParams.set('udid', dev.udid);
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 5000);
-      try {
-        // Block redirects to prevent SSRF redirect bypasses
-        const resp = await fetch(checkUrl, {
-          signal: controller.signal,
-          redirect: 'error',
-          headers: { 'x-ifa-udid': dev.udid },
-        });
-        if (!resp.ok) {
-          return {
-            ok: false,
-            code: 'network_gateway_error',
-            message: `Gateway check HTTP ${resp.status}`,
-          };
-        }
-        info = await resp.json();
-      } catch (err) {
-        return {
-          ok: false,
-          code: 'network_gateway_unreachable',
-          message: `Gateway check failed: ${err.message}`,
-        };
-      } finally {
-        clearTimeout(timer);
-      }
-    } else {
-      return { ok: true, skipped: true };
-    }
-
-    const ip = info?.ip ? String(info.ip).trim() : null;
-    const region = info?.region ? String(info.region).trim() : null;
-    if (!ip) {
-      return { ok: false, code: 'network_ip_missing', message: 'Network check did not return an IP' };
-    }
-
-    dev.lastNetwork = { ip, region, checkedAt: new Date().toISOString() };
-    this.registry.save({ patchFields: new Map([[phoneKey(dev.udid), { lastNetwork: dev.lastNetwork }]]) });
-    this._log(dev.udid, 'network_check', { stage, ip, region });
-
-    if (netCfg.expectedIp && ip !== netCfg.expectedIp) {
-      return {
-        ok: false,
-        code: 'ip_mismatch',
-        message: `Expected IP ${netCfg.expectedIp}, got ${ip}`,
-        ip,
-        region,
-      };
-    }
-    if (netCfg.expectedRegion) {
-      if (!region) {
-        return {
-          ok: false,
-          code: 'region_missing',
-          message: `Expected region ${netCfg.expectedRegion}, but network check omitted region`,
-          ip,
-          region: null,
-        };
-      }
-      if (region.toLowerCase() !== netCfg.expectedRegion.toLowerCase()) {
-        return {
-          ok: false,
-          code: 'region_mismatch',
-          message: `Expected region ${netCfg.expectedRegion}, got ${region}`,
-          ip,
-          region,
-        };
-      }
-    }
-    return { ok: true, ip, region };
-  }
-
   async _captureStuckScreenshot(job) {
     if (!this.captureScreenshotOnStuck || typeof this.runner?.screenshot !== 'function') return;
     const failure = job.error;
@@ -357,25 +275,15 @@ export class FleetWorker {
     });
   }
 
+  _networkInputs() {
+    return { networkChecker: this.networkChecker, registry: this.registry, log: (...args) => this._log(...args) };
+  }
+
+  /** Check the phone's network against the job's session; a broken pin pauses the job. */
   async _checkSessionIp(job, dev, stage, stepId) {
-    const { ok, skipped, ip, code, message } = await this._checkDeviceNetwork(dev, stage);
-    const { startIp, region: startRegion } = job.sessionNetwork;
-    const netCfg = dev?.network;
-    let failCode = !ok ? code : null;
-    let failMsg = !ok ? message : null;
-    if (!failCode && skipped) {
-      if (netCfg?.expectedIp && startIp && startIp !== netCfg.expectedIp) {
-        failCode = 'ip_mismatch';
-        failMsg = `Expected IP ${netCfg.expectedIp}, got ${startIp}`;
-      } else if (netCfg?.expectedRegion && (!startRegion || startRegion.toLowerCase() !== netCfg.expectedRegion.toLowerCase())) {
-        failCode = startRegion ? 'region_mismatch' : 'region_missing';
-        failMsg = `Expected region ${netCfg.expectedRegion}, got ${startRegion || 'none'}`;
-      }
-    } else if (!failCode && ip && ip !== startIp) {
-      failCode = 'ip_changed_mid_session';
-      failMsg = `IP changed mid-session: ${startIp} -> ${ip}`;
-    }
-    if (failCode) {
+    const check = await checkDeviceNetwork(dev, stage, this._networkInputs());
+    const failure = sessionNetworkFailure(job.sessionNetwork, dev?.network, check);
+    if (failure) {
       const key = phoneKey(job.udid);
       if (
         !this._saveState({ verifyRunningJob: { jobId: job.jobId, activeKey: key, claimId: job.claimId } }) &&
@@ -383,10 +291,10 @@ export class FleetWorker {
       ) {
         return 'ownership_lost';
       }
-      this._pauseStuck(job, { code: failCode, message: failMsg, stepId });
+      this._pauseStuck(job, { ...failure, stepId });
       return false;
     }
-    if (stage === 'end' && !skipped) Object.assign(job.sessionNetwork, { endIp: ip, stable: true });
+    if (stage === 'end' && !check.skipped) Object.assign(job.sessionNetwork, { endIp: check.ip, stable: true });
     return true;
   }
 
@@ -434,7 +342,7 @@ export class FleetWorker {
     // Pre-session network/IP pin check (also re-verify updated pins before resuming remaining steps)
     if (job.workflow.checkNetwork && dev?.network) {
       if (!job.sessionNetwork?.startIp) {
-        const preNet = await this._checkDeviceNetwork(dev, 'start');
+        const preNet = await checkDeviceNetwork(dev, 'start', this._networkInputs());
         if (!preNet.ok) {
           if (
             !this._saveState({ verifyRunningJob: { jobId: job.jobId, activeKey: key, claimId: job.claimId } }) &&
@@ -845,8 +753,6 @@ export class FleetWorker {
     }
 
     if (step.kind === 'verify') {
-      const retries = Math.max(0, Number(step.retries ?? 2));
-      const delayMs = Math.max(0, Number(step.delayMs ?? 500));
       const key = phoneKey(udid);
       const verifyRunningJob = {
         jobId: job.jobId,
@@ -854,115 +760,24 @@ export class FleetWorker {
         claimId: job.claimId,
         expectedStepIndex: job.currentStepIndex,
       };
-      let lastReason = 'Post-condition verification failed';
-      let lastFp = null;
-      let sameFpCount = 0;
-
-      for (let attempt = 0; attempt <= retries; attempt += 1) {
-        if (attempt > 0 && delayMs > 0) await sleep(delayMs);
-        if (this._closed) return { requeueOnShutdown: true };
-        const held = this._heldByPause(udid);
-        if (held) return held;
-
-        if (attempt > 0) {
-          if (!this._saveState({ verifyRunningJob })) {
-            if (this._handleOwnershipLost(job, key)) return { lostOwnership: true };
-            if (step.recipe) {
-              return {
-                ok: false,
-                mustPause: true,
-                code: this.lastSaveError?.code || 'fleet_state_unwritable',
-                message: this.lastSaveError?.message || 'Could not persist Fleet state before retrying verification',
-                outcome: 'not_sent',
-              };
-            }
-          }
-          const heldVerify = this._heldByPause(udid);
-          if (heldVerify) return heldVerify;
-        }
-
-        if (step.recipe) {
-          const res = await this.runner.runRecipe(step.recipe, step.args, { udid });
-          const error = runnerError(res, 'step_failed', 'Verification recipe returned an uncertain or guarded outcome');
-          if (error.code === 'paused_for_human') {
-            try {
-              this.stateFile.check();
-            } catch {
-              // Corrupt state already sets an in-memory global pause.
-            }
-          }
-          if (error.code === 'paused_for_human' && error.outcome !== 'unknown') {
-            const held = this._heldByPause(udid);
-            if (held) return held;
-            if (this._closed) return { requeueOnShutdown: true };
-            return { ...error, ok: false, mustPause: true };
-          }
-          if (error.code === 'paused_for_human' || error.outcome === 'unknown' || error.code === 'guarded_action') {
-            return { ...error, ok: false, mustPause: true };
-          }
-          const outputs = res?.outputs ?? {};
-          // Require EXPLICIT boolean confirmation (`verified === true` or `live === true`)
-          const verified = res?.ok && (outputs.verified === true || outputs.live === true);
-          if (verified) {
-            this._log(udid, 'verify_passed', { jobId: job.jobId, stepId: step.id, attempt });
-            return { ok: true, via: 'verify', output: outputs };
-          }
-          lastReason =
-            res?.error?.message ||
-            outputs?.reason ||
-            'Verification recipe did not return explicit `verified: true` or `live: true`';
-          continue;
-        }
-
-        const reading = await this.runner.readScreen({ udid });
-        if (outcomeOf(reading) === 'unknown') {
-          const error = runnerError(reading, 'step_failed', 'Screen read returned outcome=unknown during verification');
-          return { ...error, ok: false, mustPause: true };
-        }
-        if (!reading?.ok) {
-          lastReason = reading?.error?.message || 'Could not read screen for verification';
-          continue;
-        }
-        if (isAuthOrLockScreen(reading)) {
+      return runVerifyStep(job, step, {
+        runner: this.runner,
+        log: (...args) => this._log(...args),
+        isClosed: () => this._closed,
+        heldByPause: () => this._heldByPause(udid),
+        recheckClaim: () => {
+          if (this._saveState({ verifyRunningJob })) return null;
+          if (this._handleOwnershipLost(job, key)) return { lostOwnership: true };
           return {
             ok: false,
             mustPause: true,
-            code: 'auth_screen_detected',
-            message: 'Authentication or lock screen detected during verification',
+            code: this.lastSaveError?.code || 'fleet_state_unwritable',
+            message: this.lastSaveError?.message || 'Could not persist Fleet state before retrying verification',
+            outcome: 'not_sent',
           };
-        }
-        const fp = fingerprintReading(reading);
-        if (fp === lastFp) sameFpCount += 1;
-        else {
-          lastFp = fp;
-          sameFpCount = 0;
-        }
-
-        const texts = (reading.elements || [])
-          .map((e) => `${e?.label || ''} ${e?.value || ''} ${e?.title || ''}`)
-          .join('\n');
-        const apps = (reading.apps || []).map((a) => `${a?.bundle_id || ''} ${a?.name || ''}`).join('\n');
-
-        const textOk = !step.expectText || texts.includes(step.expectText);
-        const appOk = !step.expectApp || apps.toLowerCase().includes(String(step.expectApp).toLowerCase());
-        if (textOk && appOk) {
-          this._log(udid, 'verify_passed', { jobId: job.jobId, stepId: step.id, attempt });
-          return {
-            ok: true,
-            via: 'verify',
-            output: { verified: true, matchedText: step.expectText || null, matchedApp: step.expectApp || null },
-          };
-        }
-        lastReason = `Expected ${[
-          step.expectText ? `text "${step.expectText}"` : null,
-          step.expectApp ? `app "${step.expectApp}"` : null,
-        ]
-          .filter(Boolean)
-          .join(' and ')} not found on screen${sameFpCount >= 2 ? ' (screen unchanged)' : ''}`;
-      }
-
-      this._log(udid, 'verify_failed', { jobId: job.jobId, stepId: step.id, reason: lastReason });
-      return { ok: false, mustPause: true, code: 'verify_failed', message: lastReason };
+        },
+        checkState: () => this.stateFile.check(),
+      });
     }
 
     return { ok: false, mustPause: true, code: 'unsupported_step', message: `Unsupported step kind: ${step.kind}` };
